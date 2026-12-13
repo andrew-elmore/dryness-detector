@@ -110,7 +110,7 @@ function changedLines(root, rev) {
   let current = null;
   for (const line of git(root, ['diff', '--unified=0', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '-M', rev, '--']).split('\n')) {
     if (line.startsWith('+++ ')) {
-      current = line === '+++ /dev/null' ? null : line.slice(6);
+      current = line === '+++ /dev/null' ? null : line.slice(6).replace(/\t$/, '');
       if (current && !ranges.has(current)) ranges.set(current, []);
       continue;
     }

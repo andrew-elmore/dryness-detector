@@ -496,4 +496,4 @@ function extractUnits(file, text, intern) {
   return units;
 }
 
-module.exports = { isSourceFile, extractUnits };
+module.exports = { isSourceFile, extractUnits, codeLines };
