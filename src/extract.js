@@ -18,6 +18,7 @@ const SKIPPED_FILE = /(^|\/)(node_modules|dist|build|coverage|\.next|out|vendor)
 const TEST_FILE = /(^|\/)(__tests__|__mocks__|tests?|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
 const INDEXED_SUBTREE = 6;
 const COUNTED_SUBTREE = 3;
+const MIN_BAG_NODES = 8;
 const CONTROL_STEPS = new Set(['if', 'loop', 'switch', 'try']);
 
 /**
@@ -79,12 +80,18 @@ function children(node) {
 }
 
 /**
- * The label a node contributes to the structural fingerprint. Names and literal values are dropped.
+ * The label a node contributes to the structural fingerprint. Names and literal values are dropped,
+ * except JSX tag and prop names, which say what markup is.
  * @param {ts.Node} node
  * @returns {string}
  */
 function label(node) {
-  if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return KNOWN.has(node.text) ? `I:${node.text}` : 'I';
+  if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
+    const parent = node.parent;
+    if (parent && (ts.isJsxOpeningElement(parent) || ts.isJsxSelfClosingElement(parent) || ts.isJsxClosingElement(parent)) && parent.tagName === node) return `T:${node.text}`;
+    if (parent && ts.isJsxAttribute(parent) && parent.name === node) return `A:${node.text}`;
+    return KNOWN.has(node.text) ? `I:${node.text}` : 'I';
+  }
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return 'S';
   if (ts.isNumericLiteral(node) || ts.isBigIntLiteral(node)) return 'N';
   if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) return `${node.kind}:${node.operator}`;
@@ -301,17 +308,20 @@ function stepOf(node) {
   if (ts.isObjectLiteralExpression(node)) return 'build object';
   if (ts.isArrayLiteralExpression(node)) return 'build array';
   if (ts.isConditionalExpression(node)) return 'ternary';
-  if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) return 'jsx';
+  if (ts.isJsxElement(node)) return `<${node.openingElement.tagName.getText()}>`;
+  if (ts.isJsxSelfClosingElement(node)) return `<${node.tagName.getText()}>`;
+  if (ts.isJsxFragment(node)) return '<>';
   return null;
 }
 
 /**
- * The steps a function performs: control flow where it starts, everything else once its inputs are worked out.
+ * The steps a node performs: control flow where it starts, everything else once its inputs are worked out.
  * Steps are normalized for matching; names keep the real function and method names for the report.
- * @param {ts.Node} fn
+ * @param {ts.Node} root
+ * @param {boolean} includeSelf whether the root's own step counts
  * @returns {{steps: string[], names: string[]}}
  */
-function stepsOf(fn) {
+function stepsOf(root, includeSelf = false) {
   const steps = [];
   const names = [];
   const add = (node, step) => {
@@ -325,7 +335,8 @@ function stepsOf(fn) {
     ts.forEachChild(node, visit);
     if (step && !first) add(node, step);
   };
-  ts.forEachChild(fn, visit);
+  if (includeSelf) visit(root);
+  else ts.forEachChild(root, visit);
   return { steps, names };
 }
 
@@ -347,14 +358,13 @@ function stepRuns(steps) {
 }
 
 /**
- * The structural fingerprint: every subtree of the normalized syntax tree, as interned ids.
- * @param {ts.Node} fn
+ * Gives every node under root an interned id for its normalized subtree, and its size in nodes.
+ * @param {ts.Node} root
  * @param {Map<string, number>} intern
- * @returns {{subtrees: Map<number, number>, indexed: Set<number>, nodes: number}}
+ * @param {Map<ts.Node, {id: number, size: number}>} shapes filled in place
+ * @returns {Map<ts.Node, {id: number, size: number}>}
  */
-function structure(fn, intern) {
-  const subtrees = new Map();
-  const indexed = new Set();
+function shapesOf(root, intern, shapes = new Map()) {
   const visit = (node) => {
     let size = 1;
     const ids = [];
@@ -369,12 +379,70 @@ function structure(fn, intern) {
       id = intern.size;
       intern.set(key, id);
     }
+    const result = { id, size };
+    shapes.set(node, result);
+    return result;
+  };
+  visit(root);
+  return shapes;
+}
+
+/**
+ * The structural fingerprint: every subtree of the normalized syntax tree, as interned ids.
+ * @param {ts.Node} fn
+ * @param {Map<ts.Node, {id: number, size: number}>} shapes
+ * @param {Map<string, number>} intern
+ * @returns {{subtrees: Map<number, number>, indexed: Set<number>, nodes: number}}
+ */
+function structure(fn, shapes, intern) {
+  if (!shapes.has(fn)) shapesOf(fn, intern, shapes);
+  const subtrees = new Map();
+  const indexed = new Set();
+  const visit = (node) => {
+    const { id, size } = shapes.get(node);
     if (size >= COUNTED_SUBTREE) subtrees.set(id, (subtrees.get(id) || 0) + 1);
     if (size >= INDEXED_SUBTREE) indexed.add(id);
-    return { id, size };
+    for (const child of children(node)) visit(child);
   };
-  const root = visit(fn);
-  return { subtrees, indexed, nodes: root.size };
+  visit(fn);
+  return { subtrees, indexed, nodes: shapes.get(fn).size };
+}
+
+/**
+ * The ids of every sizable subtree under a node, sorted, so two near-identical statements can be compared.
+ * @param {ts.Node} root
+ * @param {Map<ts.Node, {id: number, size: number}>} shapes
+ * @returns {Int32Array}
+ */
+function bagOf(root, shapes) {
+  const ids = [];
+  const visit = (node) => {
+    const shape = shapes.get(node);
+    if (shape && shape.size >= COUNTED_SUBTREE) ids.push(shape.id);
+    for (const child of children(node)) visit(child);
+  };
+  visit(root);
+  return Int32Array.from(ids).sort();
+}
+
+/**
+ * The statements of a block or file, the clauses of a switch, the members of a class or object literal, or the
+ * props and children of a JSX element: things in a row that can be lined up against another such row.
+ * @param {ts.Node} node
+ * @returns {ts.Node[]|null}
+ */
+function runOf(node) {
+  if (ts.isSourceFile(node) || ts.isBlock(node) || ts.isModuleBlock(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) {
+    return node.statements.filter((statement) => !ts.isImportDeclaration(statement) && !ts.isImportEqualsDeclaration(statement) && !ts.isExportDeclaration(statement) && !ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement) && !ts.isEmptyStatement(statement));
+  }
+  if (ts.isCaseBlock(node)) return [...node.clauses];
+  if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return [...node.members];
+  if (ts.isObjectLiteralExpression(node)) return [...node.properties];
+  if (ts.isJsxElement(node) || ts.isJsxFragment(node)) {
+    const props = ts.isJsxElement(node) ? [...node.openingElement.attributes.properties] : [];
+    return [...props, ...node.children.filter((child) => !(ts.isJsxText(child) && !child.text.trim()) && !(ts.isJsxExpression(child) && !child.expression))];
+  }
+  return null;
 }
 
 /**
@@ -453,26 +521,41 @@ function codeLines(text) {
 }
 
 /**
- * Parses one file and fingerprints every function in it.
+ * Parses one file and fingerprints every function in it, plus every run of statements and of JSX children.
  * @param {string} file repo-relative path
  * @param {string} text file contents
  * @param {Map<string, number>} intern shared subtree ids
- * @returns {object[]}
+ * @returns {{units: object[], sequences: object[]}}
  */
 function extractUnits(file, text, intern) {
   const kind = SCRIPT_KINDS[path.extname(file)] || ts.ScriptKind.JS;
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+  const shapes = shapesOf(source, intern);
   const units = [];
+  const sequences = [];
   const seen = new Map();
-  const visit = (node) => {
+  const lineOf = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
+  const visit = (node, owner) => {
+    const run = runOf(node);
+    if (run && run.length > 1) {
+      const items = run.filter((item) => shapes.has(item)).map((item) => {
+        const start = item.getStart(source);
+        const { steps, names } = stepsOf(item, true);
+        const { id, size } = shapes.get(item);
+        return { id, kind: item.kind, nodes: size, bag: size >= MIN_BAG_NODES ? bagOf(item, shapes) : null, start: lineOf(start), end: lineOf(item.end), lines: codeLines(text.slice(start, item.end)), steps, names };
+      });
+      if (items.length > 1) sequences.push({ file, owner, items });
+    }
+    let inner = owner;
     if (isFunctionUnit(node)) {
       const start = node.getStart(source);
       const startLine = source.getLineAndCharacterOfPosition(start).line + 1;
       const endLine = source.getLineAndCharacterOfPosition(node.end).line + 1;
       const name = qualifiedName(node);
+      inner = name;
       const count = (seen.get(name) || 0) + 1;
       seen.set(name, count);
-      const shape = structure(node, intern);
+      const shape = structure(node, shapes, intern);
       const { steps, names } = stepsOf(node);
       units.push({
         id: `${file}::${name}${count > 1 ? `#${count}` : ''}`,
@@ -490,10 +573,12 @@ function extractUnits(file, text, intern) {
         runs: stepRuns(steps),
       });
     }
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, (child) => {
+      visit(child, inner);
+    });
   };
-  visit(source);
-  return units;
+  visit(source, '(top level)');
+  return { units, sequences };
 }
 
 module.exports = { isSourceFile, extractUnits, codeLines };

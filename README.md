@@ -36,15 +36,21 @@ Every function, method, arrow function and callback gets three fingerprints. Non
 - **Data flow:** for each local variable, where its value came from (a parameter, an awaited call, a `.filter()`, an object literal...) and what is done with it afterwards (read a field, passed to `.map()`, returned...).
 - **Step order:** the sequence of operations the function performs, like `filter → map → reduce → build object → return`.
 
-The three are blended into one similarity from 0% to 100%. Well-known operations (`map`, `filter`, `reduce`, `Object.keys`, `JSON.parse`, React hooks and so on) keep their names in the fingerprints, because they describe what is done to the data. Everything else is treated as interchangeable.
+The three are blended into one similarity from 0% to 100%. Well-known operations (`map`, `filter`, `reduce`, `Object.keys`, `JSON.parse`, React hooks and so on) keep their names in the fingerprints, because they describe what is done to the data. Everything else is treated as interchangeable. JSX tag and prop names are kept too, so `<TextField label=...>` and `<Select options=...>` don't count as the same markup, while their values are ignored.
+
+## Copied blocks
+
+Copies often aren't whole functions: a pasted table inside two different components, or the same ten lines in the middle of two handlers. So every row of things is also compared: the statements of a block or file, the clauses of a switch, the members of a class or object literal, and the props and children of a JSX element. Each item in a row is normalized the same way as above, and two rows are lined up item by item, allowing some items to differ or be missing on one side. A stretch is reported as a copied block when it is at least `--min-lines` long and at least `--threshold` of its lines line up. One row can hold more than one copied block.
+
+A block that sits inside a bigger match, a whole function or a longer block, isn't reported again.
 
 ## The score
 
-Functions at or above the threshold are grouped. In each group the longest function is treated as the one to keep, and every other member adds its code lines, multiplied by how alike it is, to the score. So the score is roughly "lines of code that are near-copies of other code". Lower is drier, and long copies cost more than short ones.
+Functions at or above the threshold are grouped. In each group the longest function is treated as the one to keep, and every other member adds its code lines, multiplied by how alike it is, to the score. Copied blocks are grouped the same way: places that are copies of each other form one group, the longest is kept, and every other place adds its lines times how alike it is. A place already counted as part of a copied function isn't counted again. So the score is roughly "lines of code that are near-copies of other code". Lower is drier, and long copies cost more than short ones.
 
 ## What gets flagged in a branch comparison
 
-A function is listed when the branch added or changed it and it either:
+A function or block is listed when the branch added or changed it and it either:
 
 - matches another function that it didn't match on the base branch, or
 - already matched on the base branch, and the branch made the pair bigger or more alike, for example by adding the same new lines to both copies.

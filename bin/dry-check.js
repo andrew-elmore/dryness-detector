@@ -12,7 +12,7 @@ const USAGE = `Usage: dry-check [base-branch] [options]
 
 Scores how much near-duplicate code the current branch has compared with
 base-branch (default: develop), and lists the functions the branch added or
-changed that closely match other functions in the repo. Lower scores are drier.
+changed that closely match other code in the repo, whole functions or copied blocks. Lower scores are drier.
 
 With --all there is no comparison: it scores the whole codebase as it is now
 and lists every group of near-duplicate functions, biggest savings first.
@@ -148,6 +148,7 @@ function findings(baseResult, branchResult, touched) {
       shape: match.shape,
       flow: match.flow,
       steps: match.steps,
+      block: Boolean(match.block),
       weight,
       grewBy: previous === undefined ? null : weight - previous,
       shared: sharedSteps([mine, other]),
@@ -196,7 +197,7 @@ function formatReport(report) {
     out.push('Nothing this branch added or changed closely matches other code.');
     return out.join('\n');
   }
-  out.push(`${items.length} function${items.length === 1 ? '' : 's'} on this branch closely match other code:`);
+  out.push(`${items.length} ${items.length === 1 ? 'place' : 'places'} on this branch closely ${items.length === 1 ? 'matches' : 'match'} other code:`);
   items.forEach((item, index) => {
     const { unit } = item;
     out.push('');
@@ -205,7 +206,8 @@ function formatReport(report) {
       const { other } = match;
       out.push(`   ${percent(match.score)} alike  ${other.file}:${other.startLine}  ${other.name}  (${other.lines} lines${match.otherChanged ? ', also changed on this branch' : ''})`);
       if (match.grewBy !== null) out.push(`      already alike on ${report.refs.baseRef}; this branch added about ${fixed(match.grewBy)} lines of duplicated code to the pair`);
-      out.push(`      structure ${percent(match.shape)}, data flow ${percent(match.flow)}, step order ${percent(match.steps)}`);
+      if (match.block) out.push(`      copied block: ${percent(match.score)} of its lines line up with the other once names and values are ignored`);
+      else out.push(`      structure ${percent(match.shape)}, data flow ${percent(match.flow)}, step order ${percent(match.steps)}`);
       if (match.shared.length) out.push(`      shared steps: ${describeSteps(match.shared)}`);
     }
   });
@@ -234,13 +236,13 @@ function formatWholeReport(report) {
   out.push('The score is roughly how many lines of code are near-copies of other code. Lower is drier.');
   out.push('');
   if (!report.groups.length) {
-    out.push('No functions closely match each other.');
+    out.push('Nothing closely matches anything else.');
     return out.join('\n');
   }
   out.push(`${report.groups.length} group${report.groups.length === 1 ? '' : 's'} of near-duplicate functions, biggest savings first:`);
   report.groups.forEach((group, index) => {
     out.push('');
-    out.push(`${index + 1}. ${group.members.length} copies, about ${fixed(group.cost)} lines could be shared`);
+    out.push(`${index + 1}. ${group.block ? 'copied block' : `${group.members.length} copies`}, about ${fixed(group.cost)} lines could be shared`);
     group.members.forEach((member, position) => {
       const { unit } = member;
       const note = position === 0 ? 'longest' : `${percent(member.similarity)} alike`;
@@ -263,6 +265,7 @@ function wholeToJson(report) {
     counts: report.counts,
     groups: report.groups.map((group) => ({
       cost: group.cost,
+      kind: group.block ? 'block' : 'functions',
       members: group.members.map((member, position) => ({ ...place(member.unit), longest: position === 0, similarity: member.similarity })),
       sharedSteps: group.shared,
     })),
@@ -270,16 +273,26 @@ function wholeToJson(report) {
 }
 
 /**
+ * Fingerprints a set of files into one input for the analyzer.
+ * @param {{file: string, text: string}[]} sources
+ * @param {Map<string, number>} intern
+ * @returns {{units: object[], sequences: object[]}}
+ */
+function fingerprint(sources, intern) {
+  const parts = sources.map(({ file, text }) => extractUnits(file, text, intern));
+  return { units: parts.flatMap((part) => part.units), sequences: parts.flatMap((part) => part.sequences) };
+}
+
+/**
  * Fingerprints every source file in the working tree.
  * @param {string} root
  * @param {(file: string) => boolean} keep
- * @returns {{files: string[], units: object[]}}
+ * @param {Map<string, number>} intern
+ * @returns {{files: string[], input: {units: object[], sequences: object[]}}}
  */
-function workingUnits(root, keep) {
-  const intern = new Map();
+function workingUnits(root, keep, intern) {
   const files = workingFiles(root).filter(keep);
-  const units = files.flatMap((file) => extractUnits(file, fs.readFileSync(path.join(root, file), 'utf8'), intern));
-  return { files, units };
+  return { files, input: fingerprint(files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })), intern) };
 }
 
 /**
@@ -289,8 +302,8 @@ function workingUnits(root, keep) {
  */
 function runWhole(options) {
   const info = repoInfo(process.cwd());
-  const { files, units } = workingUnits(info.root, (file) => isSourceFile(file, options.includeTests));
-  const result = analyze(units, options);
+  const { files, input } = workingUnits(info.root, (file) => isSourceFile(file, options.includeTests), new Map());
+  const result = analyze(input, options);
   const groups = result.groups
     .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
     .sort((x, y) => y.cost - x.cost);
@@ -316,6 +329,7 @@ function toJson(report) {
       matches: item.matches.map((match) => ({
         function: place(match.other),
         alsoChangedOnBranch: match.otherChanged,
+        kind: match.block ? 'block' : 'function',
         similarity: match.score,
         structure: match.shape,
         dataFlow: match.flow,
@@ -342,15 +356,15 @@ function main() {
   const refs = resolveRefs(process.cwd(), options.base);
   const keep = (file) => isSourceFile(file, options.includeTests);
 
-  const baseIntern = new Map();
+  const intern = new Map();
   const baseEntries = treeFiles(refs.root, refs.mergeBase).filter((entry) => keep(entry.file));
   const blobs = readBlobs(refs.root, baseEntries.map((entry) => entry.sha));
-  const baseUnits = baseEntries.flatMap((entry) => extractUnits(entry.file, blobs.get(entry.sha), baseIntern));
+  const baseInput = fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern);
 
-  const { files: branchFiles, units: branchUnits } = workingUnits(refs.root, keep);
+  const { files: branchFiles, input: branchInput } = workingUnits(refs.root, keep, intern);
 
-  const baseResult = analyze(baseUnits, options);
-  const branchResult = analyze(branchUnits, options);
+  const baseResult = analyze(baseInput, options);
+  const branchResult = analyze(branchInput, options);
   const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
   const touched = touchedBy(ranges, untracked);
 
