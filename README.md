@@ -13,6 +13,7 @@ dry-check                 # compare this branch with develop
 dry-check main            # compare with another branch
 dry-check --all           # check the whole codebase, no comparison
 dry-check --json          # machine-readable output
+dry-check --lifecycle     # check how server data is loaded, kept and shown
 ```
 
 `--all` scores the codebase as it is checked out now and lists every group of near-duplicate functions, biggest savings first. Each group shows its longest function, how alike the others are to it, and roughly how many lines sharing them would save. Run it on develop to find the places most worth drying up.
@@ -66,6 +67,24 @@ A function or block is listed when the branch added or changed it and it either:
 - already matched on the base branch, and the branch made the pair bigger or more alike, for example by adding the same new lines to both copies.
 
 Each finding shows both locations, the overall similarity and its three parts, and the steps both functions share, ordered by how much duplicated code is involved.
+
+## Data lifecycle check
+
+`dry-check --lifecycle` reads the JavaScript and TypeScript in the repo and follows each request to the server from the screens that use it. For every component it traces the functions, hooks and store actions it calls until it reaches a request, like `apiClient.get('/collections')` or `request('/services/app/x', { method: 'POST' })`. Each piece of data is then described by how screens reach it:
+
+- **through the store:** a Redux action loads it and a slice keeps it (the slice is named from `combineReducers`, `configureStore` or `createSlice`)
+- **through a hook:** a `use...` hook loads it and keeps it in component state
+- **called directly:** a component, or a plain function it calls, sends the request itself
+
+The report lists three kinds of discrepancy for review:
+
+- **The same data handled more than one way.** One screen loads artworks through the store while another fetches them directly, for example. Two copies of the same data can drift apart, so these are listed first.
+- **Data handled differently from similar data.** Requests are grouped into loads and changes, of lists and of single records. A request handled in a style that under a quarter of its group uses is listed, with related requests under the same path grouped together.
+- **Store slices that track loading or errors differently.** The words most slices use in their initial state for loading and errors are found, like `isLoading` and `error`. Slices that don't use them are listed with what they track instead. State made by a function like `makeEntry()` counts toward its slice.
+
+Some of what it lists will be deliberate: a type-ahead search is usually fine to call directly. It's a list of places worth a look, not a list of errors, and it always exits 0. `--json` gives every endpoint with the components that reach it and the path they take.
+
+Requests are recognized by name: an HTTP-verb method (`get`, `post`, `put`, `patch`, `delete`) or a function named `fetch`, `axios`, `ajax` or ending in `request`, given a URL that starts with `/` or `http`. A URL built from a function's parameter, like `` `/${resource}` ``, is filled in from the literal values each caller passes. Imports are followed through relative paths, `@/` and `~/` (as `src/`), index files and re-exports.
 
 ## Skipped files
 

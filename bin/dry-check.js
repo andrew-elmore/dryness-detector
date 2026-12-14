@@ -4,11 +4,14 @@ const path = require('path');
 const { repoInfo, resolveRefs, workingFiles, treeFiles, readBlobs, changedLines } = require('../src/git');
 const { sourceFiles, prepare, extractUnits } = require('../src/extract');
 const { analyze } = require('../src/analyze');
+const { analyzeLifecycles } = require('../src/lifecycle');
+const javascript = require('../src/languages/javascript');
 
 const MIN_GROWTH = 1;
 
 const USAGE = `Usage: dry-check [base-branch] [options]
        dry-check --all [options]
+       dry-check --lifecycle [--json] [--include-tests]
 
 Scores how much near-duplicate code the current branch has compared with
 base-branch (default: develop), and lists the functions the branch added or
@@ -20,6 +23,8 @@ and lists every group of near-duplicate functions, biggest savings first.
 
 Options:
   --all               check the whole codebase instead of comparing with a branch
+  --lifecycle         check how JavaScript and TypeScript load, keep and show server
+                      data, and list the places that do it differently from the rest
   --threshold <0-1>   how alike two functions must be to count (default 0.8)
   --min-lines <n>     ignore functions shorter than this many code lines (default 6)
   --include-tests     also check test files
@@ -31,15 +36,16 @@ With --all the exit code is 0.`;
 
 /**
  * @param {string[]} argv
- * @returns {{base: string, all: boolean, threshold: number, minLines: number, includeTests: boolean, json: boolean, help: boolean}}
+ * @returns {{base: string, all: boolean, lifecycle: boolean, threshold: number, minLines: number, includeTests: boolean, json: boolean, help: boolean}}
  */
 function parseArgs(argv) {
-  const options = { base: 'develop', all: false, threshold: 0.8, minLines: 6, includeTests: false, json: false, help: false };
+  const options = { base: 'develop', all: false, lifecycle: false, threshold: 0.8, minLines: 6, includeTests: false, json: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') options.help = true;
     else if (arg === '--json') options.json = true;
     else if (arg === '--all') options.all = true;
+    else if (arg === '--lifecycle') options.lifecycle = true;
     else if (arg === '--include-tests') options.includeTests = true;
     else if (arg === '--threshold') options.threshold = Number(argv[(i += 1)]);
     else if (arg === '--min-lines') options.minLines = Number(argv[(i += 1)]);
@@ -346,6 +352,110 @@ function toJson(report) {
 }
 
 /**
+ * @param {object} unit
+ * @returns {string}
+ */
+function unitPlace(unit) {
+  return `${unit.name} (${unit.file}:${unit.line})`;
+}
+
+/**
+ * How a component reaches a request, like CollectionPage → loadCollections → collectionsApi.listCollections.
+ * @param {object} entry
+ * @returns {string}
+ */
+function chainText(entry) {
+  return [unitPlace(entry.component), ...entry.chain.map((unit) => unit.name)].join(' → ');
+}
+
+/**
+ * @param {object} entry
+ * @returns {string}
+ */
+function styleText(entry) {
+  if (entry.style === 'store') return `through the store (${entry.slice})`;
+  if (entry.style === 'hook') return `through hook ${entry.chain.find((unit) => unit.role === 'hook').name}`;
+  return 'called directly';
+}
+
+/**
+ * @param {object} report
+ * @returns {string}
+ */
+function formatLifecycleReport(report) {
+  const { result } = report;
+  const out = [`Data lifecycle check: ${path.basename(report.info.root)}`];
+  out.push(`Read ${result.counts.files} files: ${result.counts.requests} server requests, ${result.counts.endpoints} of them reached from ${result.counts.components} components, ${result.counts.slices} store slices.`, '');
+  out.push('How each kind of data is handled (by the way most screens reach it):');
+  for (const [label, counts] of Object.entries(result.tallies)) {
+    const parts = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([style, count]) => `${style} ${count}`);
+    if (parts.length) out.push(`  ${label}: ${parts.join(', ')}`);
+  }
+  out.push('', result.mixed.length ? `The same data handled more than one way (${result.mixed.length}):` : 'No data is handled more than one way.');
+  result.mixed.forEach((group, index) => {
+    out.push('', `${index + 1}. ${group.endpoint}`);
+    for (const style of group.styles) {
+      const entries = group.entries.filter((entry) => entry.style === style);
+      out.push(`   ${styleText(entries[0])}, from ${entries.length} component${entries.length === 1 ? '' : 's'}:`);
+      for (const entry of entries.slice(0, 3)) out.push(`      ${chainText(entry)}`);
+      if (entries.length > 3) out.push(`      and ${entries.length - 3} more`);
+    }
+  });
+  out.push('', result.minority.length ? `Data handled differently from similar data (${result.minority.length}):` : 'No data is handled differently from similar data.');
+  result.minority.forEach((finding, index) => {
+    const others = finding.total - finding.share;
+    const what = `${finding.read ? 'loads' : 'changes'} of ${finding.kind === 'list' ? 'lists' : 'single records'}`;
+    const first = finding.groups[0].entries.find((entry) => entry.style === finding.main);
+    const subject = finding.groups.length === 1 ? finding.groups[0].endpoint : `${finding.groups.length} requests under ${finding.groups[0].endpoint.replace(/\/[^/]*$/, '')}/`;
+    out.push('', `${index + 1}. ${subject} ${finding.groups.length === 1 ? 'is' : 'are'} ${styleText(first)}; ${others} of ${finding.total} other ${what} are handled another way`);
+    for (const group of finding.groups) {
+      const entries = group.entries.filter((entry) => entry.style === finding.main);
+      if (finding.groups.length > 1) out.push(`   ${group.endpoint}`);
+      for (const entry of entries.slice(0, 3)) out.push(`${finding.groups.length > 1 ? '      ' : '   '}${chainText(entry)}`);
+      if (entries.length > 3) out.push(`${finding.groups.length > 1 ? '      ' : '   '}and ${entries.length - 3} more`);
+    }
+  });
+  const { usual } = result;
+  out.push('', result.offShape.length ? `Store slices that track loading or errors differently (${result.offShape.length}):` : 'Every store slice tracks loading and errors the same way.');
+  if (result.offShape.length) out.push(`Most slices use ${[usual.loading, usual.error].filter(Boolean).map((word) => `"${word}"`).join(' and ')}.`);
+  for (const shape of result.offShape) out.push(`  ${shape.slice} (${shape.file}:${shape.line}) has no ${shape.missing.map((word) => `"${word}"`).join(' or ')}; it tracks: ${[...new Set(shape.status)].join(', ') || 'nothing'}`);
+  return out.join('\n');
+}
+
+/**
+ * @param {object} report
+ * @returns {object}
+ */
+function lifecycleToJson(report) {
+  const { result } = report;
+  const entryJson = (entry) => ({ style: entry.style, slice: entry.slice, component: { name: entry.component.name, file: entry.component.file, line: entry.component.line }, via: entry.chain.map((unit) => ({ name: unit.name, role: unit.role, file: unit.file, line: unit.line })) });
+  const groupJson = (group) => ({ endpoint: group.endpoint, read: group.read, kind: group.kind, main: group.main, styles: group.styles, entries: group.entries.map(entryJson) });
+  return {
+    counts: result.counts,
+    tallies: result.tallies,
+    mixed: result.mixed.map(groupJson),
+    minority: result.minority.map((finding) => ({ read: finding.read, kind: finding.kind, main: finding.main, share: finding.share, total: finding.total, endpoints: finding.groups.map(groupJson) })),
+    usual: result.usual,
+    slices: result.shapes.map((shape) => ({ slice: shape.slice, file: shape.file, line: shape.line, status: shape.status, shownBy: (result.shown.get(shape.slice) || []).map((unit) => unit.name) })),
+    offShape: result.offShape.map((shape) => ({ slice: shape.slice, file: shape.file, line: shape.line, status: shape.status, missing: shape.missing })),
+    endpoints: result.endpoints.map(groupJson),
+  };
+}
+
+/**
+ * @param {object} options
+ * @returns {number} exit code
+ */
+function runLifecycle(options) {
+  const info = repoInfo(process.cwd());
+  const files = sourceFiles(workingFiles(info.root), options.includeTests).filter((file) => javascript.pattern.test(file));
+  const sources = files.map((file) => ({ file, text: fs.readFileSync(path.join(info.root, file), 'utf8') }));
+  const report = { info, result: analyzeLifecycles(sources) };
+  process.stdout.write(`${options.json ? JSON.stringify(lifecycleToJson(report), null, 2) : formatLifecycleReport(report)}\n`);
+  return 0;
+}
+
+/**
  * @returns {Promise<number>} exit code
  */
 async function main() {
@@ -354,6 +464,7 @@ async function main() {
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
+  if (options.lifecycle) return runLifecycle(options);
   if (options.all) return runWhole(options);
   const refs = resolveRefs(process.cwd(), options.base);
   const intern = new Map();
