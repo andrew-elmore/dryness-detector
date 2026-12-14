@@ -1,7 +1,7 @@
 {
   "name": "dry-detector",
   "version": "0.1.0",
-  "description": "Finds near-duplicate JavaScript and TypeScript functions a branch adds, and scores how DRY the code is",
+  "description": "Finds near-duplicate code a branch adds in JavaScript, TypeScript, Python and C#, and scores how DRY the code is",
   "bin": {
     "dry-check": "bin/dry-check.js"
   },
@@ -11,6 +11,7 @@
   "license": "UNLICENSED",
   "private": true,
   "dependencies": {
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "web-tree-sitter": "0.25.10"
   }
 }

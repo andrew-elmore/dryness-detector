@@ -406,16 +406,17 @@ function analyze(input, options) {
   }
   let blockScore = 0;
   for (const members of clusters.values()) {
-    members.sort((x, y) => y.unit.lines - x.unit.lines);
+    for (const region of members) region.counted = covered(region.unit);
+    members.sort((x, y) => x.counted - y.counted || y.unit.lines - x.unit.lines);
     let cost = 0;
     for (const region of members.slice(1)) {
-      if (covered(region.unit)) continue;
+      if (region.counted || covered(region.unit)) continue;
       charge(region.unit);
       cost += region.unit.lines * region.best;
     }
     if (!cost) continue;
     blockScore += cost;
-    groups.push({ members: members.map((region) => ({ unit: region.unit, similarity: region.best })), cost, block: true });
+    groups.push({ members: members.map((region) => ({ unit: region.unit, similarity: region.best, counted: region.counted })), cost, block: true });
   }
   const score = groups.reduce((sum, group) => sum + group.cost, 0);
   return { units, matches: [...functionMatches, ...blocks], groups, score, blockScore };

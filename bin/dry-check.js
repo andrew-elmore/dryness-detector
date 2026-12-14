@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { repoInfo, resolveRefs, workingFiles, treeFiles, readBlobs, changedLines } = require('../src/git');
-const { isSourceFile, extractUnits } = require('../src/extract');
+const { sourceFiles, prepare, extractUnits } = require('../src/extract');
 const { analyze } = require('../src/analyze');
 
 const MIN_GROWTH = 1;
@@ -13,6 +13,7 @@ const USAGE = `Usage: dry-check [base-branch] [options]
 Scores how much near-duplicate code the current branch has compared with
 base-branch (default: develop), and lists the functions the branch added or
 changed that closely match other code in the repo, whole functions or copied blocks. Lower scores are drier.
+Reads JavaScript, TypeScript, Python and C# (C# and Python need Node 18+).
 
 With --all there is no comparison: it scores the whole codebase as it is now
 and lists every group of near-duplicate functions, biggest savings first.
@@ -245,7 +246,7 @@ function formatWholeReport(report) {
     out.push(`${index + 1}. ${group.block ? 'copied block' : `${group.members.length} copies`}, about ${fixed(group.cost)} lines could be shared`);
     group.members.forEach((member, position) => {
       const { unit } = member;
-      const note = position === 0 ? 'longest' : `${percent(member.similarity)} alike`;
+      const note = position === 0 ? (group.block ? 'kept' : 'longest') : `${percent(member.similarity)} alike${member.counted ? ', already counted as part of a copied function' : ''}`;
       out.push(`   ${unit.file}:${unit.startLine}  ${unit.name}  (${unit.lines} lines, ${note})`);
     });
     if (group.shared.length) out.push(`   shared steps: ${describeSteps(group.shared)}`);
@@ -266,7 +267,7 @@ function wholeToJson(report) {
     groups: report.groups.map((group) => ({
       cost: group.cost,
       kind: group.block ? 'block' : 'functions',
-      members: group.members.map((member, position) => ({ ...place(member.unit), longest: position === 0, similarity: member.similarity })),
+      members: group.members.map((member, position) => ({ ...place(member.unit), longest: position === 0, similarity: member.similarity, alreadyCounted: Boolean(member.counted) })),
       sharedSteps: group.shared,
     })),
   };
@@ -284,25 +285,26 @@ function fingerprint(sources, intern) {
 }
 
 /**
- * Fingerprints every source file in the working tree.
+ * Fingerprints the given source files of the working tree.
  * @param {string} root
- * @param {(file: string) => boolean} keep
+ * @param {string[]} files
  * @param {Map<string, number>} intern
- * @returns {{files: string[], input: {units: object[], sequences: object[]}}}
+ * @returns {{units: object[], sequences: object[]}}
  */
-function workingUnits(root, keep, intern) {
-  const files = workingFiles(root).filter(keep);
-  return { files, input: fingerprint(files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })), intern) };
+function workingUnits(root, files, intern) {
+  return fingerprint(files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })), intern);
 }
 
 /**
  * Scores the whole codebase and lists every group of near-duplicates.
  * @param {object} options
- * @returns {number} exit code
+ * @returns {Promise<number>} exit code
  */
-function runWhole(options) {
+async function runWhole(options) {
   const info = repoInfo(process.cwd());
-  const { files, input } = workingUnits(info.root, (file) => isSourceFile(file, options.includeTests), new Map());
+  const files = sourceFiles(workingFiles(info.root), options.includeTests);
+  await prepare(files);
+  const input = workingUnits(info.root, files, new Map());
   const result = analyze(input, options);
   const groups = result.groups
     .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
@@ -344,9 +346,9 @@ function toJson(report) {
 }
 
 /**
- * @returns {number} exit code
+ * @returns {Promise<number>} exit code
  */
-function main() {
+async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
     process.stdout.write(`${USAGE}\n`);
@@ -354,14 +356,16 @@ function main() {
   }
   if (options.all) return runWhole(options);
   const refs = resolveRefs(process.cwd(), options.base);
-  const keep = (file) => isSourceFile(file, options.includeTests);
-
   const intern = new Map();
-  const baseEntries = treeFiles(refs.root, refs.mergeBase).filter((entry) => keep(entry.file));
+  const allBase = treeFiles(refs.root, refs.mergeBase);
+  const keptBase = new Set(sourceFiles(allBase.map((entry) => entry.file), options.includeTests));
+  const baseEntries = allBase.filter((entry) => keptBase.has(entry.file));
+  const branchFiles = sourceFiles(workingFiles(refs.root), options.includeTests);
+  await prepare([...baseEntries.map((entry) => entry.file), ...branchFiles]);
   const blobs = readBlobs(refs.root, baseEntries.map((entry) => entry.sha));
   const baseInput = fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern);
 
-  const { files: branchFiles, input: branchInput } = workingUnits(refs.root, keep, intern);
+  const branchInput = workingUnits(refs.root, branchFiles, intern);
 
   const baseResult = analyze(baseInput, options);
   const branchResult = analyze(branchInput, options);
@@ -384,9 +388,9 @@ function main() {
   return report.branchScore > report.baseScore + 0.05 ? 1 : 0;
 }
 
-try {
-  process.exitCode = main();
-} catch (error) {
+main().then((code) => {
+  process.exitCode = code;
+}, (error) => {
   process.stderr.write(`dry-check: ${error.message}\n`);
   process.exitCode = 2;
-}
+});
