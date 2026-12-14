@@ -3,8 +3,9 @@ const { load } = require('./languages/treesitter');
 const javascript = require('./languages/javascript');
 const python = require('./languages/python');
 const csharp = require('./languages/csharp');
+const rust = require('./languages/rust');
 
-const LANGUAGES = [javascript, python, csharp];
+const LANGUAGES = [javascript, python, csharp, rust];
 
 /**
  * @param {string} file
@@ -34,6 +35,7 @@ function isSourceFile(file, includeTests) {
  * @returns {string[]}
  */
 function sourceFiles(files, includeTests) {
+  rust.options.includeTests = includeTests;
   const all = new Set(files);
   return files.filter((file) => isSourceFile(file, includeTests) && !(/\.js$/.test(file) && all.has(file.replace(/\.js$/, '.min.js'))));
 }

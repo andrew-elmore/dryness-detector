@@ -1,0 +1,543 @@
+const { adapter, collectFlow, countCode, holder } = require('./treesitter');
+
+const KNOWN = new Set([
+  // Option, Result and their variants
+  'Some', 'None', 'Ok', 'Err', 'Option', 'Result', 'Self', 'self', 'Default', 'default',
+  'unwrap', 'unwrap_or', 'unwrap_or_default', 'unwrap_or_else', 'expect', 'ok', 'ok_or', 'ok_or_else', 'map_err',
+  'and_then', 'or_else', 'is_some', 'is_none', 'is_ok', 'is_err', 'as_ref', 'as_mut', 'as_deref', 'take', 'replace',
+  'copied', 'cloned', 'clone', 'to_owned', 'to_string', 'into', 'from', 'try_into', 'try_from', 'as_str', 'parse',
+  // iterators
+  'iter', 'iter_mut', 'into_iter', 'map', 'filter', 'filter_map', 'flat_map', 'flatten', 'find', 'find_map', 'any',
+  'all', 'position', 'fold', 'sum', 'count', 'min', 'max', 'min_by_key', 'max_by_key', 'collect', 'enumerate', 'zip',
+  'chain', 'rev', 'skip', 'take_while', 'skip_while', 'last', 'next', 'peekable', 'for_each', 'partition', 'windows',
+  'chunks', 'sort', 'sort_by', 'sort_by_key', 'dedup', 'retain', 'extend', 'drain', 'join', 'split',
+  // collections and strings
+  'Vec', 'HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'String', 'Box', 'Rc', 'Arc', 'new', 'with_capacity',
+  'push', 'pop', 'insert', 'remove', 'get', 'get_mut', 'contains', 'contains_key', 'entry', 'or_insert',
+  'or_insert_with', 'or_default', 'keys', 'values', 'values_mut', 'len', 'is_empty', 'first', 'clear',
+  'starts_with', 'ends_with', 'trim', 'to_lowercase', 'to_uppercase', 'chars', 'lines', 'format',
+  // numbers
+  'abs', 'saturating_sub', 'saturating_add', 'checked_sub', 'checked_add', 'clamp', 'pow', 'max_by', 'min_by',
+  // serde
+  'serde_json', 'to_value', 'from_value', 'from_str', 'to_string_pretty', 'Value',
+]);
+const MACROS = new Set(['vec', 'format', 'println', 'eprintln', 'print', 'write', 'writeln', 'panic', 'assert', 'assert_eq',
+  'assert_ne', 'debug_assert', 'matches', 'json', 'unreachable', 'todo', 'unimplemented']);
+const LABEL_IDENTIFIERS = new Set(['identifier', 'field_identifier', 'type_identifier', 'shorthand_field_identifier', 'primitive_type']);
+const FLOW_IDENTIFIERS = new Set(['identifier']);
+const WRAPPERS = { parenthesized_expression: null, reference_expression: 'value' };
+const NOISE = new Set(['line_comment', 'block_comment', 'attribute_item', 'inner_attribute_item', 'use_declaration',
+  'extern_crate_declaration', 'visibility_modifier', 'mutable_specifier', 'lifetime', 'type_parameters', 'type_arguments',
+  'where_clause', 'empty_statement']);
+const NOISE_FIELDS = new Set(['return_type', 'type_parameters', 'type_arguments']);
+const FUNCTIONS = new Set(['function_item', 'closure_expression']);
+const LOOPS = new Set(['for_expression', 'while_expression', 'loop_expression']);
+const STRINGS = new Set(['string_literal', 'raw_string_literal', 'char_literal', 'line_comment', 'block_comment']);
+
+/** Set by sourceFiles: whether #[cfg(test)] items are read. */
+const options = { includeTests: false };
+
+/**
+ * Whether an attribute is #[cfg(test)] or #[test].
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isTestAttribute(node) {
+  return ['attribute_item', 'inner_attribute_item'].includes(node.type) && /^#!?\[\s*(cfg\s*\(\s*test\s*\)|test)\s*\]$/.test(node.text.replace(/\s+/g, ''));
+}
+
+/**
+ * Whether an item is marked as test-only by the attributes in front of it. Rust keeps unit tests inline in
+ * a #[cfg(test)] mod, so test files can't be skipped by path alone.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isTestItem(node) {
+  if (options.includeTests || !node.parent || !node.type.endsWith('_item')) return false;
+  const siblings = node.parent.nodes;
+  for (let i = siblings.indexOf(node) - 1; i >= 0; i -= 1) {
+    const sibling = siblings[i];
+    if (sibling.type === 'line_comment' || sibling.type === 'block_comment') continue;
+    if (sibling.type !== 'attribute_item') return false;
+    if (isTestAttribute(sibling)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a whole file is test-only (#![cfg(test)] at the top).
+ * @param {object} root
+ * @returns {boolean}
+ */
+function isTestFile(root) {
+  return !options.includeTests && root.nodes.some((child) => child.type === 'inner_attribute_item' && isTestAttribute(child));
+}
+
+/**
+ * A type annotation: the `type` field of a parameter, let, field or impl, but not the variant name in a pattern
+ * like Some(x), which is an identifier.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isTypeAnnotation(node) {
+  return node.field === 'type' && !['identifier', 'scoped_identifier'].includes(node.type);
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isNoise(node) {
+  return NOISE.has(node.type) || NOISE_FIELDS.has(node.field) || isTypeAnnotation(node) || isTestItem(node);
+}
+
+/**
+ * The last segment of a path or name, like `push` for `events.push` or `new` for `Vec::new`.
+ * @param {object} callee
+ * @returns {string}
+ */
+function lastName(callee) {
+  if (!callee) return '';
+  if (callee.type === 'field_expression') return (callee.get('field') || callee).text;
+  if (callee.type === 'scoped_identifier') return (callee.get('name') || callee).text;
+  if (callee.type === 'generic_function') return lastName(callee.get('function'));
+  return callee.text;
+}
+
+/**
+ * A short name for what a call does: a known function or method, or a generic call.
+ * @param {object} callee
+ * @returns {string}
+ */
+function calleeName(callee) {
+  if (!callee) return 'call';
+  const name = lastName(callee);
+  if (callee.type === 'field_expression') return KNOWN.has(name) ? name : 'method';
+  if (callee.type === 'scoped_identifier') {
+    const path = callee.get('path');
+    if (path && KNOWN.has(path.text) && KNOWN.has(name)) return `${path.text}::${name}`;
+    return KNOWN.has(name) ? name : 'call';
+  }
+  return KNOWN.has(name) ? name : 'call';
+}
+
+/**
+ * @param {object} node a macro_invocation
+ * @returns {string}
+ */
+function macroName(node) {
+  const name = (node.get('macro') || node).text;
+  return MACROS.has(name) ? `${name}!` : 'macro';
+}
+
+/**
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function stepOf(node, unwrap) {
+  switch (node.type) {
+    case 'call_expression': return calleeName(unwrap(node.get('function')));
+    case 'macro_invocation': return macroName(node);
+    case 'await_expression': return 'await';
+    case 'try_expression': return '?';
+    case 'return_expression': return 'return';
+    case 'if_expression': return 'if';
+    case 'match_expression': return 'switch';
+    case 'let_declaration': case 'assignment_expression': return 'assign';
+    case 'compound_assignment_expr': return 'accumulate';
+    case 'struct_expression': return 'build object';
+    case 'array_expression': return 'build array';
+    case 'break_expression': return 'break';
+    case 'continue_expression': return 'continue';
+    default:
+      if (LOOPS.has(node.type)) return 'loop';
+      return null;
+  }
+}
+
+/**
+ * The name actually called, for showing in the report.
+ * @param {object} node
+ * @param {string} step
+ * @param {Function} unwrap
+ * @returns {string}
+ */
+function stepName(node, step, unwrap) {
+  if (node.type === 'call_expression') return lastName(unwrap(node.get('function'))) || step;
+  if (node.type === 'macro_invocation') return `${(node.get('macro') || node).text}!`;
+  return step;
+}
+
+/**
+ * What kind of value an expression produces.
+ * @param {object} expression
+ * @param {Function} unwrap
+ * @returns {string}
+ */
+function valueKind(expression, unwrap) {
+  const expr = expression && unwrap(expression);
+  if (!expr) return 'none';
+  switch (expr.type) {
+    case 'await_expression': return `await:${valueKind(expr.namedNodes[0], unwrap)}`;
+    case 'try_expression': return `try:${valueKind(expr.namedNodes[0], unwrap)}`;
+    case 'call_expression': return `call:${calleeName(unwrap(expr.get('function')))}`;
+    case 'macro_invocation': return `macro:${macroName(expr)}`;
+    case 'struct_expression': return 'object';
+    case 'array_expression': case 'tuple_expression': return 'array';
+    case 'field_expression': case 'index_expression': return 'field';
+    case 'binary_expression': return `op:${expr.nodes.filter((child) => !child.named).map((child) => child.type).join(' ')}`;
+    case 'unary_expression': return `unary:${(expr.nodes.find((child) => !child.named) || {}).type}`;
+    case 'if_expression': case 'match_expression': return 'choice';
+    case 'identifier': case 'scoped_identifier': return 'copy';
+    case 'closure_expression': return 'function';
+    case 'block': return 'block';
+    case 'string_literal': case 'raw_string_literal': case 'char_literal': case 'integer_literal': case 'float_literal': case 'boolean_literal': return 'literal';
+    default: return 'value';
+  }
+}
+
+/**
+ * The identifiers a pattern binds.
+ * @param {object} pattern
+ * @returns {object[]}
+ */
+function targets(pattern) {
+  if (!pattern) return [];
+  switch (pattern.type) {
+    case 'identifier': return [pattern];
+    case 'shorthand_field_identifier': return [pattern];
+    case 'tuple_struct_pattern': return pattern.namedNodes.filter((child) => child.field !== 'type').flatMap(targets);
+    case 'struct_pattern': return pattern.namedNodes.filter((child) => child.field !== 'type').flatMap(targets);
+    case 'field_pattern': return pattern.get('pattern') ? targets(pattern.get('pattern')) : pattern.namedNodes.filter((child) => child.type === 'shorthand_field_identifier');
+    case 'tuple_pattern': case 'slice_pattern': case 'ref_pattern': case 'mut_pattern': case 'reference_pattern':
+    case 'or_pattern': case 'match_pattern': case 'captured_pattern':
+      return pattern.namedNodes.flatMap(targets);
+    default: return [];
+  }
+}
+
+/**
+ * Records the variables a node defines, and returns the identifiers that were names rather than reads.
+ * @param {object} node
+ * @param {Function} record
+ * @param {Function} unwrap
+ * @returns {object[]}
+ */
+function define(node, record, unwrap) {
+  const bind = (list, what) => {
+    list.forEach((id) => record(id.text, id.start, 'def', what));
+    return list;
+  };
+  switch (node.type) {
+    case 'parameters': case 'closure_parameters':
+      return bind(node.namedNodes.flatMap((param) => (param.type === 'parameter' ? targets(param.get('pattern')) : targets(param))), 'param');
+    case 'let_declaration': {
+      const value = node.get('value');
+      const pattern = node.get('pattern');
+      if (!value) return targets(pattern);
+      return bind(targets(pattern), pattern && pattern.type === 'identifier' ? valueKind(value, unwrap) : `unpack:${valueKind(value, unwrap)}`);
+    }
+    case 'let_condition': return bind(targets(node.get('pattern')), `match:${valueKind(node.get('value'), unwrap)}`);
+    case 'match_arm': return bind(targets(node.get('pattern')), 'match');
+    case 'assignment_expression': {
+      const left = node.get('left');
+      return left && left.type === 'identifier' ? bind([left], valueKind(node.get('right'), unwrap)) : [];
+    }
+    case 'compound_assignment_expr': {
+      const left = node.get('left');
+      const op = node.nodes.find((child) => !child.named);
+      return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`) : [];
+    }
+    case 'for_expression': return bind(targets(node.get('pattern')), 'element');
+    default: return [];
+  }
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isRead(node) {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (parent.type === 'scoped_identifier' || parent.type === 'scoped_type_identifier') return false;
+  if (parent.type === 'macro_invocation' && node.field === 'macro') return false;
+  if (['function_item', 'mod_item', 'const_item', 'static_item', 'struct_item', 'enum_item'].includes(parent.type) && node.field === 'name') return false;
+  if (parent.type === 'tuple_struct_pattern' && node.field === 'type') return false;
+  if (parent.type === 'generic_function' && node.field === 'function') return true;
+  return true;
+}
+
+/**
+ * How a read of a variable is used.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {string}
+ */
+function useKind(node, unwrap) {
+  const { parent, child } = holder(node, WRAPPERS);
+  if (!parent) return 'use';
+  switch (parent.type) {
+    case 'field_expression': {
+      if (child.field !== 'value') return 'use';
+      const outer = holder(parent, WRAPPERS);
+      if (outer.parent && outer.parent.type === 'call_expression' && outer.child.field === 'function') return `receiver:${calleeName(parent)}`;
+      if (outer.parent && ['assignment_expression', 'compound_assignment_expr'].includes(outer.parent.type) && outer.child.field === 'left') return 'write-field';
+      return 'read-field';
+    }
+    case 'index_expression': return parent.namedNodes[0] === child ? 'index-into' : 'index-by';
+    case 'call_expression': return child.field === 'function' ? 'invoke' : 'use';
+    case 'arguments': return `arg:${calleeName(parent.parent && unwrap(parent.parent.get('function')))}`;
+    case 'token_tree': return 'arg:macro';
+    case 'binary_expression': return `op:${parent.nodes.filter((c) => !c.named).map((c) => c.type).join(' ')}`;
+    case 'unary_expression': return `unary:${(parent.nodes.find((c) => !c.named) || {}).type}`;
+    case 'try_expression': return '?';
+    case 'return_expression': return 'return';
+    case 'closure_expression': return child.field === 'body' ? 'return' : 'use';
+    case 'if_expression': case 'while_expression': return 'condition';
+    case 'let_condition': return 'match-on';
+    case 'match_expression': return 'switch';
+    case 'field_initializer': case 'shorthand_field_initializer': case 'base_field_initializer': return 'into-object';
+    case 'array_expression': case 'tuple_expression': return 'into-array';
+    case 'await_expression': return 'await';
+    case 'for_expression': return child.field === 'value' ? 'iterate' : 'use';
+    case 'assignment_expression': return child.field === 'right' ? 'alias' : 'use';
+    case 'compound_assignment_expr': return child.field === 'right' ? 'op:accumulate' : 'use';
+    case 'let_declaration': return 'alias';
+    case 'block': return parent.namedNodes[parent.namedNodes.length - 1] === child ? 'return' : 'use';
+    case 'type_cast_expression': return 'cast';
+    default: return 'use';
+  }
+}
+
+/**
+ * Whether a literal value, like a number, string or a list of them.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isLiteral(node) {
+  if (['string_literal', 'raw_string_literal', 'char_literal', 'integer_literal', 'float_literal', 'boolean_literal', 'negative_literal'].includes(node.type)) return true;
+  if (['array_expression', 'tuple_expression', 'unary_expression', 'parenthesized_expression'].includes(node.type)) return node.namedNodes.filter((child) => !STRINGS.has(child.type) || !child.type.endsWith('comment')).every(isLiteral);
+  return false;
+}
+
+/**
+ * Items that only declare data, which look alike by design: const and static items with literal values, and
+ * struct, enum, type and trait declarations without bodies.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isDeclaration(node) {
+  if (['const_item', 'static_item'].includes(node.type)) {
+    const value = node.get('value');
+    return !value || isLiteral(value);
+  }
+  return ['struct_item', 'enum_item', 'type_item', 'union_item', 'mod_item', 'function_signature_item', 'associated_type', 'macro_definition'].includes(node.type)
+    && !(node.type === 'mod_item' && node.get('body'));
+}
+
+/**
+ * The one expression a body consists of, or null when it has statements: `{ x }`, `{ x; }` or a bare closure body.
+ * @param {object|null} body
+ * @returns {object|null}
+ */
+function soleExpression(body) {
+  if (!body) return null;
+  if (body.type !== 'block') return body;
+  const statements = body.namedNodes.filter((child) => !isNoise(child));
+  if (statements.length !== 1) return null;
+  const only = statements[0];
+  if (only.type === 'expression_statement') return only.namedNodes[0] || null;
+  return /_(declaration|item)$/.test(only.type) ? null : only;
+}
+
+/**
+ * Whether an argument just passes along something the function already has: a name, self, a field, a path or a
+ * literal, possibly borrowed.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isPlainArgument(node) {
+  if (['reference_expression', 'parenthesized_expression', 'unary_expression'].includes(node.type)) return node.namedNodes.length === 1 && isPlainArgument(node.namedNodes[0]);
+  if (node.type === 'field_expression') return isPlainArgument(node.get('value'));
+  return ['identifier', 'self', 'scoped_identifier'].includes(node.type) || isLiteral(node) || node.type.endsWith('comment');
+}
+
+/**
+ * Whether an expression only hands its inputs to another function, like `gather(state, id, content, mode, false)`
+ * or `Ok(self.inner.get(id)?)`. A wrapper like that is shaped by its parameter list, not by what it does.
+ * @param {object} expr
+ * @returns {boolean}
+ */
+function isForwarding(expr) {
+  if (!expr) return false;
+  if (expr.type === 'try_expression' || expr.type === 'await_expression') return isForwarding(expr.namedNodes[0]);
+  if (expr.type !== 'call_expression') return false;
+  const args = (expr.get('arguments') || { namedNodes: [] }).namedNodes;
+  const callee = expr.get('function');
+  if (callee && /^(Ok|Some|Err|Box::new)$/.test(callee.text) && args.length === 1) return isForwarding(args[0]) || isPlainArgument(args[0]);
+  if (!callee || !['identifier', 'scoped_identifier', 'field_expression', 'generic_function'].includes(callee.type)) return false;
+  if (callee.type === 'field_expression' && !isPlainArgument(callee.get('value'))) return false;
+  return args.every(isPlainArgument);
+}
+
+/**
+ * Whether an expression dispatches on an enum to the value each variant holds, like
+ * `match self { Spatial::None(c) => c.distance(a, b), Spatial::Grid(c) => c.distance(a, b) }`. This is Rust's
+ * stand-in for a virtual call, so every method of such an enum looks the same by design.
+ * @param {object} expr
+ * @returns {boolean}
+ */
+function isDispatch(expr) {
+  if (!expr || expr.type !== 'match_expression') return false;
+  const value = expr.get('value');
+  if (!value || !/^[&*]?self$/.test(value.text.replace(/\s+/g, ''))) return false;
+  const arms = (expr.get('body') || { namedNodes: [] }).namedNodes.filter((arm) => arm.type === 'match_arm');
+  return arms.length > 1 && arms.every((arm) => {
+    const bound = targets(arm.get('pattern'));
+    const result = arm.get('value');
+    return bound.length === 1 && Boolean(result) && result.text.startsWith(`${bound[0].text}.`);
+  });
+}
+
+/**
+ * Whether a function only builds its struct from what it was given, like `fn new(a, b) -> Self { Self { a, b } }`,
+ * or is a one-line builder setter. Those look alike by design and can't be shared, so they aren't compared.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isWiring(node) {
+  if (node.type !== 'function_item') return false;
+  const expr = soleExpression(node.get('body'));
+  if (!expr) return false;
+  if (isForwarding(expr) || isDispatch(expr)) return true;
+  if (expr.type !== 'struct_expression') return false;
+  const fields = expr.get('body');
+  return Boolean(fields) && fields.namedNodes.every((field) => {
+    if (field.type === 'shorthand_field_initializer' || field.type === 'base_field_initializer') return true;
+    if (field.type !== 'field_initializer') return field.type.endsWith('comment');
+    const value = field.get('value');
+    return Boolean(value) && (value.type === 'identifier' || isLiteral(value) || /^(Default::default|Vec::new|HashMap::new|HashSet::new|BTreeMap::new|String::new|None)\(?\)?$/.test(value.text));
+  });
+}
+
+/**
+ * @param {object} node
+ * @returns {object[]|null}
+ */
+function runOf(node) {
+  if (['source_file', 'block', 'declaration_list', 'match_block', 'field_initializer_list'].includes(node.type)) {
+    if (node.type === 'source_file' && isTestFile(node)) return null;
+    return node.namedNodes;
+  }
+  return null;
+}
+
+/**
+ * The name a function is known by where it is defined.
+ * @param {object} fn
+ * @returns {string}
+ */
+function ownName(fn) {
+  if (fn.type === 'function_item') return (fn.get('name') || fn).text;
+  const { parent, child } = holder(fn, WRAPPERS);
+  if (!parent) return '(closure)';
+  if (parent.type === 'let_declaration') return (parent.get('pattern') || parent).text.slice(0, 40);
+  if (parent.type === 'field_initializer') return (parent.get('field') || parent).text;
+  if (parent.type === 'arguments' && parent.parent && parent.parent.type === 'call_expression') {
+    const callee = lastName(parent.parent.get('function'));
+    return `(closure in ${callee.length > 40 ? `${callee.slice(0, 37)}...` : callee})`;
+  }
+  return child === fn ? '(closure)' : '(closure)';
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isFunction(node) {
+  if (!FUNCTIONS.has(node.type) || !node.get('body') || isWiring(node) || insideTest(node)) return false;
+  // A closure that is one expression, like `|| InvalidAction(format!(...))`, is part of the function around it.
+  // rustfmt spreads it over several lines, but on its own it is too small to share.
+  return !(node.type === 'closure_expression' && soleExpression(node.get('body')));
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function insideTest(node) {
+  for (let current = node; current; current = current.parent) {
+    if (isTestItem(current)) return true;
+    if (!current.parent && isTestFile(current)) return true;
+  }
+  return false;
+}
+
+/**
+ * The function's name with its enclosing impls, traits, modules and functions, like "Grid::path > (closure in map)".
+ * @param {object} fn
+ * @returns {string}
+ */
+function qualifiedName(fn) {
+  let name = ownName(fn);
+  for (let node = fn.parent; node; node = node.parent) {
+    if (node.type === 'impl_item') {
+      const type = (node.get('type') || node).text.replace(/<.*$/, '');
+      const trait = node.get('trait');
+      name = `${trait ? `<${type} as ${trait.text.replace(/<.*$/, '')}>` : type}::${name}`;
+    } else if (node.type === 'trait_item') name = `${(node.get('name') || node).text}::${name}`;
+    else if (node.type === 'mod_item') name = `${(node.get('name') || node).text}::${name}`;
+    else if (FUNCTIONS.has(node.type) && node.get('body')) name = `${ownName(node)} > ${name}`;
+  }
+  return name;
+}
+
+/**
+ * Lines that hold code, leaving out blanks and comments.
+ * @param {string} text
+ * @returns {number}
+ */
+function codeLines(text) {
+  return countCode(text.replace(/\/\*[\s\S]*?\*\//g, ''), ['//']);
+}
+
+const rust = adapter({
+  name: 'Rust',
+  pattern: /\.rs$/,
+  skipped: /(^|\/)target\//,
+  tests: /(^|\/)(tests|benches)\/|(^|\/)tests?\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
+  grammar: 'tree-sitter-rust.wasm',
+  known: KNOWN,
+  identifiers: LABEL_IDENTIFIERS,
+  strings: STRINGS,
+  interpolations: new Set(),
+  numbers: new Set(['integer_literal', 'float_literal']),
+  wrappers: WRAPPERS,
+  isNoise,
+  stepOf,
+  stepName,
+  runOf,
+  skippedInRow: (node) => isDeclaration(node) || isWiring(node) || isTestItem(node),
+  isFunction,
+  qualifiedName,
+  flowEvents: (fn, unwrap) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), FLOW_IDENTIFIERS),
+  codeLines,
+});
+
+// Walk past #[cfg(test)] items and test-only files, so their functions and rows are left out.
+rust.all = (node) => {
+  if (!node.parent && isTestFile(node)) return [];
+  return node.nodes.filter((child) => !isTestItem(child));
+};
+rust.options = options;
+
+// Count a function's lines from its body. rustfmt puts each parameter on its own line once a signature is long,
+// so counting the signature makes short functions look big.
+rust.lines = (node) => {
+  const span = node.type === 'function_item' && node.get('body') ? node.get('body') : node;
+  return node.doc.rows[span.endRow + 1] - node.doc.rows[span.startRow];
+};
+
+module.exports = rust;
