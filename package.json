@@ -1,15 +1,23 @@
 {
   "name": "dry-detector",
   "version": "0.1.0",
-  "description": "Finds near-duplicate code a branch adds in JavaScript, TypeScript, Python and C#, and scores how DRY the code is",
+  "description": "Finds near-duplicate code a branch adds in JavaScript, TypeScript, Python, C# and Rust, and scores how DRY the code is",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andrew-elmore/dryness-detector.git"
+  },
   "bin": {
     "dry-check": "bin/dry-check.js"
   },
+  "files": [
+    "bin",
+    "src",
+    "grammars"
+  ],
   "engines": {
     "node": ">=14.17"
   },
   "license": "UNLICENSED",
-  "private": true,
   "dependencies": {
     "typescript": "^5.9.3",
     "web-tree-sitter": "0.25.10"

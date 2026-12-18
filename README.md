@@ -2,7 +2,19 @@
 
 Finds functions and blocks of code that closely copy other code in the same repo, and scores how much duplicated code there is. It reads JavaScript, TypeScript (including JSX), Python and C#, so a .NET solution with a React front end is checked as one codebase. It can compare your branch with the branch it will merge into, or check the whole codebase on its own.
 
-JavaScript and TypeScript need Node 14.17 or newer. C# and Python need Node 18 or newer; on an older Node, a repo with C# or Python files stops with a message saying so. Install with `npm install` in this folder.
+## Install
+
+```
+npm install --global dry-detector
+```
+
+Or add it to a project's dev dependencies and run it with `npx dry-check`:
+
+```
+npm install --save-dev dry-detector
+```
+
+JavaScript and TypeScript need Node 14.17 or newer. C#, Python and Rust need Node 18 or newer; on an older Node, a repo with C#, Python or Rust files stops with a message saying so.
 
 ## Run it
 
