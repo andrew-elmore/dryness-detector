@@ -6,6 +6,9 @@
     "type": "git",
     "url": "git+https://github.com/andrew-elmore/dryness-detector.git"
   },
+  "scripts": {
+    "test": "node test/run.js"
+  },
   "bin": {
     "dry-check": "bin/dry-check.js"
   },

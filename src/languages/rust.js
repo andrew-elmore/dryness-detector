@@ -507,7 +507,7 @@ const rust = adapter({
   name: 'Rust',
   pattern: /\.rs$/,
   skipped: /(^|\/)target\//,
-  tests: /(^|\/)(tests|benches)\/|(^|\/)tests?\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
+  tests: /(^|\/)(tests?|benches)\/|(^|\/)tests?\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
   grammar: 'tree-sitter-rust.wasm',
   known: KNOWN,
   identifiers: LABEL_IDENTIFIERS,

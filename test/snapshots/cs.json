@@ -1,0 +1,51 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 10,
+  "codeLines": 292,
+  "duplication": 3.42,
+  "maxDuplication": null,
+  "counts": {
+    "files": 9,
+    "functions": 12
+  },
+  "groups": [
+    {
+      "cost": 10,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "Shop.Api/Controllers/OrdersController.cs",
+          "line": 40,
+          "endLine": 49,
+          "name": "OrdersController.Get",
+          "lines": 10,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "Shop.Api/Controllers/SuppliersController.cs",
+          "line": 22,
+          "endLine": 31,
+          "name": "SuppliersController.Get",
+          "lines": 10,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "FirstOrDefaultAsync",
+        "await",
+        "if",
+        "build object",
+        "NotFound",
+        "return",
+        "ToDto",
+        "Ok",
+        "return"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 9,
+  "codeLines": 391,
+  "duplication": 2.3,
+  "maxDuplication": null,
+  "counts": {
+    "files": 16,
+    "functions": 24
+  },
+  "groups": [
+    {
+      "cost": 9,
+      "kind": "block",
+      "members": [
+        {
+          "file": "client/src/pages/OrderHistory.jsx",
+          "line": 18,
+          "endLine": 26,
+          "name": "OrderHistory, lines 18-26",
+          "lines": 9,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "client/src/pages/OrdersPage.jsx",
+          "line": 17,
+          "endLine": 25,
+          "name": "OrdersPage, lines 17-25",
+          "lines": 9,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "<li>",
+        "map",
+        "<ul>",
+        "return"
+      ]
+    }
+  ]
+}

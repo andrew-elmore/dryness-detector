@@ -1,0 +1,88 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 26,
+  "codeLines": 1088,
+  "duplication": 2.39,
+  "maxDuplication": null,
+  "counts": {
+    "files": 12,
+    "functions": 43
+  },
+  "groups": [
+    {
+      "cost": 17,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "src/http/articles/mod.rs",
+          "line": 395,
+          "endLine": 432,
+          "name": "favorite_article",
+          "lines": 13,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/http/articles/mod.rs",
+          "line": 435,
+          "endLine": 467,
+          "name": "unfavorite_article",
+          "lines": 13,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "sqlx::query_scalar!",
+        "fetch_optional",
+        "await",
+        "?",
+        "ok_or",
+        "?",
+        "assign",
+        "article_by_id",
+        "await",
+        "?",
+        "build object",
+        "Json",
+        "Ok"
+      ]
+    },
+    {
+      "cost": 9,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/http/users.rs",
+          "line": 142,
+          "endLine": 155,
+          "name": "get_current_user, lines 142-155",
+          "lines": 9,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/http/users.rs",
+          "line": 207,
+          "endLine": 215,
+          "name": "update_user, lines 207-215",
+          "lines": 9,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "to_jwt",
+        "build object",
+        "build object",
+        "Json",
+        "Ok"
+      ]
+    }
+  ]
+}

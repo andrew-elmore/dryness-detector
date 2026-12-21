@@ -1,0 +1,370 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 148,
+  "codeLines": 2743,
+  "duplication": 5.4,
+  "maxDuplication": null,
+  "counts": {
+    "files": 72,
+    "functions": 86
+  },
+  "groups": [
+    {
+      "cost": 55,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/Conduit/Features/Favorites/Add.cs",
+          "line": 31,
+          "endLine": 67,
+          "name": "Add.QueryHandler.Handle, lines 31-67",
+          "lines": 32,
+          "kept": true,
+          "similarity": 0.9583333333333334,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Followers/Add.cs",
+          "line": 34,
+          "endLine": 70,
+          "name": "Add.QueryHandler.Handle, lines 34-70",
+          "lines": 32,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Followers/Delete.cs",
+          "line": 33,
+          "endLine": 56,
+          "name": "Delete.QueryHandler.Handle, lines 33-56",
+          "lines": 20,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Favorites/Add.cs",
+          "line": 41,
+          "endLine": 54,
+          "name": "Add.QueryHandler.Handle, lines 41-54",
+          "lines": 12,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Favorites/Delete.cs",
+          "line": 37,
+          "endLine": 49,
+          "name": "Delete.QueryHandler.Handle, lines 37-49",
+          "lines": 12,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Followers/Add.cs",
+          "line": 44,
+          "endLine": 57,
+          "name": "Add.QueryHandler.Handle, lines 44-57",
+          "lines": 12,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "GetCurrentPersonId",
+        "FirstOrDefaultAsync",
+        "await",
+        "if",
+        "new call",
+        "throw",
+        "FirstOrDefaultAsync",
+        "await"
+      ]
+    },
+    {
+      "cost": 24,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/Conduit/Features/Users/Create.cs",
+          "line": 64,
+          "endLine": 71,
+          "name": "Create.Handler.Handle, lines 64-71",
+          "lines": 8,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Users/Create.cs",
+          "line": 73,
+          "endLine": 80,
+          "name": "Create.Handler.Handle, lines 73-80",
+          "lines": 8,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Users/Edit.cs",
+          "line": 148,
+          "endLine": 155,
+          "name": "Edit.Handler.Handle, lines 148-155",
+          "lines": 8,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Users/Edit.cs",
+          "line": 162,
+          "endLine": 169,
+          "name": "Edit.Handler.Handle, lines 162-169",
+          "lines": 8,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "if",
+        "Where",
+        "AnyAsync",
+        "await",
+        "new call",
+        "throw"
+      ]
+    },
+    {
+      "cost": 18,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "src/Conduit/Infrastructure/ConduitContext.cs",
+          "line": 82,
+          "endLine": 107,
+          "name": "ConduitContext.OnModelCreating > (callback to modelBuilder.Entity<FollowedPeople>)",
+          "lines": 12,
+          "kept": true,
+          "similarity": 0.8243697478991597,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Infrastructure/ConduitContext.cs",
+          "line": 69,
+          "endLine": 80,
+          "name": "ConduitContext.OnModelCreating > (callback to modelBuilder.Entity<ArticleFavorite>)",
+          "lines": 10,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Infrastructure/ConduitContext.cs",
+          "line": 58,
+          "endLine": 67,
+          "name": "ConduitContext.OnModelCreating > (callback to modelBuilder.Entity<ArticleTag>)",
+          "lines": 8,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "build object",
+        "HasKey",
+        "HasOne",
+        "WithMany",
+        "HasForeignKey",
+        "OnDelete",
+        "HasOne",
+        "WithMany"
+      ]
+    },
+    {
+      "cost": 17,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/Conduit/Features/Favorites/FavoritesController.cs",
+          "line": 9,
+          "endLine": 27,
+          "name": "(top level), lines 9-27",
+          "lines": 17,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Followers/FollowersController.cs",
+          "line": 9,
+          "endLine": 27,
+          "name": "(top level), lines 9-27",
+          "lines": 17,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "new call",
+        "Send",
+        "new call",
+        "Send"
+      ]
+    },
+    {
+      "cost": 12,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/Conduit/Features/Articles/Edit.cs",
+          "line": 157,
+          "endLine": 163,
+          "name": "Edit.Handler.Handle, lines 157-163",
+          "lines": 6,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Favorites/Add.cs",
+          "line": 72,
+          "endLine": 78,
+          "name": "Add.QueryHandler.Handle, lines 72-78",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Favorites/Delete.cs",
+          "line": 60,
+          "endLine": 66,
+          "name": "Delete.QueryHandler.Handle, lines 60-66",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "if",
+        "new call",
+        "throw",
+        "build object",
+        "build array",
+        "GetCurrentPersonId",
+        "PopulateFavorited",
+        "new call",
+        "return"
+      ]
+    },
+    {
+      "cost": 9,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/Conduit/Features/Favorites/Add.cs",
+          "line": 58,
+          "endLine": 66,
+          "name": "Add.QueryHandler.Handle, lines 58-66",
+          "lines": 9,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Followers/Add.cs",
+          "line": 61,
+          "endLine": 69,
+          "name": "Add.QueryHandler.Handle, lines 61-69",
+          "lines": 9,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "build object",
+        "new call",
+        "assign",
+        "AddAsync",
+        "await",
+        "SaveChangesAsync",
+        "await"
+      ]
+    },
+    {
+      "cost": 7,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/Conduit/Features/Articles/Delete.cs",
+          "line": 32,
+          "endLine": 39,
+          "name": "Delete.QueryHandler.Handle, lines 32-39",
+          "lines": 7,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Features/Comments/Delete.cs",
+          "line": 38,
+          "endLine": 45,
+          "name": "Delete.QueryHandler.Handle, lines 38-45",
+          "lines": 7,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "if",
+        "GetCurrentPersonId",
+        "new call",
+        "throw",
+        "Remove",
+        "SaveChangesAsync",
+        "await",
+        "return"
+      ]
+    },
+    {
+      "cost": 6,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "src/Conduit/Infrastructure/MigrationContextFactories.cs",
+          "line": 18,
+          "endLine": 25,
+          "name": "SqlServerMigrationContextFactory.CreateDbContext",
+          "lines": 7,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/Conduit/Infrastructure/MigrationContextFactories.cs",
+          "line": 8,
+          "endLine": 13,
+          "name": "SqliteMigrationContextFactory.CreateDbContext",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "new call",
+        "UseSqlServer"
+      ]
+    }
+  ]
+}

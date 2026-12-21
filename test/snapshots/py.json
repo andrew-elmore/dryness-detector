@@ -1,0 +1,50 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 5.060869565217391,
+  "codeLines": 193,
+  "duplication": 2.62,
+  "maxDuplication": null,
+  "counts": {
+    "files": 8,
+    "functions": 12
+  },
+  "groups": [
+    {
+      "cost": 5.060869565217391,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "app/routers/customers.py",
+          "line": 34,
+          "endLine": 40,
+          "name": "create_customer",
+          "lines": 6,
+          "kept": true,
+          "similarity": 0.8434782608695652,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/routers/orders.py",
+          "line": 40,
+          "endLine": 46,
+          "name": "create_order",
+          "lines": 6,
+          "kept": false,
+          "similarity": 0.8434782608695652,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "if",
+        "HTTPException",
+        "throw",
+        "insert_customer",
+        "assign",
+        "to_customer_view",
+        "assign",
+        "return"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 33,
+  "codeLines": 2603,
+  "duplication": 1.27,
+  "maxDuplication": null,
+  "counts": {
+    "files": 11,
+    "functions": 156
+  },
+  "groups": [
+    {
+      "cost": 14.000000000000002,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/languages/csharp.js",
+          "line": 407,
+          "endLine": 421,
+          "name": "(top level), lines 407-421",
+          "lines": 15,
+          "kept": true,
+          "similarity": 0.9333333333333333,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/languages/python.js",
+          "line": 352,
+          "endLine": 366,
+          "name": "(top level), lines 352-366",
+          "lines": 15,
+          "kept": false,
+          "similarity": 0.9333333333333333,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "build array",
+        "new Set",
+        "build array",
+        "new Set",
+        "build array",
+        "new Set",
+        "get",
+        "unwrap",
+        "calledName",
+        "ternary"
+      ]
+    },
+    {
+      "cost": 7,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/languages/python.js",
+          "line": 234,
+          "endLine": 240,
+          "name": "useKind, lines 234-240",
+          "lines": 7,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/languages/rust.js",
+          "line": 282,
+          "endLine": 288,
+          "name": "useKind, lines 282-288",
+          "lines": 7,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "if",
+        "return",
+        "holder",
+        "if",
+        "calleeName",
+        "return",
+        "if",
+        "build array",
+        "includes",
+        "return",
+        "return"
+      ]
+    },
+    {
+      "cost": 6,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/analyze.js",
+          "line": 438,
+          "endLine": 443,
+          "name": "analyze, lines 438-443",
+          "lines": 6,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/lifecycle.js",
+          "line": 505,
+          "endLine": 510,
+          "name": "findDiscrepancies, lines 505-510",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "new Map",
+        "loop",
+        "top",
+        "if",
+        "has",
+        "build array",
+        "set",
+        "get",
+        "push"
+      ]
+    },
+    {
+      "cost": 6,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/languages/python.js",
+          "line": 366,
+          "endLine": 371,
+          "name": "(top level), lines 366-371",
+          "lines": 6,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/languages/rust.js",
+          "line": 521,
+          "endLine": 526,
+          "name": "(top level), lines 521-526",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "isDocstring",
+        "isWiring",
+        "isConstant",
+        "define",
+        "useKind",
+        "collectFlow"
+      ]
+    }
+  ]
+}

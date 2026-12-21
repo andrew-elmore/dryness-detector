@@ -1,0 +1,255 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 85.84493506493506,
+  "codeLines": 1756,
+  "duplication": 4.89,
+  "maxDuplication": null,
+  "counts": {
+    "files": 70,
+    "functions": 63
+  },
+  "groups": [
+    {
+      "cost": 39,
+      "kind": "block",
+      "members": [
+        {
+          "file": "app/api/routes/authentication.py",
+          "line": 41,
+          "endLine": 53,
+          "name": "login, lines 41-53",
+          "lines": 13,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/api/routes/authentication.py",
+          "line": 81,
+          "endLine": 93,
+          "name": "register, lines 81-93",
+          "lines": 13,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/api/routes/users.py",
+          "line": 23,
+          "endLine": 35,
+          "name": "retrieve_current_user, lines 23-35",
+          "lines": 13,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/api/routes/users.py",
+          "line": 61,
+          "endLine": 73,
+          "name": "update_current_user, lines 61-73",
+          "lines": 13,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "get_secret_value",
+        "str",
+        "create_access_token_for_user",
+        "assign",
+        "UserWithToken",
+        "UserInResponse",
+        "return"
+      ]
+    },
+    {
+      "cost": 16.428571428571427,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "app/api/routes/profiles.py",
+          "line": 32,
+          "endLine": 54,
+          "name": "follow_for_user",
+          "lines": 20,
+          "kept": true,
+          "similarity": 0.8214285714285714,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/api/routes/profiles.py",
+          "line": 62,
+          "endLine": 84,
+          "name": "unsubscribe_from_user",
+          "lines": 20,
+          "kept": false,
+          "similarity": 0.8214285714285714,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "Depends",
+        "get_current_user_authorizer",
+        "Depends",
+        "get_repository",
+        "Depends",
+        "if",
+        "HTTPException",
+        "throw",
+        "if",
+        "HTTPException",
+        "throw",
+        "add_user_into_followers",
+        "await",
+        "build object",
+        "copy",
+        "ProfileInResponse",
+        "return"
+      ]
+    },
+    {
+      "cost": 12,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "app/db/repositories/profiles.py",
+          "line": 50,
+          "endLine": 61,
+          "name": "ProfilesRepository.add_user_into_followers",
+          "lines": 12,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/db/repositories/profiles.py",
+          "line": 63,
+          "endLine": 74,
+          "name": "ProfilesRepository.remove_user_from_followers",
+          "lines": 12,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "transaction",
+        "subscribe_user_to_another",
+        "await",
+        "with"
+      ]
+    },
+    {
+      "cost": 12,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "app/services/articles.py",
+          "line": 9,
+          "endLine": 15,
+          "name": "check_article_exists",
+          "lines": 6,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/services/authentication.py",
+          "line": 5,
+          "endLine": 11,
+          "name": "check_username_is_taken",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/services/authentication.py",
+          "line": 14,
+          "endLine": 20,
+          "name": "check_email_is_taken",
+          "lines": 6,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "try",
+        "get_article_by_slug",
+        "await",
+        "return",
+        "return"
+      ]
+    },
+    {
+      "cost": 5.279999999999999,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "app/db/repositories/articles.py",
+          "line": 282,
+          "endLine": 292,
+          "name": "ArticlesRepository.remove_article_from_favorites",
+          "lines": 11,
+          "kept": true,
+          "similarity": 0.8799999999999999,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/db/repositories/articles.py",
+          "line": 275,
+          "endLine": 280,
+          "name": "ArticlesRepository.add_article_into_favorites",
+          "lines": 6,
+          "kept": false,
+          "similarity": 0.8799999999999999,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "remove_article_from_favorites",
+        "await"
+      ]
+    },
+    {
+      "cost": 1.1363636363636371,
+      "kind": "block",
+      "members": [
+        {
+          "file": "app/api/routes/profiles.py",
+          "line": 37,
+          "endLine": 52,
+          "name": "follow_for_user, lines 37-52",
+          "lines": 14,
+          "kept": true,
+          "similarity": 0.9025974025974026,
+          "alreadyCounted": false
+        },
+        {
+          "file": "app/api/routes/profiles.py",
+          "line": 67,
+          "endLine": 82,
+          "name": "unsubscribe_from_user, lines 67-82",
+          "lines": 14,
+          "kept": false,
+          "similarity": 0.9025974025974026,
+          "alreadyCounted": true
+        }
+      ],
+      "sharedSteps": [
+        "if",
+        "HTTPException",
+        "throw",
+        "if",
+        "HTTPException",
+        "throw",
+        "add_user_into_followers",
+        "await"
+      ]
+    }
+  ]
+}

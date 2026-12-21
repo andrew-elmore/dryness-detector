@@ -1,0 +1,243 @@
+{
+  "mode": "all",
+  "branch": "fixture",
+  "score": 87.1,
+  "codeLines": 2050,
+  "duplication": 4.25,
+  "maxDuplication": null,
+  "counts": {
+    "files": 38,
+    "functions": 91
+  },
+  "groups": [
+    {
+      "cost": 23,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/components/Profile.js",
+          "line": 85,
+          "endLine": 109,
+          "name": "(top level), lines 85-109",
+          "lines": 23,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/ProfileFavorites.js",
+          "line": 26,
+          "endLine": 50,
+          "name": "(top level), lines 26-50",
+          "lines": 23,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "onUnload",
+        "<Link>",
+        "<li>",
+        "<Link>",
+        "<li>",
+        "<ul>",
+        "return"
+      ]
+    },
+    {
+      "cost": 16,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/components/Editor.js",
+          "line": 106,
+          "endLine": 122,
+          "name": "Editor.render, lines 106-122",
+          "lines": 16,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/Register.js",
+          "line": 68,
+          "endLine": 84,
+          "name": "Register.render, lines 68-84",
+          "lines": 16,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "<input>",
+        "<fieldset>",
+        "<input>",
+        "<fieldset>"
+      ]
+    },
+    {
+      "cost": 16,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/components/Settings.js",
+          "line": 68,
+          "endLine": 84,
+          "name": "SettingsForm.render, lines 68-84",
+          "lines": 16,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/Settings.js",
+          "line": 96,
+          "endLine": 112,
+          "name": "SettingsForm.render, lines 96-112",
+          "lines": 16,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "updateState",
+        "<input>",
+        "<fieldset>",
+        "updateState",
+        "<input>",
+        "<fieldset>"
+      ]
+    },
+    {
+      "cost": 9,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/components/Article/index.js",
+          "line": 22,
+          "endLine": 31,
+          "name": "(top level), lines 22-31",
+          "lines": 9,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/Profile.js",
+          "line": 78,
+          "endLine": 87,
+          "name": "(top level), lines 78-87",
+          "lines": 9,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "get",
+        "forArticle",
+        "build array",
+        "Promise.all",
+        "onLoad",
+        "onUnload"
+      ]
+    },
+    {
+      "cost": 8.100000000000001,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/components/Home/MainView.js",
+          "line": 32,
+          "endLine": 41,
+          "name": "GlobalFeedTab, lines 32-41",
+          "lines": 10,
+          "kept": true,
+          "similarity": 0.9,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/Home/MainView.js",
+          "line": 14,
+          "endLine": 22,
+          "name": "YourFeedTab, lines 14-22",
+          "lines": 9,
+          "kept": false,
+          "similarity": 0.9,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "ternary",
+        "<a>",
+        "<li>",
+        "return"
+      ]
+    },
+    {
+      "cost": 8,
+      "kind": "block",
+      "members": [
+        {
+          "file": "src/components/Login.js",
+          "line": 48,
+          "endLine": 56,
+          "name": "Login.render, lines 48-56",
+          "lines": 8,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/Register.js",
+          "line": 55,
+          "endLine": 63,
+          "name": "Register.render, lines 55-63",
+          "lines": 8,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "<h1>",
+        "<Link>",
+        "<p>",
+        "<ListErrors>"
+      ]
+    },
+    {
+      "cost": 7,
+      "kind": "functions",
+      "members": [
+        {
+          "file": "src/components/Article/index.js",
+          "line": 64,
+          "endLine": 72,
+          "name": "Article.render > (callback to this.props.article.tagList.map)",
+          "lines": 9,
+          "kept": true,
+          "similarity": 1,
+          "alreadyCounted": false
+        },
+        {
+          "file": "src/components/ArticlePreview.js",
+          "line": 65,
+          "endLine": 71,
+          "name": "ArticlePreview > (callback to article.tagList.map)",
+          "lines": 7,
+          "kept": false,
+          "similarity": 1,
+          "alreadyCounted": false
+        }
+      ],
+      "sharedSteps": [
+        "<li>",
+        "return"
+      ]
+    }
+  ]
+}
