@@ -165,6 +165,24 @@ function adapter(spec) {
       return parse(this, text);
     },
     all: (node) => node.nodes,
+    tree: (node) => node.nodes,
+    comments: (root) => {
+      const found = [];
+      const visit = (node) => {
+        if (/comment$/.test(node.type)) found.push({ start: node.start, end: node.end });
+        else node.nodes.forEach(visit);
+      };
+      visit(root);
+      return found;
+    },
+    attachments: spec.attachments || new Set(),
+    containers: spec.containers || new Set(),
+    codeLineFlags: (root) => {
+      const { rows } = root.doc;
+      const flags = new Uint8Array(rows.length);
+      for (let line = 1; line < rows.length; line += 1) flags[line] = rows[line] - rows[line - 1];
+      return flags;
+    },
     children,
     label,
     stepOf: (node) => (node.named ? spec.stepOf(node, unwrap) : null),
@@ -201,6 +219,7 @@ function collectFlow(fn, define, isRead, useKind, identifiers) {
     events.get(name).push({ pos, kind, what });
   };
   const visit = (node) => {
+    if (node.dryCheckIgnored) return;
     for (const used of define(node, record) || []) taken.add(used);
     if (identifiers.has(node.type) && !taken.has(node) && isRead(node)) record(node.text, node.start, 'use', useKind(node));
     for (const child of node.nodes) visit(child);

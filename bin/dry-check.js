@@ -8,6 +8,9 @@ const { analyzeLifecycles } = require('../src/lifecycle');
 const javascript = require('../src/languages/javascript');
 
 const MIN_GROWTH = 1;
+const CONFIG_FILE = '.drycheckrc.json';
+const DEFAULTS = { base: 'develop', threshold: 0.8, minLines: 6, includeTests: false, maxDuplication: null };
+const CONFIG_TYPES = { base: 'string', threshold: 'number', minLines: 'number', includeTests: 'boolean', maxDuplication: 'number' };
 
 const USAGE = `Usage: dry-check [base-branch] [options]
        dry-check --all [options]
@@ -16,7 +19,7 @@ const USAGE = `Usage: dry-check [base-branch] [options]
 Scores how much near-duplicate code the current branch has compared with
 base-branch (default: develop), and lists the functions the branch added or
 changed that closely match other code in the repo, whole functions or copied blocks. Lower scores are drier.
-Reads JavaScript, TypeScript, Python and C# (C# and Python need Node 18+).
+Reads JavaScript, TypeScript, Python, C# and Rust (C#, Python and Rust need Node 18+).
 
 With --all there is no comparison: it scores the whole codebase as it is now
 and lists every group of near-duplicate functions, biggest savings first.
@@ -28,33 +31,121 @@ Options:
   --threshold <0-1>   how alike two functions must be to count (default 0.8)
   --min-lines <n>     ignore functions shorter than this many code lines (default 6)
   --include-tests     also check test files
+  --no-include-tests  skip test files, even when the config file includes them
+  --max-duplication <percent>
+                      fail when more than this percent of the code is near-copies
+  --config <file>     read options from this file (default: ${CONFIG_FILE} at the repo root)
   --json              print the result as JSON
   -h, --help          show this help
 
-Exit code is 1 when the branch scores worse than the base, 0 otherwise.
-With --all the exit code is 0.`;
+Options on the command line override the config file.
+
+A "dry-check-ignore" comment leaves out the function below it, and a file with a
+"dry-check-ignore-file" comment is not read.
+
+Exit code is 1 when the branch scores worse than the base, or when the
+duplication is above --max-duplication; 0 otherwise. It is 2 when the check
+cannot run, like for a bad option, a bad config file or a missing branch.`;
 
 /**
+ * Reads the command line. Only the options it gives are set, so they can override the config file.
  * @param {string[]} argv
- * @returns {{base: string, all: boolean, lifecycle: boolean, threshold: number, minLines: number, includeTests: boolean, json: boolean, help: boolean}}
+ * @returns {{all: boolean, lifecycle: boolean, json: boolean, help: boolean, config: string|null, given: object}}
  */
 function parseArgs(argv) {
-  const options = { base: 'develop', all: false, lifecycle: false, threshold: 0.8, minLines: 6, includeTests: false, json: false, help: false };
+  const options = { all: false, lifecycle: false, json: false, help: false, config: null, given: {} };
+  const { given } = options;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    const value = () => {
+      i += 1;
+      if (argv[i] === undefined || !argv[i].trim()) throw new Error(`${arg} needs a value`);
+      return argv[i];
+    };
+    const number = () => {
+      const text = value();
+      return /^\s*-?(\d+\.?\d*|\.\d+)\s*$/.test(text) ? Number(text) : NaN;
+    };
     if (arg === '-h' || arg === '--help') options.help = true;
     else if (arg === '--json') options.json = true;
     else if (arg === '--all') options.all = true;
     else if (arg === '--lifecycle') options.lifecycle = true;
-    else if (arg === '--include-tests') options.includeTests = true;
-    else if (arg === '--threshold') options.threshold = Number(argv[(i += 1)]);
-    else if (arg === '--min-lines') options.minLines = Number(argv[(i += 1)]);
+    else if (arg === '--include-tests') given.includeTests = true;
+    else if (arg === '--no-include-tests') given.includeTests = false;
+    else if (arg === '--threshold') given.threshold = number();
+    else if (arg === '--min-lines') given.minLines = number();
+    else if (arg === '--max-duplication') given.maxDuplication = number();
+    else if (arg === '--config') options.config = value();
     else if (arg.startsWith('-')) throw new Error(`Unknown option ${arg}`);
-    else options.base = arg;
+    else given.base = arg;
   }
-  if (!(options.threshold > 0 && options.threshold <= 1)) throw new Error('--threshold must be between 0 and 1');
-  if (!(options.minLines >= 1)) throw new Error('--min-lines must be 1 or more');
   return options;
+}
+
+/**
+ * Reads the config file: the one given with --config, or the one at the repo root when there is one.
+ * @param {string} root
+ * @param {string|null} file
+ * @returns {object}
+ */
+function readConfig(root, file) {
+  const where = file ? path.resolve(file) : path.join(root, CONFIG_FILE);
+  if (!file && !fs.existsSync(where)) return {};
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(where, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (error) {
+    throw new Error(`Could not read ${where}: ${error.message}`);
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${where} must hold a JSON object`);
+  for (const [key, value] of Object.entries(config)) {
+    if (!Object.prototype.hasOwnProperty.call(CONFIG_TYPES, key)) throw new Error(`${where}: unknown option "${key}"`);
+    if (typeof value !== CONFIG_TYPES[key]) throw new Error(`${where}: "${key}" must be a ${CONFIG_TYPES[key]}`);
+  }
+  return config;
+}
+
+/**
+ * The options to run with: the defaults, then the config file, then the command line.
+ * @param {object} args from parseArgs
+ * @param {string} root
+ * @returns {{base: string, all: boolean, lifecycle: boolean, threshold: number, minLines: number, includeTests: boolean, maxDuplication: number|null, json: boolean}}
+ */
+function resolveOptions(args, root) {
+  const options = { ...DEFAULTS, ...readConfig(root, args.config), ...args.given, all: args.all, lifecycle: args.lifecycle, json: args.json };
+  if (!(options.threshold > 0 && options.threshold <= 1)) throw new Error('threshold must be between 0 and 1');
+  if (!(options.minLines >= 1)) throw new Error('minLines must be 1 or more');
+  if (options.maxDuplication !== null && !(options.maxDuplication >= 0 && options.maxDuplication <= 100)) throw new Error('maxDuplication must be a percent from 0 to 100');
+  return options;
+}
+
+/**
+ * How much of the code is near-copies, as a percent of the code lines read, to two decimals so the limit is
+ * checked against the number shown.
+ * @param {number} score
+ * @param {number} lines
+ * @returns {number}
+ */
+function duplication(score, lines) {
+  return lines ? Math.round((score / lines) * 10000) / 100 : 0;
+}
+
+/**
+ * @param {number} value
+ * @param {number|null} limit
+ * @returns {boolean}
+ */
+function withinLimit(value, limit) {
+  return limit === null || value <= limit;
+}
+
+/**
+ * @param {number|null} limit
+ * @param {boolean} passed
+ * @returns {string}
+ */
+function limitText(limit, passed) {
+  return limit === null ? '' : `   limit: ${limit}% (${passed ? 'passed' : 'failed'})`;
 }
 
 /**
@@ -198,6 +289,7 @@ function formatReport(report) {
   out.push(`Read ${counts.files} files, ${counts.functions} functions of ${report.options.minLines}+ code lines, ${counts.touched} of them added or changed on this branch.`);
   out.push('');
   out.push(`Score  ${refs.baseRef}: ${fixed(baseScore)}   this branch: ${fixed(branchScore)}   change: ${delta >= 0 ? '+' : ''}${fixed(delta)} (${verdict})`);
+  out.push(`Duplication  ${refs.baseRef}: ${report.duplication.base.toFixed(2)}% of ${report.codeLines.base} code lines   this branch: ${report.duplication.branch.toFixed(2)}% of ${report.codeLines.branch}${limitText(report.options.maxDuplication, report.withinLimit)}`);
   out.push('The score is roughly how many lines of code are near-copies of other code. Lower is drier.');
   out.push('');
   if (!items.length) {
@@ -240,6 +332,7 @@ function formatWholeReport(report) {
   out.push(`Read ${counts.files} files, ${counts.functions} functions of ${options.minLines}+ code lines.`);
   out.push('');
   out.push(`Score: ${fixed(result.score)}`);
+  out.push(`Duplication: ${report.duplication.toFixed(2)}% of ${report.codeLines} code lines${limitText(options.maxDuplication, report.passed)}`);
   out.push('The score is roughly how many lines of code are near-copies of other code. Lower is drier.');
   out.push('');
   if (!report.groups.length) {
@@ -252,7 +345,7 @@ function formatWholeReport(report) {
     out.push(`${index + 1}. ${group.block ? 'copied block' : `${group.members.length} copies`}, about ${fixed(group.cost)} lines could be shared`);
     group.members.forEach((member, position) => {
       const { unit } = member;
-      const note = position === 0 ? (group.block ? 'kept' : 'longest') : `${percent(member.similarity)} alike${member.counted ? ', already counted as part of a copied function' : ''}`;
+      const note = position === 0 ? 'kept' : `${percent(member.similarity)} alike${member.counted ? ', already counted as part of a copied function' : ''}`;
       out.push(`   ${unit.file}:${unit.startLine}  ${unit.name}  (${unit.lines} lines, ${note})`);
     });
     if (group.shared.length) out.push(`   shared steps: ${describeSteps(group.shared)}`);
@@ -269,11 +362,15 @@ function wholeToJson(report) {
     mode: 'all',
     branch: report.info.branch,
     score: report.result.score,
+    codeLines: report.codeLines,
+    duplication: report.duplication,
+    maxDuplication: report.options.maxDuplication,
+    passed: report.passed,
     counts: report.counts,
     groups: report.groups.map((group) => ({
       cost: group.cost,
       kind: group.block ? 'block' : 'functions',
-      members: group.members.map((member, position) => ({ ...place(member.unit), longest: position === 0, similarity: member.similarity, alreadyCounted: Boolean(member.counted) })),
+      members: group.members.map((member, position) => ({ ...place(member.unit), kept: position === 0, similarity: member.similarity, alreadyCounted: Boolean(member.counted) })),
       sharedSteps: group.shared,
     })),
   };
@@ -283,11 +380,17 @@ function wholeToJson(report) {
  * Fingerprints a set of files into one input for the analyzer.
  * @param {{file: string, text: string}[]} sources
  * @param {Map<string, number>} intern
- * @returns {{units: object[], sequences: object[]}}
+ * @returns {{units: object[], sequences: object[], lines: number, counted: Map<string, Uint8Array>, files: number}}
  */
 function fingerprint(sources, intern) {
   const parts = sources.map(({ file, text }) => extractUnits(file, text, intern));
-  return { units: parts.flatMap((part) => part.units), sequences: parts.flatMap((part) => part.sequences) };
+  return {
+    units: parts.flatMap((part) => part.units),
+    sequences: parts.flatMap((part) => part.sequences),
+    lines: parts.reduce((sum, part) => sum + part.lines, 0),
+    counted: new Map(sources.map(({ file }, index) => [file, parts[index].counted])),
+    files: parts.filter((part) => !part.ignored).length,
+  };
 }
 
 /**
@@ -295,7 +398,7 @@ function fingerprint(sources, intern) {
  * @param {string} root
  * @param {string[]} files
  * @param {Map<string, number>} intern
- * @returns {{units: object[], sequences: object[]}}
+ * @returns {{units: object[], sequences: object[], lines: number, counted: Map<string, Uint8Array>, files: number}}
  */
 function workingUnits(root, files, intern) {
   return fingerprint(files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })), intern);
@@ -304,10 +407,10 @@ function workingUnits(root, files, intern) {
 /**
  * Scores the whole codebase and lists every group of near-duplicates.
  * @param {object} options
+ * @param {{root: string, branch: string}} info
  * @returns {Promise<number>} exit code
  */
-async function runWhole(options) {
-  const info = repoInfo(process.cwd());
+async function runWhole(options, info) {
   const files = sourceFiles(workingFiles(info.root), options.includeTests);
   await prepare(files);
   const input = workingUnits(info.root, files, new Map());
@@ -315,9 +418,11 @@ async function runWhole(options) {
   const groups = result.groups
     .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
     .sort((x, y) => y.cost - x.cost);
-  const report = { info, options, result, groups, counts: { files: files.length, functions: result.units.length } };
+  const percent = duplication(result.score, input.lines);
+  const passed = withinLimit(percent, options.maxDuplication);
+  const report = { info, options, result, groups, codeLines: input.lines, duplication: percent, passed, counts: { files: input.files, functions: result.units.length } };
   process.stdout.write(`${options.json ? JSON.stringify(wholeToJson(report), null, 2) : formatWholeReport(report)}\n`);
-  return 0;
+  return passed ? 0 : 1;
 }
 
 /**
@@ -330,6 +435,10 @@ function toJson(report) {
     base: report.refs.baseRef,
     mergeBase: report.refs.mergeBase,
     scores: { base: report.baseScore, branch: report.branchScore, change: report.branchScore - report.baseScore },
+    codeLines: report.codeLines,
+    duplication: report.duplication,
+    maxDuplication: report.options.maxDuplication,
+    passed: report.passed,
     counts: report.counts,
     findings: report.items.map((item) => ({
       function: place(item.unit),
@@ -444,10 +553,10 @@ function lifecycleToJson(report) {
 
 /**
  * @param {object} options
+ * @param {{root: string, branch: string}} info
  * @returns {number} exit code
  */
-function runLifecycle(options) {
-  const info = repoInfo(process.cwd());
+function runLifecycle(options, info) {
   const files = sourceFiles(workingFiles(info.root), options.includeTests).filter((file) => javascript.pattern.test(file));
   const sources = files.map((file) => ({ file, text: fs.readFileSync(path.join(info.root, file), 'utf8') }));
   const report = { info, result: analyzeLifecycles(sources) };
@@ -459,13 +568,15 @@ function runLifecycle(options) {
  * @returns {Promise<number>} exit code
  */
 async function main() {
-  const options = parseArgs(process.argv.slice(2));
-  if (options.help) {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
-  if (options.lifecycle) return runLifecycle(options);
-  if (options.all) return runWhole(options);
+  const info = repoInfo(process.cwd());
+  const options = resolveOptions(args, info.root);
+  if (options.lifecycle) return runLifecycle(options, info);
+  if (options.all) return runWhole(options, info);
   const refs = resolveRefs(process.cwd(), options.base);
   const intern = new Map();
   const allBase = treeFiles(refs.root, refs.mergeBase);
@@ -483,20 +594,25 @@ async function main() {
   const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
   const touched = touchedBy(ranges, untracked);
 
+  const percent = { base: duplication(baseResult.score, baseInput.lines), branch: duplication(branchResult.score, branchInput.lines) };
   const report = {
     refs,
     options,
     baseScore: baseResult.score,
     branchScore: branchResult.score,
+    codeLines: { base: baseInput.lines, branch: branchInput.lines },
+    duplication: percent,
+    withinLimit: withinLimit(percent.branch, options.maxDuplication),
     items: findings(baseResult, branchResult, touched),
     counts: {
-      files: branchFiles.length,
+      files: branchInput.files,
       functions: branchResult.units.length,
       touched: branchResult.units.filter(touched).length,
     },
   };
+  report.passed = report.withinLimit && report.branchScore <= report.baseScore + 0.05;
   process.stdout.write(`${options.json ? JSON.stringify(toJson(report), null, 2) : formatReport(report)}\n`);
-  return report.branchScore > report.baseScore + 0.05 ? 1 : 0;
+  return report.passed ? 0 : 1;
 }
 
 main().then((code) => {

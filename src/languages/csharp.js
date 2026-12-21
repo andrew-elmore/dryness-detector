@@ -404,6 +404,7 @@ function qualifiedName(fn) {
 
 module.exports = adapter({
   name: 'C#',
+  attachments: new Set(['attribute_list']),
   pattern: /\.cs$/,
   skipped: /(^|\/)(bin|obj|packages|node_modules|Migrations|TestResults)\/|\.(Designer|designer|g|g\.i|generated|AssemblyInfo|AssemblyAttributes)\.cs$|(^|\/)(AssemblyInfo|GlobalUsings)\.cs$/,
   tests: /(^|\/)[^/]*\.(Tests?|UnitTests|IntegrationTests|Specs?)\/|(^|\/)(tests?|Tests?)\/|(Tests?|Specs?)\.cs$/,

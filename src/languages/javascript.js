@@ -228,6 +228,7 @@ function flowEvents(fn) {
   const declare = (bindingName, pos, what) => bindingNames(bindingName).forEach((name) => record(name, pos, 'def', what));
 
   const visit = (node) => {
+    if (node.dryCheckIgnored) return;
     if (ts.isParameter(node)) declare(node.name, node.pos, 'param');
     else if (ts.isVariableDeclaration(node)) {
       const list = node.parent;
@@ -367,7 +368,7 @@ function isFunctionUnit(node) {
  */
 function codeLines(text) {
   return text.split('\n').filter((line) => {
-    const trimmed = line.trim();
+    const trimmed = line.replace(/\/\*.*?\*\//g, '').trim();
     return trimmed && !trimmed.startsWith('//') && !trimmed.startsWith('*') && !trimmed.startsWith('/*');
   }).length;
 }
@@ -384,6 +385,32 @@ function all(node) {
   return out;
 }
 
+/**
+ * Every comment in a file, found as the trivia in front of each token.
+ * @param {ts.SourceFile} root
+ * @param {string} text
+ * @returns {{start: number, end: number}[]}
+ */
+function comments(root, text) {
+  const found = new Map();
+  const jsxText = [];
+  const visit = (node) => {
+    if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
+    const kids = node.getChildren(root);
+    if (kids.length) {
+      kids.forEach(visit);
+      return;
+    }
+    if (node.kind === ts.SyntaxKind.JsxText) {
+      jsxText.push(node);
+      return;
+    }
+    for (const range of [...(ts.getLeadingCommentRanges(text, node.pos) || []), ...(ts.getTrailingCommentRanges(text, node.end) || [])]) found.set(range.pos, { start: range.pos, end: range.end });
+  };
+  visit(root);
+  return [...found.values()].filter((range) => !jsxText.some((node) => node.pos <= range.start && range.start < node.end));
+}
+
 /** @type {import('../core').Language} */
 module.exports = {
   name: 'JavaScript/TypeScript',
@@ -392,6 +419,11 @@ module.exports = {
   tests: /(^|\/)(__tests__|__mocks__|tests?|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/,
   parse: (file, text) => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, SCRIPT_KINDS[path.extname(file)] || ts.ScriptKind.JS),
   all,
+  tree: all,
+  comments,
+  attachments: new Set([ts.SyntaxKind.Decorator]),
+  containers: new Set(),
+  codeLineFlags: (root, text) => Uint8Array.from(['', ...text.split('\n')], (line, index) => (index && codeLines(line) ? 1 : 0)),
   children,
   label,
   stepOf,

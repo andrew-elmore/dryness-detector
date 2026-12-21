@@ -28,7 +28,7 @@ dry-check --json          # machine-readable output
 dry-check --lifecycle     # check how server data is loaded, kept and shown
 ```
 
-`--all` scores the codebase as it is checked out now and lists every group of near-duplicate functions, biggest savings first. Each group shows its longest function, how alike the others are to it, and roughly how many lines sharing them would save. Run it on develop to find the places most worth drying up.
+`--all` scores the codebase as it is checked out now and lists every group of near-duplicate functions, biggest savings first. Each group shows the function to keep (the longest one not already counted), how alike the others are to it, and roughly how many lines sharing them would save. Run it on develop to find the places most worth drying up.
 
 Options:
 
@@ -38,8 +38,55 @@ Options:
 | `--threshold <0-1>` | `0.8` | How alike two functions must be to count as copies |
 | `--min-lines <n>` | `6` | Functions shorter than this are ignored |
 | `--include-tests` | off | Also check test files (see Skipped files) |
+| `--no-include-tests` | | Skip test files, even when the config file includes them |
+| `--max-duplication <percent>` | none | Fail when more than this percent of the code is near-copies |
+| `--config <file>` | `.drycheckrc.json` | Read options from this file instead of the one at the repo root |
 
-When comparing, the exit code is 1 if the branch scores worse than the base branch, so it can gate a commit hook or CI step like a linter. With `--all` it is 0.
+The exit code is 1 when the duplication is above `--max-duplication`. When comparing, it is also 1 if the branch scores worse than the base branch. Otherwise it is 0. It is 2 when the check cannot run: a bad option or option value, a bad config file, or a base branch that can't be found. So it can gate a commit hook or CI step like a linter.
+
+## Config file
+
+Put a `.drycheckrc.json` at the repo root to keep the options with the code:
+
+```json
+{
+  "maxDuplication": 5,
+  "threshold": 0.8,
+  "minLines": 6,
+  "includeTests": false,
+  "base": "develop"
+}
+```
+
+Every key is optional. Options given on the command line override the file. `maxDuplication` is a percent from 0 to 100; the check fails when the duplication is above it. An unknown key or a value of the wrong type stops the check with a message.
+
+In CI, run `dry-check --all` to fail the build when the whole codebase is above the limit, or `dry-check develop` to also fail when a branch makes things worse:
+
+```yaml
+- run: npx dry-check --all
+```
+
+## Ignoring code
+
+Put a `dry-check-ignore` comment on the line above a function to leave it out of the check. The function and everything inside it are not compared, not scored and not counted. Decorators, attributes and doc comments can sit between the comment and the function:
+
+```js
+// dry-check-ignore
+function generatedLookingButNeeded() { ... }
+```
+
+```python
+# dry-check-ignore
+@app.route("/legacy")
+def legacy_handler():
+    ...
+```
+
+The comment covers the declaration directly below it: a function, a method, a statement that holds a callback, or a class with all its methods. Only blank lines, other comments, decorators and attributes can come between. If other code comes first, or the declaration holds no function, the comment does nothing. A comment at the end of a function's first line, like `function f() { // dry-check-ignore`, covers that function. Ignored code inside another function is left out of that function too, so the outer function is compared without it.
+
+Put a `dry-check-ignore-file` comment anywhere in a file to leave out the whole file.
+
+The comment must start with the marker, as with ESLint directives: `// dry-check-ignore`, `/* dry-check-ignore */`, `/** dry-check-ignore */` and `# dry-check-ignore` work, and text after the marker, like a reason, is fine. A comment that only mentions the marker later in its text, and text in a string, do nothing.
 
 ## What it compares
 
@@ -69,7 +116,9 @@ In C# and Python a line counts as code only when it holds something besides a st
 
 ## The score
 
-Functions at or above the threshold are grouped. In each group the longest function is treated as the one to keep, and every other member adds its code lines, multiplied by how alike it is, to the score. Copied blocks are grouped the same way: places that are copies of each other form one group, the longest is kept, and every other place adds its lines times how alike it is. A place already counted as part of a copied function isn't counted again, and it isn't the one kept either, so its copies still count. So the score is roughly "lines of code that are near-copies of other code". Lower is drier, and long copies cost more than short ones.
+Functions at or above the threshold are grouped. In each group the longest function is treated as the one to keep, unless it is already counted as part of a bigger copy, and every other member adds its code lines, multiplied by how alike it is, to the score. Copied blocks are grouped the same way: places that are copies of each other form one group, the longest is kept, and every other place adds its lines times how alike it is. Bigger groups are counted first, and each code line counts only once: a line that is already counted, as part of a copied function or block, adds only how much more alike its new copy is. Copies that sit inside the kept place are part of the original and don't count. A place already counted isn't the one kept either, so its copies still count. Groups that add almost nothing are not listed. So the score can never be more than the number of code lines read. So the score is roughly "lines of code that are near-copies of other code". Lower is drier, and long copies cost more than short ones.
+
+The duplication is the score as a percent of the code lines read, to two decimals. Code lines are counted the same way as above, and skipped files, ignored code and, in Rust, test modules are left out. `--max-duplication` compares with this number. In a branch comparison it uses the branch side.
 
 ## What gets flagged in a branch comparison
 
@@ -94,7 +143,7 @@ The report lists three kinds of discrepancy for review:
 - **Data handled differently from similar data.** Requests are grouped into loads and changes, of lists and of single records. A request handled in a style that under a quarter of its group uses is listed, with related requests under the same path grouped together.
 - **Store slices that track loading or errors differently.** The words most slices use in their initial state for loading and errors are found, like `isLoading` and `error`. Slices that don't use them are listed with what they track instead. State made by a function like `makeEntry()` counts toward its slice.
 
-Some of what it lists will be deliberate: a type-ahead search is usually fine to call directly. It's a list of places worth a look, not a list of errors, and it always exits 0. `--json` gives every endpoint with the components that reach it and the path they take.
+Some of what it lists will be deliberate: a type-ahead search is usually fine to call directly. It's a list of places worth a look, not a list of errors, and it exits 0 unless it can't run, like with a bad config file. `--json` gives every endpoint with the components that reach it and the path they take.
 
 Requests are recognized by name: an HTTP-verb method (`get`, `post`, `put`, `patch`, `delete`) or a function named `fetch`, `axios`, `ajax` or ending in `request`, given a URL that starts with `/` or `http`. A URL built from a function's parameter, like `` `/${resource}` ``, is filled in from the literal values each caller passes. Imports are followed through relative paths, `@/` and `~/` (as `src/`), index files and re-exports.
 
@@ -106,7 +155,7 @@ Anything git ignores, plus generated and third-party code:
 - **C#:** `bin`, `obj`, `packages`, `Migrations`, `TestResults`, and generated files: `*.Designer.cs`, `*.g.cs`, `*.g.i.cs`, `*.generated.cs`, `AssemblyInfo.cs` and `GlobalUsings.cs`.
 - **Python:** `venv`, `.venv`, `site-packages`, `__pycache__`, `.tox`, `.eggs`, `build`, `dist`, `migrations` and `*.pyi` stubs.
 
-Test files are skipped unless `--include-tests` is given: `*.test.*`, `*.spec.*`, `__tests__/` and `tests/` in JavaScript; `test_*.py`, `*_test.py`, `conftest.py` and `tests/` in Python; and in C#, test projects (`*.Tests/`, `*.UnitTests/`, `*.IntegrationTests/`), `Tests/` folders and files ending in `Tests.cs` or `Test.cs`.
+Test files are skipped unless `--include-tests` is given or the config file sets `includeTests`: `*.test.*`, `*.spec.*`, `__tests__/` and `tests/` in JavaScript; `test_*.py`, `*_test.py`, `conftest.py` and `tests/` in Python; and in C#, test projects (`*.Tests/`, `*.UnitTests/`, `*.IntegrationTests/`), `Tests/` folders and files ending in `Tests.cs` or `Test.cs`.
 
 ## Parsers
 

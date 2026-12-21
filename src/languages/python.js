@@ -348,6 +348,8 @@ function codeLines(text) {
 
 module.exports = adapter({
   name: 'Python',
+  attachments: new Set(['decorator']),
+  containers: new Set(['block']),
   pattern: /\.pyi?$/,
   skipped: /(^|\/)(\.?venv|site-packages|__pycache__|\.tox|\.eggs|build|dist|migrations)\/|\.pyi$/,
   tests: /(^|\/)(tests?|testing)\/|(^|\/)test_[^/]*\.py$|_tests?\.py$|(^|\/)conftest\.py$/,

@@ -51,10 +51,11 @@ function prepare(files) {
 
 /**
  * Parses one file and fingerprints every function in it, plus every row of items that can be lined up.
+ * A file with a dry-check-ignore-file comment is not read. A dry-check-ignore comment leaves out the function below it.
  * @param {string} file repo-relative path
  * @param {string} text file contents
  * @param {Map<string, number>} intern shared subtree ids
- * @returns {{units: object[], sequences: object[]}}
+ * @returns {{units: object[], sequences: object[], lines: number, ignored: boolean}}
  */
 function extractUnits(file, text, intern) {
   return fingerprint(languageOf(file), file, text, intern);

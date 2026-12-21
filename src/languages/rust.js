@@ -524,12 +524,17 @@ const rust = adapter({
   qualifiedName,
   flowEvents: (fn, unwrap) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), FLOW_IDENTIFIERS),
   codeLines,
+  attachments: new Set(['attribute_item']),
 });
 
 // Walk past #[cfg(test)] items and test-only files, so their functions and rows are left out.
 rust.all = (node) => {
   if (!node.parent && isTestFile(node)) return [];
-  return node.nodes.filter((child) => !isTestItem(child));
+  return node.nodes.filter((child, index) => {
+    if (child.type !== 'attribute_item') return !isTestItem(child);
+    const owner = node.nodes.slice(index + 1).find((next) => next.type !== 'attribute_item' && next.type !== 'line_comment' && next.type !== 'block_comment');
+    return !owner || !isTestItem(owner);
+  });
 };
 rust.options = options;
 

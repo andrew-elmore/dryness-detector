@@ -2,12 +2,20 @@ const INDEXED_SUBTREE = 6;
 const COUNTED_SUBTREE = 3;
 const MIN_BAG_NODES = 8;
 const CONTROL_STEPS = new Set(['if', 'loop', 'switch', 'try']);
+const IGNORE_FILE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore-file(?![-\w])/;
+const IGNORE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore(?![-\w])/;
 
 /**
- * A language adapter: everything the fingerprints need to know about one language's syntax tree.
+ * A language adapter: everything the fingerprints need to know about one language's syntax tree. Nodes have a
+ * parent property.
  * @typedef {object} Language
  * @property {(file: string, text: string) => object} parse returns the root node
- * @property {(node: object) => object[]} all every child, for walking the tree
+ * @property {(node: object) => object[]} all every child the check reads, for walking the tree
+ * @property {(node: object) => object[]} tree every child, including ones the check walks past
+ * @property {(root: object, text: string) => {start: number, end: number}[]} comments every comment in a file
+ * @property {Set<string|number>} attachments kinds of node that sit before a declaration and belong to it, like decorators and attributes
+ * @property {Set<string|number>} containers kinds of body that start where their first statement starts, like Python blocks
+ * @property {(root: object, text: string) => Uint8Array} codeLineFlags 1 for each line (1-based) that holds code, counted like lines
  * @property {(node: object) => object[]} children children with types, casts, comments and the like removed
  * @property {(node: object) => string} label what a node contributes to the shape fingerprint
  * @property {(node: object) => string|null} stepOf the operation a node performs, or null
@@ -189,31 +197,267 @@ function lineIndex(text) {
 }
 
 /**
+ * Whether a node is or holds a function the check reads.
+ * @param {Language} lang
+ * @param {object} node
+ * @returns {boolean}
+ */
+function holdsFunction(lang, node) {
+  return lang.isFunction(node) || lang.all(node).some((child) => holdsFunction(lang, child));
+}
+
+/**
+ * The first node, outermost, that starts at or after pos and is not a comment or blank, like the whitespace
+ * between JSX elements. Bodies that start where their first statement starts, like Python blocks, are looked into
+ * instead.
+ * @param {Language} lang
+ * @param {object} node
+ * @param {number} pos
+ * @param {(node: object) => boolean} skipped comments and blank nodes
+ * @returns {object|null}
+ */
+function nodeAfter(lang, node, pos, skipped) {
+  for (const child of lang.tree(node)) {
+    if (lang.end(child) <= pos || skipped(child)) continue;
+    if (lang.start(child) >= pos && !lang.containers.has(lang.kind(child))) return child;
+    const hit = nodeAfter(lang, child, pos, skipped);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Whether only decorators, attributes and comments of a node come before a position.
+ * @param {Language} lang
+ * @param {object} node
+ * @param {number} pos
+ * @param {Set<number>} commentStarts
+ * @returns {boolean}
+ */
+function onlyAttachmentsBefore(lang, node, pos, commentStarts) {
+  const before = lang.tree(node).filter((child) => lang.end(child) <= pos && !commentStarts.has(lang.start(child)));
+  return before.length > 0 && before.every((child) => lang.attachments.has(lang.kind(child)));
+}
+
+/**
+ * The function the check reads whose first line is a given line, not counting the decorators and attributes above
+ * it. When more than one starts on the line, the last one, whose body the end of the line opens.
+ * @param {Language} lang
+ * @param {object} node
+ * @param {number} line
+ * @param {number} lineStart offset where the line starts
+ * @param {(pos: number) => number} lineOf
+ * @param {Set<number>} commentStarts
+ * @returns {object|null}
+ */
+function functionOnLine(lang, node, line, lineStart, lineOf, commentStarts) {
+  let found = null;
+  const visit = (current) => {
+    for (const child of lang.all(current)) {
+      if (lineOf(lang.start(child)) > line || lineOf(lang.end(child)) < line) continue;
+      if (lang.isFunction(child) && (lineOf(lang.start(child)) === line || onlyAttachmentsBefore(lang, child, lineStart, commentStarts))) {
+        if (!found || lang.start(child) > lang.start(found)) found = child;
+      }
+      visit(child);
+    }
+  };
+  visit(node);
+  return found;
+}
+
+/**
+ * The declaration a comment sits inside of when only its decorators or attributes come before the comment, like a
+ * comment between a method's decorators and its name. Otherwise the node itself, when it holds a function on its
+ * own. Never the whole file.
+ * @param {Language} lang
+ * @param {object} node the first node after the comment
+ * @param {number} pos where the comment starts
+ * @param {Set<number>} commentStarts
+ * @returns {object}
+ */
+function declarationOf(lang, node, pos, commentStarts) {
+  if (holdsFunction(lang, node)) return node;
+  let current = node;
+  for (let parent = current.parent; parent && parent.parent && lang.start(parent) < pos; parent = parent.parent) {
+    if (!onlyAttachmentsBefore(lang, parent, pos, commentStarts)) break;
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * The first of the decorators and attributes that stand in front of a declaration as separate nodes, like Rust
+ * attributes, or the declaration itself when there are none.
+ * @param {Language} lang
+ * @param {object} node
+ * @param {Set<number>} commentStarts
+ * @returns {object}
+ */
+function firstAttachment(lang, node, commentStarts) {
+  const siblings = node.parent ? lang.tree(node.parent).filter((child) => !commentStarts.has(lang.start(child))) : [];
+  let first = node;
+  for (let index = siblings.indexOf(node) - 1; index >= 0 && lang.attachments.has(lang.kind(siblings[index])); index -= 1) first = siblings[index];
+  return first;
+}
+
+/**
+ * Flags a node and everything inside it, so every walk skips them.
+ * @param {Language} lang
+ * @param {object} node
+ */
+function hide(lang, node) {
+  node.dryCheckIgnored = true;
+  for (const child of lang.tree(node)) hide(lang, child);
+}
+
+/**
+ * What the ignore comments of a file cover. A comment on its own line covers the declaration right below it, with
+ * only comments, decorators and attributes between, when that declaration holds a function. A comment at the end of
+ * a line covers the function that starts on that line. A JSX comment in braces alone on its line counts as being on
+ * its own line. Covered nodes are flagged so every walk can skip them.
+ * @param {Language} lang
+ * @param {object} root
+ * @param {string} text
+ * @param {(pos: number) => number} lineOf
+ * @returns {{file: boolean, nodes: object[][], ranges: [number, number][]}} each entry of nodes is a covered
+ *   declaration with the attributes in front of it
+ */
+function ignored(lang, root, text, lineOf) {
+  const none = { file: false, nodes: [], ranges: [] };
+  if (!text.includes('dry-check-ignore')) return none;
+  const comments = lang.comments(root, text);
+  if (comments.some((comment) => IGNORE_FILE.test(text.slice(comment.start, comment.end)))) return { ...none, file: true };
+  const commentStarts = new Set(comments.map((comment) => comment.start));
+  let code = '';
+  let at = 0;
+  for (const comment of [...comments].sort((x, y) => x.start - y.start)) {
+    code += text.slice(at, comment.start) + text.slice(comment.start, comment.end).replace(/[^\n]/g, ' ');
+    at = comment.end;
+  }
+  code += text.slice(at);
+  const blank = (from, to) => !code.slice(from, to).trim();
+  const skipped = (node) => commentStarts.has(lang.start(node)) || blank(lang.start(node), lang.end(node));
+  const nodes = [];
+  const ranges = [];
+  for (const comment of comments.filter((item) => IGNORE.test(text.slice(item.start, item.end)))) {
+    const lineStart = code.lastIndexOf('\n', comment.start - 1) + 1;
+    const lineEnd = code.indexOf('\n', comment.end) === -1 ? code.length : code.indexOf('\n', comment.end);
+    const wrapped = /^\s*\{\s*$/.test(code.slice(lineStart, comment.start)) && /^\s*\}\s*$/.test(code.slice(comment.end, lineEnd));
+    let target = null;
+    let from = null;
+    if (!wrapped && !blank(lineStart, comment.start)) {
+      target = functionOnLine(lang, root, lineOf(comment.start), lineStart, lineOf, commentStarts);
+    } else {
+      let pos = wrapped ? lineEnd : comment.end;
+      let next = nodeAfter(lang, root, pos, skipped);
+      while (next && blank(pos, lang.start(next)) && lang.attachments.has(lang.kind(next))) {
+        from = from || next;
+        pos = lang.end(next);
+        next = nodeAfter(lang, root, pos, skipped);
+      }
+      if (next && blank(pos, lang.start(next))) {
+        const declaration = declarationOf(lang, next, comment.start, commentStarts);
+        if (holdsFunction(lang, declaration)) {
+          target = declaration;
+          if (declaration !== next) from = null;
+        }
+      }
+    }
+    if (!target || target.dryCheckIgnored) continue;
+    from = firstAttachment(lang, from || target, commentStarts);
+    const parts = [];
+    for (let node = from; node && node !== target; node = nodeAfter(lang, root, lang.end(node), skipped)) parts.push(node);
+    parts.push(target);
+    parts.forEach((part) => hide(lang, part));
+    nodes.push(parts);
+    const first = lineOf(lang.start(from));
+    const last = lineOf(Math.max(lang.start(target), lang.end(target) - 1));
+    const sharedFirst = !blank(code.lastIndexOf('\n', lang.start(from) - 1) + 1, lang.start(from));
+    const lastEnd = code.indexOf('\n', lang.end(target));
+    const sharedLast = !blank(lang.end(target), lastEnd === -1 ? code.length : lastEnd);
+    ranges.push([sharedFirst ? first + 1 : first, sharedLast ? last - 1 : last]);
+  }
+  return { file: false, nodes, ranges };
+}
+
+/**
+ * The code lines in the parts of a file the check reads, counted the same way as a function's lines. What the
+ * language walks past, like Rust test modules at any depth, and ignored code are left out.
+ * @param {Language} lang
+ * @param {object} root
+ * @param {(pos: number) => number} lineOf
+ * @param {[number, number][]} ranges ignored lines
+ * @param {Uint8Array} flags 1 for each line that holds code
+ * @returns {Uint8Array} 1 for each code line that is read, by line number
+ */
+function readLines(lang, root, lineOf, ranges, flags) {
+  const kept = new Uint8Array(flags.length + 1);
+  const mark = (node, value) => kept.fill(value, lineOf(lang.start(node)), lineOf(Math.max(lang.start(node), lang.end(node) - 1)) + 1);
+  for (const child of lang.all(root)) mark(child, 1);
+  const visit = (node) => {
+    const read = new Set(lang.all(node));
+    for (const child of lang.tree(node)) {
+      if (read.has(child)) visit(child);
+      else if (!child.dryCheckIgnored) mark(child, 0);
+    }
+  };
+  visit(root);
+  for (const [start, end] of ranges) kept.fill(0, start, end + 1);
+  return kept.map((value, line) => (value && flags[line] ? 1 : 0));
+}
+
+/**
  * Parses one file and fingerprints every function in it, plus every row of items that can be lined up.
+ * Code covered by an ignore comment is left out of everything: fingerprints, rows and line counts. A file with a
+ * dry-check-ignore-file comment is not read at all.
  * @param {Language} lang
  * @param {string} file repo-relative path
  * @param {string} text file contents
  * @param {Map<string, number>} intern shared subtree ids
- * @returns {{units: object[], sequences: object[]}}
+ * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean}} counted
+ *   holds 1 for each code line that is read, by line number
  */
 function fingerprint(lang, file, text, intern) {
   const root = lang.parse(file, text);
-  const shapes = shapesOf(lang, root, intern);
   const lineOf = lineIndex(text);
+  const skip = ignored(lang, root, text, lineOf);
+  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true };
+  const flags = lang.codeLineFlags(root, text);
+  const read = (node) => !node.dryCheckIgnored;
+  const view = { ...lang, all: (node) => lang.all(node).filter(read), children: (node) => lang.children(node).filter(read) };
+  const holds = (outer, inner) => outer !== inner && lang.start(outer) <= lang.start(inner) && lang.end(inner) <= lang.end(outer);
+  const linesOf = (node) => {
+    const hidden = new Set();
+    skip.nodes.forEach((parts, index) => {
+      if (!parts.every((part) => holds(node, part))) return;
+      for (let line = skip.ranges[index][0]; line <= skip.ranges[index][1]; line += 1) if (flags[line]) hidden.add(line);
+    });
+    return lang.lines(node, text) - hidden.size;
+  };
+  const shapes = shapesOf(view, root, intern);
   const units = [];
   const sequences = [];
   const seen = new Map();
   const visit = (node, owner) => {
-    const run = lang.runOf(node);
-    if (run && run.length > 1) {
-      const items = run.filter((item) => shapes.has(item)).map((item) => {
-        const start = lang.start(item);
-        const end = lang.end(item);
-        const { steps, names } = stepsOf(lang, item, true);
-        const { id, size } = shapes.get(item);
-        return { id, kind: lang.kind(item), nodes: size, bag: size >= MIN_BAG_NODES ? bagOf(lang, item, shapes) : null, start: lineOf(start), end: lineOf(end), lines: lang.lines(item, text), steps, names };
-      });
-      if (items.length > 1) sequences.push({ file, owner, items });
+    const run = view.runOf(node);
+    let items = [];
+    for (const item of run && run.length > 1 ? [...run, null] : []) {
+      if (item && read(item)) {
+        if (shapes.has(item)) items.push(item);
+        continue;
+      }
+      if (items.length > 1) {
+        sequences.push({
+          file,
+          owner,
+          items: items.map((part) => {
+            const { steps, names } = stepsOf(view, part, true);
+            const { id, size } = shapes.get(part);
+            return { id, kind: lang.kind(part), nodes: size, bag: size >= MIN_BAG_NODES ? bagOf(view, part, shapes) : null, start: lineOf(lang.start(part)), end: lineOf(lang.end(part)), lines: linesOf(part), steps, names };
+          }),
+        });
+      }
+      items = [];
     }
     let inner = owner;
     if (lang.isFunction(node)) {
@@ -223,15 +467,15 @@ function fingerprint(lang, file, text, intern) {
       inner = name;
       const count = (seen.get(name) || 0) + 1;
       seen.set(name, count);
-      const shape = structure(lang, node, shapes, intern);
-      const { steps, names } = stepsOf(lang, node);
+      const shape = structure(view, node, shapes, intern);
+      const { steps, names } = stepsOf(view, node);
       units.push({
         id: `${file}::${name}${count > 1 ? `#${count}` : ''}`,
         file,
         name,
         startLine: lineOf(start),
         endLine: lineOf(end),
-        lines: lang.lines(node, text),
+        lines: linesOf(node),
         nodes: shape.nodes,
         subtrees: shape.subtrees,
         indexed: shape.indexed,
@@ -241,10 +485,11 @@ function fingerprint(lang, file, text, intern) {
         runs: stepRuns(steps),
       });
     }
-    for (const child of lang.all(node)) visit(child, inner);
+    for (const child of view.all(node)) visit(child, inner);
   };
   visit(root, '(top level)');
-  return { units, sequences };
+  const counted = readLines(view, root, lineOf, skip.ranges, flags);
+  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false };
 }
 
 module.exports = { fingerprint };

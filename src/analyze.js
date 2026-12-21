@@ -5,6 +5,7 @@ const MIN_BLOCK_NODES = 40;
 const COMMON_ITEM_LIMIT = 40;
 const ITEM_LIKENESS_FLOOR = 0.6;
 const MAX_STRETCHES = 4;
+const MIN_GROUP_COST = 0.05;
 
 /**
  * @param {Map<any, number>} counts
@@ -302,12 +303,14 @@ function holds(outer, inner) {
 }
 
 /**
- * Drops matches that sit inside a bigger match on both sides, comparing them with each other and with others.
+ * Drops matches that sit inside a bigger match on both sides, comparing them with each other and with others. A
+ * match that is more alike than the bigger one is kept, so a loose match around a close copy doesn't hide it.
  * @param {object[]} matches
  * @param {object[]} others
+ * @param {boolean} [preferred] whether matches win a tie with others of the same size and likeness
  * @returns {object[]}
  */
-function withoutInner(matches, others) {
+function withoutInner(matches, others, preferred = false) {
   const all = [...others, ...matches];
   const byFiles = new Map();
   for (const match of all) {
@@ -316,16 +319,20 @@ function withoutInner(matches, others) {
     byFiles.get(key).push(match);
   }
   const size = (match) => match.a.endLine - match.a.startLine + match.b.endLine - match.b.startLine;
-  return matches.filter((match) => !byFiles.get([match.a.file, match.b.file].sort().join('\n')).some((other) => other !== match && size(other) >= size(match) &&
+  return matches.filter((match) => !byFiles.get([match.a.file, match.b.file].sort().join('\n')).some((other) => other !== match && other.score >= match.score && size(other) >= size(match) &&
+    !(preferred && size(other) === size(match) && other.score === match.score) &&
     ((holds(other.a, match.a) && holds(other.b, match.b)) || (holds(other.a, match.b) && holds(other.b, match.a)))));
 }
 
 /**
  * Finds every pair of similar functions and copied blocks, groups the functions, and scores the codebase.
- * In each function group the longest function is the one to keep; every other member costs its code lines times
- * its closest similarity. A copied block costs its lines times its similarity, charged to whichever side is not
- * already counted, so no line is counted twice. The score is the sum of those costs, so lower is drier.
- * @param {{units: object[], sequences: object[]}} input
+ * In each group the longest member that is not already counted is the one to keep; every other member, except
+ * ones inside the kept member, costs its code lines times its closest similarity. Bigger groups are counted first.
+ * A code line already counted is only charged again for how much more alike its new copy is, so each code line
+ * counts at most once, at the closest similarity it is a copy at, and the score can't pass the number of code lines
+ * read. The score is the sum of those costs, so lower is drier. Groups that add almost nothing are not listed.
+ * @param {{units: object[], sequences: object[], counted?: Map<string, Uint8Array>}} input counted marks the code
+ *   lines of each file that are read
  * @param {{threshold: number, minLines: number}} options
  * @returns {{units: object[], matches: object[], groups: object[], score: number, blockScore: number}}
  */
@@ -340,7 +347,7 @@ function analyze(input, options) {
     if (sim.score >= options.threshold) found.push({ a, b, ...sim });
   }
   const allBlocks = blockMatches(input.sequences, options);
-  const functionMatches = withoutInner(withoutEchoes(found, units), allBlocks);
+  const functionMatches = withoutInner(withoutEchoes(found, units), allBlocks, true);
   const blocks = withoutInner(allBlocks, functionMatches);
 
   const parent = new Map(units.map((unit) => [unit.id, unit.id]));
@@ -364,19 +371,49 @@ function analyze(input, options) {
     if (!byRoot.has(root)) byRoot.set(root, []);
     byRoot.get(root).push(unit);
   }
-  const charged = new Map();
-  const charge = (unit) => {
-    if (!charged.has(unit.file)) charged.set(unit.file, []);
-    charged.get(unit.file).push(unit);
+  const weights = new Map();
+  const linesIn = (file) => {
+    if (!weights.has(file)) weights.set(file, new Map());
+    return weights.get(file);
   };
-  const covered = (unit) => (charged.get(unit.file) || []).some((other) =>
-    Math.min(other.endLine, unit.endLine) - Math.max(other.startLine, unit.startLine) + 1 >= (unit.endLine - unit.startLine + 1) / 2);
-  const groups = [...byRoot.values()].map((members) => {
-    members.sort((x, y) => y.lines - x.lines);
-    members.slice(1).forEach(charge);
-    const cost = members.slice(1).reduce((sum, unit) => sum + unit.lines * best.get(unit.id), 0);
-    return { members: members.map((unit) => ({ unit, similarity: best.get(unit.id) })), cost };
-  });
+  const isCode = (unit, line) => {
+    const counted = input.counted && input.counted.get(unit.file);
+    return !counted || Boolean(counted[line]);
+  };
+  const covered = (unit) => {
+    const lines = linesIn(unit.file);
+    let code = 0;
+    let held = 0;
+    for (let line = unit.startLine; line <= unit.endLine; line += 1) {
+      if (!isCode(unit, line)) continue;
+      code += 1;
+      held += lines.has(line) ? 1 : 0;
+    }
+    return code > 0 && held >= code / 2;
+  };
+  const charge = (unit, similarity) => {
+    const lines = linesIn(unit.file);
+    let gain = 0;
+    for (let line = unit.startLine; line <= unit.endLine; line += 1) {
+      const before = lines.get(line) || 0;
+      if (!isCode(unit, line) || similarity <= before) continue;
+      gain += similarity - before;
+      lines.set(line, similarity);
+    }
+    return gain;
+  };
+  const inside = (inner, outer) => inner !== outer && inner.file === outer.file && outer.startLine <= inner.startLine && inner.endLine <= outer.endLine;
+  const costOf = (others, kept, similarityOf) => others.reduce((sum, item) => (inside(item, kept) ? sum : sum + charge(item, similarityOf(item))), 0);
+  let score = 0;
+  const groups = [];
+  const functionGroups = [...byRoot.values()].sort((x, y) => Math.max(...y.map((unit) => unit.lines)) - Math.max(...x.map((unit) => unit.lines)));
+  for (const members of functionGroups) {
+    const counted = new Set(members.filter(covered));
+    members.sort((x, y) => counted.has(x) - counted.has(y) || y.lines - x.lines);
+    const cost = costOf(members.slice(1), members[0], (unit) => best.get(unit.id));
+    score += cost;
+    if (cost >= MIN_GROUP_COST) groups.push({ members: members.map((unit) => ({ unit, similarity: best.get(unit.id), counted: counted.has(unit) })), cost });
+  }
   const regions = [];
   const regionOf = (unit) => {
     const hit = regions.find((region) => region.unit.file === unit.file &&
@@ -408,17 +445,12 @@ function analyze(input, options) {
   for (const members of clusters.values()) {
     for (const region of members) region.counted = covered(region.unit);
     members.sort((x, y) => x.counted - y.counted || y.unit.lines - x.unit.lines);
-    let cost = 0;
-    for (const region of members.slice(1)) {
-      if (region.counted || covered(region.unit)) continue;
-      charge(region.unit);
-      cost += region.unit.lines * region.best;
-    }
-    if (!cost) continue;
+    const regionOfUnit = new Map(members.map((region) => [region.unit, region]));
+    const cost = costOf(members.slice(1).map((region) => region.unit), members[0].unit, (unit) => regionOfUnit.get(unit).best);
     blockScore += cost;
-    groups.push({ members: members.map((region) => ({ unit: region.unit, similarity: region.best, counted: region.counted })), cost, block: true });
+    score += cost;
+    if (cost >= MIN_GROUP_COST) groups.push({ members: members.map((region) => ({ unit: region.unit, similarity: region.best, counted: region.counted })), cost, block: true });
   }
-  const score = groups.reduce((sum, group) => sum + group.cost, 0);
   return { units, matches: [...functionMatches, ...blocks], groups, score, blockScore };
 }
 
