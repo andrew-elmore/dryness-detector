@@ -1,6 +1,8 @@
 const path = require('path');
 const ts = require('typescript');
 const { KNOWN, GLOBAL_OBJECTS } = require('./javascript-known');
+const { pathOf } = require('./treesitter');
+const { TRANSACTION_CALL } = require('../core');
 
 const SCRIPT_KINDS = {
   '.ts': ts.ScriptKind.TS,
@@ -12,6 +14,12 @@ const SCRIPT_KINDS = {
   '.cjs': ts.ScriptKind.JS,
   '.jsx': ts.ScriptKind.JSX,
 };
+const EQUALITY = new Map([
+  [ts.SyntaxKind.EqualsEqualsToken, true],
+  [ts.SyntaxKind.EqualsEqualsEqualsToken, true],
+  [ts.SyntaxKind.ExclamationEqualsToken, false],
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken, false],
+]);
 
 
 /**
@@ -146,17 +154,107 @@ function valueKind(expression) {
 }
 
 /**
- * How an expression that reads a variable is used, for the data-flow fingerprint.
+ * The closest ancestor, skipping parentheses, casts and non-null assertions, and the child it was reached through.
  * @param {ts.Node} node
- * @returns {string}
+ * @returns {{parent: ts.Node|undefined, child: ts.Node}}
  */
-function useKind(node) {
+function outerOf(node) {
   let child = node;
   let parent = node.parent;
   while (parent && unwrap(parent) !== parent) {
     child = parent;
     parent = parent.parent;
   }
+  return { parent, child };
+}
+
+/**
+ * A literal argument's kind and value, or null when the argument is not a literal.
+ * @param {ts.Node} node
+ * @returns {{kind: string, value: string}|null}
+ */
+function literalOf(node) {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return { kind: 'string', value: node.text };
+  if (node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) return { kind: 'bool', value: node.getText() };
+  if (node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined')) return { kind: 'null', value: node.getText() };
+  if (ts.isNumericLiteral(node)) return { kind: 'number', value: node.text };
+  return null;
+}
+
+/**
+ * What a call or constructor call is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * @param {ts.CallExpression|ts.NewExpression} call
+ * @returns {import('../core').CallDescriptor}
+ */
+function describeCall(call) {
+  const callee = unwrap(call.expression);
+  const name = calledName(call.expression);
+  const literals = [];
+  (call.arguments || []).forEach((arg, index) => {
+    const literal = literalOf(unwrap(arg));
+    if (literal) literals.push({ index, ...literal });
+  });
+  const { parent } = outerOf(call);
+  return {
+    name,
+    receiver: ts.isPropertyAccessExpression(callee) ? unwrap(callee.expression).getText() : null,
+    path: pathOf(callee.getText(), name),
+    literals,
+    awaited: Boolean(parent) && ts.isAwaitExpression(parent),
+    macro: false,
+  };
+}
+
+/**
+ * The call or constructor call a node is an argument of, directly or spread, with its position, or null.
+ * @param {ts.Node} node
+ * @returns {{call: ts.CallExpression|ts.NewExpression, index: number}|null}
+ */
+function argumentOf(node) {
+  const { parent, child } = outerOf(node);
+  if (parent && ts.isSpreadElement(parent)) return argumentOf(parent);
+  if (!parent || !(ts.isCallExpression(parent) || ts.isNewExpression(parent)) || !parent.arguments) return null;
+  const index = parent.arguments.indexOf(child);
+  return index === -1 ? null : { call: parent, index };
+}
+
+/**
+ * The field a read of a variable reads or writes, or the call it is the receiver or an argument of.
+ * @param {ts.Identifier} node
+ * @returns {{field?: string, call?: object}}
+ */
+function describeUse(node) {
+  const { parent, child } = outerOf(node);
+  if (parent && ts.isPropertyAccessExpression(parent) && parent.expression === child) {
+    const holder = parent.parent;
+    if (holder && ts.isCallExpression(holder) && holder.expression === parent) return { call: { ...describeCall(holder), argIndex: -1 } };
+    return { field: parent.name.text };
+  }
+  const found = argumentOf(node);
+  return found ? { call: { ...describeCall(found.call), argIndex: found.index } } : {};
+}
+
+/**
+ * The details of a definition: the span of its value, the declaring node and the annotated type.
+ * @param {ts.Node} node the declaring node
+ * @param {ts.Node|undefined} value
+ * @param {ts.TypeNode|undefined} type
+ * @returns {{node: ts.Node, span?: [number, number], type?: string}}
+ */
+function defDetails(node, value, type) {
+  const details = { node };
+  if (value) details.span = [value.pos, value.end];
+  if (type) details.type = type.getText();
+  return details;
+}
+
+/**
+ * How an expression that reads a variable is used, for the data-flow fingerprint.
+ * @param {ts.Node} node
+ * @returns {string}
+ */
+function useKind(node) {
+  const { parent, child } = outerOf(node);
   if (!parent) return 'use';
   if (ts.isPropertyAccessExpression(parent) && parent.expression === child) {
     const holder = parent.parent;
@@ -217,40 +315,168 @@ function isNotARead(node) {
 /**
  * For every local variable, where its value is set and how it is used, in source order.
  * @param {ts.Node} fn
- * @returns {Map<string, {pos: number, kind: string, what: string}[]>}
+ * @param {import('../core').FlowEventOptions} [options]
+ * @returns {Map<string, import('../core').FlowEvent[]>}
  */
-function flowEvents(fn) {
+function flowEvents(fn, options = {}) {
   const events = new Map();
-  const record = (name, pos, kind, what) => {
+  const record = (name, pos, kind, what, details) => {
     if (!events.has(name)) events.set(name, []);
-    events.get(name).push({ pos, kind, what });
+    events.get(name).push(options.details && details ? { pos, kind, what, ...details() } : { pos, kind, what });
   };
-  const declare = (bindingName, pos, what) => bindingNames(bindingName).forEach((name) => record(name, pos, 'def', what));
+  const declare = (bindingName, pos, what, details) => bindingNames(bindingName).forEach((name) => record(name, pos, 'def', what, details));
 
   const visit = (node) => {
-    if (node.dryCheckIgnored) return;
-    if (ts.isParameter(node)) declare(node.name, node.pos, 'param');
+    if (node.dryCheckIgnored && !options.includeIgnored) return;
+    if (ts.isParameter(node)) declare(node.name, node.pos, 'param', () => defDetails(node, node.initializer, node.type));
     else if (ts.isVariableDeclaration(node)) {
       const list = node.parent;
       const loop = list && list.parent;
       let what = 'declare';
+      let value = node.initializer;
       if (ts.isCatchClause(node.parent)) what = 'error';
-      else if (loop && ts.isForOfStatement(loop)) what = 'element';
-      else if (loop && ts.isForInStatement(loop)) what = 'key';
-      else if (node.initializer) what = ts.isIdentifier(node.name) ? valueKind(node.initializer) : `unpack:${valueKind(node.initializer)}`;
-      declare(node.name, node.pos, what);
+      else if (loop && ts.isForOfStatement(loop)) {
+        what = 'element';
+        value = loop.expression;
+      } else if (loop && ts.isForInStatement(loop)) {
+        what = 'key';
+        value = loop.expression;
+      } else if (node.initializer) what = ts.isIdentifier(node.name) ? valueKind(node.initializer) : `unpack:${valueKind(node.initializer)}`;
+      declare(node.name, node.pos, what, () => defDetails(node, value, node.type));
     } else if (isAssignment(node) && ts.isIdentifier(unwrap(node.left))) {
       const op = node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? valueKind(node.right) : `update:${ts.tokenToString(node.operatorToken.kind)}`;
-      record(unwrap(node.left).text, node.right.pos, 'def', op);
+      record(unwrap(node.left).text, node.right.pos, 'def', op, () => defDetails(node, node.right, undefined));
     } else if (ts.isIdentifier(node) && !isNotARead(node)) {
       const parent = node.parent;
       const plainWrite = isAssignment(parent) && unwrap(parent.left) === node;
-      if (!plainWrite) record(node.text, node.pos, 'use', useKind(node));
+      if (!plainWrite) record(node.text, node.pos, 'use', useKind(node), options.details && (() => ({ node, ...describeUse(node) })));
     }
     ts.forEachChild(node, visit);
   };
   ts.forEachChild(fn, visit);
   return events;
+}
+
+/**
+ * How a branch leaves: the exit of its last statement, looking into blocks.
+ * @param {ts.Statement|undefined} branch
+ * @returns {string|null}
+ */
+function branchExit(branch) {
+  let last = branch;
+  while (last && ts.isBlock(last)) last = last.statements[last.statements.length - 1];
+  if (!last) return null;
+  if (ts.isThrowStatement(last)) return 'throw';
+  if (ts.isReturnStatement(last)) return 'return';
+  if (ts.isBreakStatement(last)) return 'break';
+  return ts.isContinueStatement(last) ? 'continue' : null;
+}
+
+/**
+ * What a catch clause does: 'empty', 'rethrow', 'return' or 'other'.
+ * @param {ts.CatchClause} clause
+ * @returns {string}
+ */
+function catchKind(clause) {
+  if (!clause.block.statements.length) return 'empty';
+  const exit = branchExit(clause.block);
+  if (exit === 'throw') return 'rethrow';
+  return exit === 'return' ? 'return' : 'other';
+}
+
+/**
+ * The parameter-like name a condition tests and whether the condition holds when that name is truthy: a name alone,
+ * a negated test, or a name compared with a true, false, null or undefined literal.
+ * @param {ts.Expression} test
+ * @returns {{name: string, truthy: boolean}|null}
+ */
+function paramTest(test) {
+  const node = unwrap(test);
+  if (ts.isIdentifier(node)) return { name: node.text, truthy: true };
+  if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = paramTest(node.operand);
+    return inner && { name: inner.name, truthy: !inner.truthy };
+  }
+  const equal = ts.isBinaryExpression(node) ? EQUALITY.get(node.operatorToken.kind) : undefined;
+  if (equal === undefined) return null;
+  const sides = [unwrap(node.left), unwrap(node.right)];
+  const name = sides.find((side) => ts.isIdentifier(side) && side.text !== 'undefined');
+  const literal = sides.find((side) => side !== name && literalOf(side));
+  if (!name || !literal || !['bool', 'null'].includes(literalOf(literal).kind)) return null;
+  return { name: name.text, truthy: (literal.kind === ts.SyntaxKind.TrueKeyword) === equal };
+}
+
+/**
+ * The code a transaction call runs inside: the function it is given, or the rest of the block when its result is
+ * kept in a variable.
+ * @param {ts.CallExpression} call
+ * @returns {{start: number, end: number}|null}
+ */
+function transactionScope(call) {
+  const body = call.arguments.map(unwrap).find((arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
+  if (body) return { start: body.pos, end: body.end };
+  let { parent } = outerOf(call);
+  while (parent && ts.isAwaitExpression(parent)) parent = outerOf(parent).parent;
+  const statement = parent && ts.isVariableDeclaration(parent) && parent.parent && parent.parent.parent;
+  if (!statement || !ts.isVariableStatement(statement)) return null;
+  return { start: statement.pos, end: statement.parent ? statement.parent.end : statement.end };
+}
+
+/**
+ * Decorators on a node, as written.
+ * @param {ts.Node} node
+ * @returns {string[]}
+ */
+function decoratorsOf(node) {
+  return ((ts.canHaveDecorators(node) && ts.getDecorators(node)) || []).map((decorator) => decorator.getText());
+}
+
+/**
+ * The guards, error handlers, transaction scopes, returns, parameters and decorators of a function.
+ * @param {ts.Node} fn
+ * @returns {import('../core').FlowFacts}
+ */
+function flowFacts(fn) {
+  const all = fn.parameters.map((param) => ({
+    name: ts.isIdentifier(param.name) ? param.name.text : param.name.getText(),
+    type: param.type ? param.type.getText() : null,
+    attrs: decoratorsOf(param),
+    default: param.initializer ? param.initializer.getText() : null,
+  }));
+  const self = all.length && all[0].name === 'this' ? all[0] : null;
+  const params = self ? all.slice(1) : all;
+  const found = argumentOf(fn);
+  const facts = { guards: [], tries: [], scopes: [], returns: [], params, receiver: self && { name: self.name, type: self.type }, attachments: decoratorsOf(fn), registration: found ? { ...describeCall(found.call), argIndex: found.index } : null };
+  const names = (expression) => {
+    const seen = new Set();
+    const visit = (node) => {
+      if (ts.isIdentifier(node) && !isNotARead(node)) seen.add(node.text);
+      ts.forEachChild(node, visit);
+    };
+    visit(expression);
+    return [...seen];
+  };
+  if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, node: fn.body });
+  const visit = (node, own) => {
+    if (ts.isIfStatement(node)) {
+      const subject = paramTest(node.expression);
+      const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
+      facts.guards.push({ pos: node.pos, end: node.end, tests: names(node.expression), exits: branchExit(node.thenStatement), conditionalOnParam: index === -1 ? null : index, paramTruthy: index === -1 ? null : subject.truthy, node });
+    } else if (ts.isTryStatement(node)) {
+      const clause = node.catchClause;
+      const declared = clause && clause.variableDeclaration && clause.variableDeclaration.type;
+      const handlers = clause ? [{ type: declared ? declared.getText() : null, kind: catchKind(clause) }] : [];
+      facts.tries.push({ start: node.tryBlock.pos, end: node.tryBlock.end, handles: handlers.length > 0, catchKind: handlers.length ? handlers[0].kind : 'none', handlers, node });
+    } else if (ts.isReturnStatement(node) && own) {
+      facts.returns.push({ pos: (node.expression || node).pos, node: node.expression || node });
+    } else if (ts.isCallExpression(node) && TRANSACTION_CALL.test(calledName(node.expression))) {
+      const scope = transactionScope(node);
+      if (scope) facts.scopes.push({ ...scope, kind: 'transaction', call: describeCall(node) });
+    }
+    ts.forEachChild(node, (child) => visit(child, own && !isFunctionUnit(child)));
+  };
+  ts.forEachChild(fn, (child) => visit(child, !isFunctionUnit(child)));
+  return facts;
 }
 
 /**
@@ -435,6 +661,9 @@ module.exports = {
   start: (node) => node.getStart(),
   end: (node) => node.end,
   flowEvents,
+  flowFacts,
+  describeCall,
+  callable: isFunctionUnit,
   codeLines,
   lines: (node, text) => codeLines(text.slice(node.getStart(), node.end)),
 };

@@ -4,6 +4,7 @@ const MIN_BAG_NODES = 8;
 const CONTROL_STEPS = new Set(['if', 'loop', 'switch', 'try']);
 const IGNORE_FILE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore-file(?![-\w])/;
 const IGNORE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore(?![-\w])/;
+const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|start)_?transaction\w*)$/i;
 
 /**
  * A language adapter: everything the fingerprints need to know about one language's syntax tree. Nodes have a
@@ -26,9 +27,78 @@ const IGNORE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore(?![-\w])/;
  * @property {(node: object) => string|number} kind a node's kind, for comparing row items
  * @property {(node: object) => number} start offset of a node's first character
  * @property {(node: object) => number} end offset just past a node's last character
- * @property {(fn: object) => Map<string, object[]>} flowEvents per local variable, its definitions and uses
+ * @property {(fn: object, options?: FlowEventOptions) => Map<string, FlowEvent[]>} flowEvents per local variable, its
+ *   definitions and uses
+ * @property {(fn: object) => FlowFacts} flowFacts the guards, error handlers, scopes, returns, parameters and
+ *   attachments of a function, for following data through it
+ * @property {(call: object) => CallDescriptor} describeCall what a call or constructor call is: its name, receiver,
+ *   path, literal arguments and whether it is awaited
+ * @property {(node: object) => boolean} callable whether a node is a function with a body, including the wiring and
+ *   forwarding functions the duplication check leaves out
  * @property {(text: string) => number} codeLines lines that hold code rather than blanks or comments, for any text
  * @property {(node: object, text: string) => number} lines how many lines of code a node spans
+ */
+
+/**
+ * What a flowEvents read takes in. The duplication fingerprint passes neither, so it pays only for pos, kind and what.
+ * @typedef {object} FlowEventOptions
+ * @property {boolean} [includeIgnored] read code under an ignore comment too
+ * @property {boolean} [details] add span, node, type, field and call to the events
+ */
+
+/**
+ * One definition or use of a local variable. Positions are the offsets the language's own events use, so a use lies
+ * in a definition's span when span[0] <= pos < span[1]. Only pos, kind and what feed the duplication fingerprint; the
+ * other fields are there only when FlowEventOptions.details is set.
+ * @typedef {object} FlowEvent
+ * @property {number} pos
+ * @property {'def'|'use'} kind
+ * @property {string} what where a definition's value comes from, or how a use reads the variable
+ * @property {[number, number]} [span] a definition's value expression; every use inside it is an input of the value
+ * @property {object} [node] the declaring node of a definition, or the identifier of a use
+ * @property {string} [type] a definition's annotated type, as written
+ * @property {string} [field] the field a read-field or write-field use reads or writes
+ * @property {CallDescriptor & {argIndex: number, keyword?: string}} [call] the call a use is an argument or receiver
+ *   of; argIndex is -1 for the receiver
+ */
+
+/**
+ * What a call is, read from the syntax alone.
+ * @typedef {object} CallDescriptor
+ * @property {string} name the name called, like "insertOrder", "json.loads" or "BeginTransactionAsync"
+ * @property {string|null} receiver the text of the object the method is called on, like "_db.Orders" or "self.repo"
+ * @property {string[]} path the dotted or scoped segments of the callee, receiver included, when it is plain names,
+ *   like ["tx", "insert"], ["_db", "Orders", "Add"] or ["serde_json", "from_str"]; otherwise just the name
+ * @property {{index: number, kind: 'string'|'bool'|'null'|'number', value: string, keyword?: string}[]} literals the
+ *   literal arguments, strings without their quotes
+ * @property {boolean} awaited whether the call is awaited directly
+ * @property {boolean} macro whether the call is a macro invocation
+ */
+
+/**
+ * The control and shape facts of one function that its events do not hold. Positions match its events.
+ * @typedef {object} FlowFacts
+ * @property {{pos: number, end: number, tests: string[], exits: string|null, conditionalOnParam: number|null,
+ *   paramTruthy: boolean|null, node: object}[]} guards conditions, the names they read, how the guarded branch leaves
+ *   ('throw', 'return', 'break', 'continue' or null), and, when the condition tests one parameter alone, negated, or
+ *   compared with a true, false or null literal, the index of that parameter and whether the guarded branch runs when
+ *   the parameter is truthy (true) or falsy (false); paramTruthy is null when the guard has no such direction, as in
+ *   a Rust match or `if let` on the parameter
+ * @property {{start: number, end: number, handles: boolean, catchKind: string, handlers: {type: string|null,
+ *   kind: string}[], node: object}[]} tries guarded code and what its handlers do, each one 'empty', 'rethrow',
+ *   'return' or 'other' with the error type it catches as written; catchKind is 'none' without a handler, the kind all
+ *   handlers share, or 'mixed' when they differ
+ * @property {{start: number, end: number, kind: 'transaction', call: CallDescriptor}[]} scopes code run inside a
+ *   transaction
+ * @property {{pos: number, node: object}[]} returns values the function itself returns
+ * @property {{name: string, type: string|null, attrs: string[], default: string|null}[]} params the parameters a
+ *   caller passes as arguments, so params[i] lines up with a call descriptor's argIndex i in a method call
+ * @property {{name: string, type: string|null}|null} receiver the parameter that is the object a method is called on
+ *   (Python self or cls, Rust self, a C# extension method's this parameter, a TypeScript this parameter), kept out of
+ *   params
+ * @property {string[]} attachments the decorators or attributes on the function
+ * @property {(CallDescriptor & {argIndex: number, keyword?: string})|null} registration the call the function is
+ *   passed to as an argument
  */
 
 /**
@@ -407,21 +477,63 @@ function readLines(lang, root, lineOf, ranges, flags) {
 }
 
 /**
- * Parses one file and fingerprints every function in it, plus every row of items that can be lined up.
- * Code covered by an ignore comment is left out of everything: fingerprints, rows and line counts. A file with a
+ * Copies of records without their syntax-tree node, so a file's tree can be freed once the file is read.
+ * @param {object[]} list
+ * @returns {object[]}
+ */
+function detached(list) {
+  return list.map(({ node, ...rest }) => rest);
+}
+
+/**
+ * The consistency input of one function with a body, including wiring, forwarding and ignored ones, so data can be
+ * followed through them. Events and facts are kept without their syntax-tree nodes.
+ * @param {Language} lang
+ * @param {object} node
+ * @param {string} file repo-relative path
+ * @param {string} name qualified name
+ * @param {number} count how many functions of this file so far have this name, this one included
+ * @param {(pos: number) => number} lineOf
+ * @returns {{key: string, name: string, file: string, startLine: number, endLine: number, ignored: boolean,
+ *   attachments: string[], params: FlowFacts['params'], events: Map<string, FlowEvent[]>, facts: FlowFacts}}
+ */
+function flowFunction(lang, node, file, name, count, lineOf) {
+  const facts = lang.flowFacts(node);
+  const events = lang.flowEvents(node, { includeIgnored: true, details: true });
+  return {
+    key: `${file}::${name}${count > 1 ? `#${count}` : ''}`,
+    name,
+    file,
+    startLine: lineOf(lang.start(node)),
+    endLine: lineOf(lang.end(node)),
+    ignored: Boolean(node.dryCheckIgnored),
+    attachments: facts.attachments,
+    params: facts.params,
+    events: new Map([...events].map(([variable, list]) => [variable, detached(list)])),
+    facts: { ...facts, guards: detached(facts.guards), tries: detached(facts.tries), returns: detached(facts.returns) },
+  };
+}
+
+/**
+ * Parses one file and fingerprints every function in it, plus every row of items that can be lined up, and, when
+ * the consistency check is asked for, reads its consistency input in the same pass. Code covered by an ignore comment
+ * is left out of the fingerprints, rows and line counts, but stays in the consistency input. A file with a
  * dry-check-ignore-file comment is not read at all.
  * @param {Language} lang
  * @param {string} file repo-relative path
  * @param {string} text file contents
  * @param {Map<string, number>} intern shared subtree ids
- * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean}} counted
- *   holds 1 for each code line that is read, by line number
+ * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
+ * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean,
+ *   flow: {file: string, functions: object[]}|null}} counted holds 1 for each code line that is read, by line number;
+ *   flow is null unless options.consistency is set
  */
-function fingerprint(lang, file, text, intern) {
+function fingerprint(lang, file, text, intern, options = {}) {
+  const consistency = Boolean(options.consistency);
   const root = lang.parse(file, text);
   const lineOf = lineIndex(text);
   const skip = ignored(lang, root, text, lineOf);
-  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true };
+  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: consistency ? { file, functions: [] } : null };
   const flags = lang.codeLineFlags(root, text);
   const read = (node) => !node.dryCheckIgnored;
   const view = { ...lang, all: (node) => lang.all(node).filter(read), children: (node) => lang.children(node).filter(read) };
@@ -438,7 +550,19 @@ function fingerprint(lang, file, text, intern) {
   const units = [];
   const sequences = [];
   const seen = new Map();
+  const flowSeen = new Map();
+  const functions = [];
   const visit = (node, owner) => {
+    if (consistency && lang.callable(node)) {
+      const name = lang.qualifiedName(node);
+      const count = (flowSeen.get(name) || 0) + 1;
+      flowSeen.set(name, count);
+      functions.push(flowFunction(lang, node, file, name, count, lineOf));
+    }
+    if (!read(node)) {
+      for (const child of lang.all(node)) visit(child, owner);
+      return;
+    }
     const run = view.runOf(node);
     let items = [];
     for (const item of run && run.length > 1 ? [...run, null] : []) {
@@ -485,11 +609,11 @@ function fingerprint(lang, file, text, intern) {
         runs: stepRuns(steps),
       });
     }
-    for (const child of view.all(node)) visit(child, inner);
+    for (const child of (consistency ? lang : view).all(node)) visit(child, inner);
   };
   visit(root, '(top level)');
   const counted = readLines(view, root, lineOf, skip.ranges, flags);
-  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false };
+  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false, flow: consistency ? { file, functions } : null };
 }
 
-module.exports = { fingerprint };
+module.exports = { fingerprint, TRANSACTION_CALL };

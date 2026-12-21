@@ -1,6 +1,8 @@
 const path = require('path');
 
 const MIN_NODE = 18;
+const EQUALITY = new Map([['==', true], ['is', true], ['!=', false], ['is not', false]]);
+const LITERAL_TRUTH = new Map([['true', true], ['True', true], ['false', false], ['False', false], ['null', false], ['None', false]]);
 let runtime = null;
 
 /**
@@ -196,7 +198,10 @@ function adapter(spec) {
     kind: (node) => node.type,
     start: (node) => node.start,
     end: (node) => node.end,
-    flowEvents: (fn) => spec.flowEvents(fn, unwrap),
+    flowEvents: (fn, options = {}) => spec.flowEvents(fn, unwrap, options),
+    flowFacts: (fn) => spec.flowFacts(fn, unwrap),
+    describeCall: (call) => spec.describeCall(call, unwrap),
+    callable: spec.callable,
     codeLines: spec.codeLines,
     lines: (node) => node.doc.rows[node.endRow + 1] - node.doc.rows[node.startRow],
   };
@@ -205,27 +210,235 @@ function adapter(spec) {
 /**
  * Collects the events of the data-flow fingerprint for one function, given a language's rules for definitions and uses.
  * @param {Node} fn
- * @param {(node: Node, record: Function) => Set<Node>|void} define records definitions and returns the identifiers it used up
+ * @param {(node: Node, record: Function) => Set<Node>|void} define records definitions and returns the identifiers it
+ *   used up; record takes (name, pos, kind, what, details) where details, when given, returns the span, node and type
+ *   and is only called when options.details is set
  * @param {(node: Node) => boolean} isRead whether an identifier not used up by define is a read of a variable
  * @param {(node: Node) => string} useKind how a read is used
  * @param {Set<string>} identifiers identifier node types
- * @returns {Map<string, {pos: number, kind: string, what: string}[]>}
+ * @param {(node: Node) => {field?: string, call?: object}} describeUse the field and call a read belongs to
+ * @param {import('../core').FlowEventOptions} options
+ * @returns {Map<string, import('../core').FlowEvent[]>}
  */
-function collectFlow(fn, define, isRead, useKind, identifiers) {
+function collectFlow(fn, define, isRead, useKind, identifiers, describeUse, options) {
   const events = new Map();
   const taken = new Set();
-  const record = (name, pos, kind, what) => {
+  const record = (name, pos, kind, what, details) => {
     if (!events.has(name)) events.set(name, []);
-    events.get(name).push({ pos, kind, what });
+    events.get(name).push(options.details && details ? { pos, kind, what, ...details() } : { pos, kind, what });
   };
   const visit = (node) => {
-    if (node.dryCheckIgnored) return;
+    if (node.dryCheckIgnored && !options.includeIgnored) return;
     for (const used of define(node, record) || []) taken.add(used);
-    if (identifiers.has(node.type) && !taken.has(node) && isRead(node)) record(node.text, node.start, 'use', useKind(node));
+    if (identifiers.has(node.type) && !taken.has(node) && isRead(node)) record(node.text, node.start, 'use', useKind(node), options.details && (() => ({ node, ...describeUse(node) })));
     for (const child of node.nodes) visit(child);
   };
   for (const child of fn.nodes) visit(child);
   return events;
+}
+
+/**
+ * The details of a definition: the span of its value, the declaring node and the annotated type.
+ * @param {Node} node the declaring node
+ * @param {Node|null} value the value expression, if any
+ * @param {Node|null} type the type annotation, if any
+ * @returns {{node: Node, span?: [number, number], type?: string}}
+ */
+function defDetails(node, value, type) {
+  const details = { node };
+  if (value) details.span = [value.start, value.end];
+  if (type) details.type = type.text;
+  return details;
+}
+
+/**
+ * A string literal's text without its prefix letters and quotes.
+ * @param {string} text
+ * @returns {string}
+ */
+function unquote(text) {
+  return text.replace(/^[A-Za-z@$]*(#*)("""|'''|"|')/, '').replace(/("""|'''|"|')#*$/, '');
+}
+
+/**
+ * The segments of a callee written as plain names joined by '.', '?.', '!.' or '::', like ["tx", "insert"] or
+ * ["serde_json", "from_str"], or just the called name when the callee is anything else. Receiver segments are kept
+ * in every language. Generic arguments are dropped.
+ * @param {string} text the callee text
+ * @param {string} name the called name
+ * @returns {string[]}
+ */
+function pathOf(text, name) {
+  let plain = text.replace(/\s+/g, '').replace(/[?!]+\./g, '.');
+  while (/(::)?<[^<>]*>/.test(plain)) plain = plain.replace(/(::)?<[^<>]*>/g, '');
+  const parts = plain.split(/::|\./);
+  return parts.every((part) => /^[A-Za-z_$][\w$]*$/.test(part)) ? parts : [name];
+}
+
+/**
+ * The literal arguments of a call.
+ * @param {{node: Node, index: number, keyword?: string}[]} args
+ * @param {{string: Set<string>, bool: Set<string>, null: Set<string>, number: Set<string>}} kinds literal node types
+ * @returns {import('../core').CallDescriptor['literals']}
+ */
+function literalArgs(args, kinds) {
+  const found = [];
+  for (const { node, index, keyword } of args) {
+    const kind = node && Object.keys(kinds).find((name) => kinds[name].has(node.type));
+    if (!kind) continue;
+    const literal = { index, kind, value: kind === 'string' ? unquote(node.text) : node.text };
+    if (keyword) literal.keyword = keyword;
+    found.push(literal);
+  }
+  return found;
+}
+
+/**
+ * A call descriptor for a value found in an argument position, with that position.
+ * @param {(call: Node) => object} describeCall
+ * @param {{call: Node, index: number, keyword?: string}|null} found
+ * @returns {object|null}
+ */
+function argumentCall(describeCall, found) {
+  if (!found) return null;
+  const call = { ...describeCall(found.call), argIndex: found.index };
+  if (found.keyword) call.keyword = found.keyword;
+  return call;
+}
+
+/**
+ * How a branch leaves: the exit of its last statement, looking into blocks and expression statements.
+ * @param {Node|null} branch
+ * @param {(node: Node) => string|null} exitOf the exit a single node is, like 'throw' or 'return'
+ * @returns {string|null}
+ */
+function branchExit(branch, exitOf) {
+  let last = branch;
+  while (last && !exitOf(last)) {
+    if (!['block', 'expression_statement'].includes(last.type)) return null;
+    const inner = last.namedNodes.filter((child) => !/comment$/.test(child.type));
+    last = inner[inner.length - 1];
+  }
+  return last ? exitOf(last) : null;
+}
+
+/**
+ * What an error handler does: 'empty' when it has no statements, 'rethrow' or 'return' when it ends by leaving that
+ * way, and 'other' otherwise.
+ * @param {Node} handler
+ * @param {(node: Node) => string|null} exitOf
+ * @returns {string}
+ */
+function catchKind(handler, exitOf) {
+  const empty = (node) => ['pass_statement', 'unit_expression'].includes(node.type) || /comment$/.test(node.type);
+  if (empty(handler) || (handler.type === 'block' && handler.namedNodes.every(empty))) return 'empty';
+  const exit = branchExit(handler, exitOf);
+  if (exit === 'throw') return 'rethrow';
+  return exit === 'return' ? 'return' : 'other';
+}
+
+/**
+ * The fact for one guarded piece of code and all of its handlers, in the order they are written.
+ * @param {Node} node the try statement, or what stands for one
+ * @param {Node} body the guarded code
+ * @param {{type: string|null, kind: string}[]} handlers
+ * @returns {{start: number, end: number, handles: boolean, catchKind: string, handlers: object[], node: Node}}
+ */
+function tryFact(node, body, handlers) {
+  const kinds = new Set(handlers.map((handler) => handler.kind));
+  let kind = 'mixed';
+  if (!kinds.size) kind = 'none';
+  else if (kinds.size === 1) [kind] = kinds;
+  return { start: body.start, end: body.end, handles: handlers.length > 0, catchKind: kind, handlers, node };
+}
+
+/**
+ * The parameter-like name a condition tests and whether the condition holds when that name is truthy: a name alone,
+ * a negated test, or a name compared with a true, false or null literal by ==, !=, is or is not.
+ * @param {Node|null} test
+ * @param {(node: Node) => Node} unwrap
+ * @returns {{name: string, truthy: boolean}|null}
+ */
+function paramTest(test, unwrap) {
+  const node = test && unwrap(test);
+  if (!node) return null;
+  if (node.type === 'identifier') return { name: node.text, truthy: true };
+  const operator = node.nodes.filter((child) => !child.named).map((child) => child.type).join(' ');
+  const operands = node.namedNodes.filter((child) => !/comment$/.test(child.type));
+  if (['not_operator', 'prefix_unary_expression', 'unary_expression'].includes(node.type) && ['not', '!'].includes(operator) && operands.length === 1) {
+    const inner = paramTest(operands[0], unwrap);
+    return inner && { name: inner.name, truthy: !inner.truthy };
+  }
+  if (!['comparison_operator', 'binary_expression'].includes(node.type) || !EQUALITY.has(operator) || operands.length !== 2) return null;
+  const sides = operands.map(unwrap);
+  const name = sides.find((side) => side.type === 'identifier');
+  const literal = sides.find((side) => side.type !== 'identifier');
+  if (!name || !literal || !LITERAL_TRUTH.has(literal.text)) return null;
+  return { name: name.text, truthy: LITERAL_TRUTH.get(literal.text) === EQUALITY.get(operator) };
+}
+
+/**
+ * The facts of one function, walked with a language's rules. Returns are only those of the function itself, not of
+ * functions inside it; guards, handlers and scopes inside nested functions count, like their events do.
+ * @param {Node} fn
+ * @param {object} rules
+ * @param {Set<string>} rules.identifiers
+ * @param {(node: Node) => boolean} rules.isRead
+ * @param {(node: Node) => boolean} rules.callable
+ * @param {(fn: Node) => {params: object[], receiver: object|null}} rules.params the parameters callers pass, and the
+ *   receiver kept apart from them
+ * @param {(fn: Node) => string[]} rules.attachments
+ * @param {(fn: Node) => object|null} rules.registration
+ * @param {(node: Node) => {test: Node, exits: string|null, runsWhen: boolean|null}|null} rules.guardOf the condition,
+ *   how the guarded branch leaves, and whether that branch runs when the test holds (true, as in an if), when it fails
+ *   (false, as in an assert or `?? throw`), or neither (null, as in a match on a value)
+ * @param {(node: Node) => {name: string, truthy: boolean}|null} rules.subject the name a condition tests alone
+ * @param {(node: Node) => object|null} rules.tryOf
+ * @param {(node: Node) => object|null} rules.scopeOf
+ * @param {(node: Node) => Node|null} rules.returnOf the returned value or statement
+ * @returns {import('../core').FlowFacts}
+ */
+function collectFacts(fn, rules) {
+  const { params, receiver } = rules.params(fn);
+  const facts = { guards: [], tries: [], scopes: [], returns: [], params, receiver, attachments: rules.attachments(fn), registration: rules.registration(fn) };
+  const names = (node) => {
+    const found = new Set();
+    const visit = (current) => {
+      if (rules.identifiers.has(current.type) && rules.isRead(current)) found.add(current.text);
+      current.nodes.forEach(visit);
+    };
+    visit(node);
+    return [...found];
+  };
+  const visit = (node, own) => {
+    const guard = rules.guardOf(node);
+    if (guard) {
+      const subject = rules.subject(guard.test);
+      const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
+      const truthy = index === -1 || guard.runsWhen === null ? null : subject.truthy === guard.runsWhen;
+      facts.guards.push({ pos: node.start, end: node.end, tests: names(guard.test), exits: guard.exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: truthy, node });
+    }
+    const handled = rules.tryOf(node);
+    if (handled) facts.tries.push(handled);
+    const scope = rules.scopeOf(node);
+    if (scope) facts.scopes.push(scope);
+    const returned = own ? rules.returnOf(node) : null;
+    if (returned) facts.returns.push({ pos: returned.start, node: returned });
+    for (const child of node.nodes) visit(child, own && !rules.callable(child));
+  };
+  for (const child of fn.nodes) visit(child, true);
+  return facts;
+}
+
+/**
+ * The end of the block a declaration statement sits in, so a scope opened by it runs to there.
+ * @param {Node} node
+ * @returns {number}
+ */
+function blockEnd(node) {
+  let current = node.parent;
+  while (current && current.type !== 'block') current = current.parent;
+  return current ? current.end : node.end;
 }
 
 /**
@@ -257,4 +470,4 @@ function holder(node, wrappers) {
   return { parent, child };
 }
 
-module.exports = { load, adapter, collectFlow, countCode, holder };
+module.exports = { load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder };

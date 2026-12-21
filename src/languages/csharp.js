@@ -1,4 +1,5 @@
-const { adapter, collectFlow, countCode, holder } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf } = require('./treesitter');
+const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
   'Select', 'SelectMany', 'Where', 'OrderBy', 'OrderByDescending', 'ThenBy', 'ThenByDescending', 'GroupBy',
@@ -41,6 +42,8 @@ const FUNCTIONS = new Set([
 const CLASSES = new Set(['class_declaration', 'struct_declaration', 'record_declaration', 'interface_declaration']);
 const LOOPS = new Set(['for_statement', 'foreach_statement', 'while_statement', 'do_statement']);
 const STRINGS = new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal', 'character_literal', 'interpolated_string_expression']);
+const LITERALS = { string: new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal']), bool: new Set(['boolean_literal']), null: new Set(['null_literal']), number: new Set(['integer_literal', 'real_literal']) };
+const EXITS = { throw_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
 
 /**
  * @param {object} node
@@ -186,32 +189,44 @@ function targets(target) {
  * @returns {object[]}
  */
 function define(node, record, unwrap) {
-  const bind = (list, what) => {
-    list.forEach((id) => record(id.text, id.start, 'def', what));
+  const bind = (list, what, details) => {
+    list.forEach((id) => record(id.text, id.start, 'def', what, details));
     return list;
   };
   switch (node.type) {
-    case 'parameter': return bind([node.get('name')].filter(Boolean), 'param');
+    case 'parameter': return bind([node.get('name')].filter(Boolean), 'param', () => defDetails(node, paramDefault(node), node.get('type')));
     case 'implicit_parameter': return [];
     case 'variable_declarator': {
       const name = node.get('name');
       const value = node.namedNodes.find((child) => child !== name && child.field !== 'name');
       const loop = node.parent && node.parent.parent;
       const what = value ? valueKind(value, unwrap) : loop && loop.type === 'using_statement' ? 'context' : 'declare';
-      return name ? bind([name], what) : [];
+      return name ? bind([name], what, () => defDetails(node, value || null, node.parent && node.parent.get('type'))) : [];
     }
     case 'assignment_expression': {
       const left = unwrap(node.get('left'));
       if (!left || left.type !== 'identifier') return [];
       if (node.parent && node.parent.type === 'initializer_expression') return [left];
-      return bind([left], assignmentStep(node) === 'assign' ? valueKind(node.get('right'), unwrap) : `update:${node.nodes.find((child) => !child.named).type}`);
+      return bind([left], assignmentStep(node) === 'assign' ? valueKind(node.get('right'), unwrap) : `update:${node.nodes.find((child) => !child.named).type}`, () => defDetails(node, node.get('right'), null));
     }
-    case 'foreach_statement': return bind(targets(node.get('left')), 'element');
-    case 'catch_declaration': return bind([node.get('name')].filter(Boolean), 'error');
-    case 'declaration_expression': return bind([node.get('name')].filter(Boolean), 'out');
-    case 'declaration_pattern': return bind([node.get('name')].filter(Boolean), 'pattern');
+    case 'foreach_statement': return bind(targets(node.get('left')), 'element', () => defDetails(node, node.get('right'), node.get('type')));
+    case 'catch_declaration': return bind([node.get('name')].filter(Boolean), 'error', () => defDetails(node, null, node.get('type')));
+    case 'declaration_expression': return bind([node.get('name')].filter(Boolean), 'out', () => defDetails(node, null, node.get('type')));
+    case 'declaration_pattern': {
+      const tested = node.parent && node.parent.type === 'is_pattern_expression' ? node.parent.get('expression') : null;
+      return bind([node.get('name')].filter(Boolean), 'pattern', () => defDetails(node, tested, node.get('type')));
+    }
     default: return [];
   }
+}
+
+/**
+ * A parameter's default value, if it has one.
+ * @param {object} param
+ * @returns {object|null}
+ */
+function paramDefault(param) {
+  return param.namedNodes.find((child) => !child.field && !['attribute_list', 'modifier', 'comment'].includes(child.type)) || null;
 }
 
 /**
@@ -287,6 +302,164 @@ function useKind(node, unwrap) {
     case 'is_pattern_expression': return 'test';
     default: return 'use';
   }
+}
+
+/**
+ * The call or constructor call a node is an argument of, with its position and name, or null.
+ * @param {object} node
+ * @returns {{call: object, index: number, keyword?: string}|null}
+ */
+function argumentOf(node) {
+  const { parent } = holder(node, WRAPPERS);
+  const list = parent && parent.type === 'argument' ? parent.parent : null;
+  const call = list && list.type === 'argument_list' ? list.parent : null;
+  if (!call || !['invocation_expression', 'object_creation_expression'].includes(call.type)) return null;
+  const found = { call, index: list.namedNodes.filter((child) => child.type === 'argument').indexOf(parent) };
+  if (parent.get('name')) found.keyword = parent.get('name').text;
+  return found;
+}
+
+/**
+ * What a call or constructor call is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * @param {object} call an invocation_expression or object_creation_expression
+ * @param {Function} unwrap
+ * @returns {import('../core').CallDescriptor}
+ */
+function describeCall(call, unwrap) {
+  const creation = call.type === 'object_creation_expression';
+  const callee = creation ? call.get('type') : unwrap(call.get('function'));
+  const list = call.namedNodes.find((child) => child.type === 'argument_list');
+  const args = (list ? list.namedNodes.filter((child) => child.type === 'argument') : []).map((arg, index) => {
+    const value = arg.namedNodes.find((child) => child.field !== 'name');
+    const item = { node: value ? unwrap(value) : null, index };
+    if (arg.get('name')) item.keyword = arg.get('name').text;
+    return item;
+  });
+  const name = creation ? simpleName(callee) : calledName(callee);
+  let receiver = null;
+  if (!creation && callee && callee.type === 'member_access_expression') receiver = callee.get('expression').text;
+  if (!creation && callee && callee.type === 'conditional_access_expression') receiver = callee.namedNodes[0].text;
+  const outer = holder(call, WRAPPERS).parent;
+  return {
+    name,
+    receiver,
+    path: callee ? pathOf(callee.text, name) : [name],
+    literals: literalArgs(args, LITERALS),
+    awaited: Boolean(outer) && outer.type === 'await_expression',
+    macro: false,
+  };
+}
+
+/**
+ * The field a read of a variable reads or writes, or the call it is the receiver or an argument of.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {{field?: string, call?: object}}
+ */
+function describeUse(node, unwrap) {
+  const { parent, child } = holder(node, WRAPPERS);
+  const binding = parent && parent.type === 'conditional_access_expression' && child.field === 'condition' ? parent.namedNodes.find((item) => item.type === 'member_binding_expression') : null;
+  if ((parent && parent.type === 'member_access_expression') || binding) {
+    const outer = holder(parent, WRAPPERS);
+    if (outer.parent && outer.parent.type === 'invocation_expression' && outer.child.field === 'function') return { call: { ...describeCall(outer.parent, unwrap), argIndex: -1 } };
+    return { field: simpleName((binding || parent).get('name')) };
+  }
+  const call = argumentCall((found) => describeCall(found, unwrap), argumentOf(node));
+  return call ? { call } : {};
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function callable(node) {
+  return FUNCTIONS.has(node.type) && Boolean(node.get('body') || node.namedNodes.find((child) => child.type === 'block' || child.type === 'arrow_expression_clause'));
+}
+
+/**
+ * The first call in a node, outside lambdas.
+ * @param {object} node
+ * @returns {object|null}
+ */
+function firstCall(node) {
+  if (node.type === 'invocation_expression') return node;
+  if (FUNCTIONS.has(node.type)) return null;
+  for (const child of node.namedNodes) {
+    const found = firstCall(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * The parameters a function declares, as written, with an extension method's this parameter kept apart as the
+ * receiver.
+ * @param {object} fn
+ * @returns {{params: import('../core').FlowFacts['params'], receiver: import('../core').FlowFacts['receiver']}}
+ */
+function paramsOf(fn) {
+  const list = fn.get('parameters') || fn.namedNodes.find((child) => child.type === 'parameter_list');
+  if (!list) return { params: [], receiver: null };
+  if (list.type === 'implicit_parameter' || list.type === 'identifier') return { params: [{ name: list.text, type: null, attrs: [], default: null }], receiver: null };
+  let receiver = null;
+  const params = [];
+  for (const param of list.namedNodes.filter((child) => child.type === 'parameter' && child.get('name'))) {
+    const type = param.get('type') ? param.get('type').text : null;
+    if (param.namedNodes.some((child) => child.type === 'modifier' && child.text === 'this')) receiver = { name: param.get('name').text, type };
+    else params.push({ name: param.get('name').text, type, attrs: param.namedNodes.filter((child) => child.type === 'attribute_list').map((child) => child.text), default: paramDefault(param) ? paramDefault(param).text : null });
+  }
+  return { params, receiver };
+}
+
+/**
+ * The guards, error handlers, transaction scopes, returns, parameters and attributes of a function.
+ * @param {object} fn
+ * @param {Function} unwrap
+ * @returns {import('../core').FlowFacts}
+ */
+function flowFacts(fn, unwrap) {
+  const exitOf = (node) => EXITS[node.type] || null;
+  const transaction = (header) => {
+    const call = header.map(firstCall).find(Boolean);
+    const described = call && describeCall(call, unwrap);
+    return described && TRANSACTION_CALL.test(described.name) ? described : null;
+  };
+  return collectFacts(fn, {
+    identifiers: IDENTIFIERS,
+    isRead,
+    callable,
+    params: paramsOf,
+    attachments: () => fn.namedNodes.filter((child) => child.type === 'attribute_list').map((child) => child.text),
+    registration: () => argumentCall((call) => describeCall(call, unwrap), argumentOf(fn)),
+    guardOf: (node) => {
+      if (node.type === 'if_statement') return { test: node.get('condition'), exits: branchExit(node.get('consequence'), exitOf), runsWhen: true };
+      const right = node.type === 'binary_expression' ? unwrap(node.get('right')) : null;
+      return right && right.type === 'throw_expression' && (node.get('operator') || {}).type === '??' ? { test: node.get('left'), exits: 'throw', runsWhen: false } : null;
+    },
+    subject: (test) => paramTest(test, unwrap),
+    tryOf: (node) => {
+      if (node.type !== 'try_statement') return null;
+      const handlers = node.namedNodes.filter((child) => child.type === 'catch_clause').map((handler) => {
+        const declaration = handler.namedNodes.find((child) => child.type === 'catch_declaration');
+        const type = declaration && declaration.get('type');
+        return { type: type ? type.text : null, kind: catchKind(handler.get('body'), exitOf) };
+      });
+      return tryFact(node, node.get('body'), handlers);
+    },
+    scopeOf: (node) => {
+      if (node.type === 'using_statement') {
+        const call = transaction(node.namedNodes.filter((child) => child.field !== 'body'));
+        return call ? { start: node.start, end: node.end, kind: 'transaction', call } : null;
+      }
+      if (node.type !== 'local_declaration_statement' || !node.nodes.some((child) => !child.named && child.type === 'using')) return null;
+      const call = transaction(node.namedNodes);
+      return call ? { start: node.start, end: blockEnd(node), kind: 'transaction', call } : null;
+    },
+    returnOf: (node) => {
+      if (node.type === 'return_statement' || node.type === 'arrow_expression_clause') return node.namedNodes[0] || node;
+      return node.field === 'body' && node.parent && node.parent.type === 'lambda_expression' && node.type !== 'block' ? node : null;
+    },
+  });
 }
 
 /**
@@ -385,7 +558,7 @@ function isDeclarationOnly(node) {
  * @returns {boolean}
  */
 function isFunction(node) {
-  return FUNCTIONS.has(node.type) && !isWiring(node) && Boolean(node.get('body') || node.namedNodes.find((child) => child.type === 'block' || child.type === 'arrow_expression_clause'));
+  return callable(node) && !isWiring(node);
 }
 
 /**
@@ -422,6 +595,9 @@ module.exports = adapter({
   skippedInRow: (node) => isWiring(node) || isDeclarationOnly(node),
   isFunction,
   qualifiedName,
-  flowEvents: (fn, unwrap) => collectFlow(fn, (node, record) => defineAll(node, record, unwrap), isRead, (node) => useKind(node, unwrap), IDENTIFIERS),
+  flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record) => defineAll(node, record, unwrap), isRead, (node) => useKind(node, unwrap), IDENTIFIERS, (node) => describeUse(node, unwrap), options),
+  flowFacts,
+  describeCall,
+  callable,
   codeLines: (text) => countCode(text, ['//', '/*', '*', '#region', '#endregion', '#pragma', '#nullable']),
 });

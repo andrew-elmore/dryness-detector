@@ -1,4 +1,5 @@
-const { adapter, collectFlow, countCode, holder } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, countCode, holder, pathOf } = require('./treesitter');
+const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
   'len', 'range', 'enumerate', 'zip', 'map', 'filter', 'sorted', 'reversed', 'sum', 'min', 'max', 'any', 'all',
@@ -23,6 +24,8 @@ const NOISE_FIELDS = new Set(['return_type', 'type', 'type_parameters']);
 const FUNCTIONS = new Set(['function_definition', 'lambda']);
 const LOOPS = new Set(['for_statement', 'while_statement']);
 const COMPREHENSIONS = new Set(['list_comprehension', 'dictionary_comprehension', 'set_comprehension', 'generator_expression']);
+const LITERALS = { string: new Set(['string']), bool: new Set(['true', 'false']), null: new Set(['none']), number: new Set(['integer', 'float']) };
+const EXITS = { raise_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
 
 /**
  * @param {object} node
@@ -167,6 +170,16 @@ function targets(target) {
 }
 
 /**
+ * The identifier a parameter binds.
+ * @param {object} param
+ * @returns {object|null}
+ */
+function paramName(param) {
+  if (param.type === 'identifier') return param;
+  return param.get('name') || param.namedNodes.find((child) => child.type === 'identifier') || null;
+}
+
+/**
  * Records the variables a node defines, and returns the identifiers that were names rather than reads.
  * @param {object} node
  * @param {Function} record
@@ -174,33 +187,33 @@ function targets(target) {
  * @returns {object[]}
  */
 function define(node, record, unwrap) {
-  const bind = (list, what) => {
-    list.forEach((id) => record(id.text, id.start, 'def', what));
+  const bind = (list, what, details) => {
+    list.forEach((id) => record(id.text, id.start, 'def', what, details));
     return list;
   };
   switch (node.type) {
     case 'parameters': case 'lambda_parameters':
-      return bind(node.namedNodes.flatMap((param) => {
-        if (param.type === 'identifier') return [param];
-        const name = param.get('name') || param.namedNodes.find((child) => child.type === 'identifier');
-        return name ? [name] : [];
-      }), 'param');
+      return node.namedNodes.flatMap((param) => {
+        const name = paramName(param);
+        return name ? bind([name], 'param', () => defDetails(param, param.get('value'), param.get('type'))) : [];
+      });
     case 'assignment': {
       const left = node.get('left');
-      if (!node.get('right')) return [];
+      const right = node.get('right');
+      if (!right) return [];
       const list = targets(left);
-      return bind(list, left && left.type === 'identifier' ? valueKind(node.get('right'), unwrap) : `unpack:${valueKind(node.get('right'), unwrap)}`);
+      return bind(list, left && left.type === 'identifier' ? valueKind(right, unwrap) : `unpack:${valueKind(right, unwrap)}`, () => defDetails(node, right, node.get('type')));
     }
     case 'augmented_assignment': {
       const left = node.get('left');
       const op = node.nodes.find((child) => !child.named);
-      return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`) : [];
+      return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`, () => defDetails(node, node.get('right'), null)) : [];
     }
-    case 'named_expression': return bind(targets(node.get('name')), valueKind(node.get('value'), unwrap));
-    case 'for_statement': case 'for_in_clause': return bind(targets(node.get('left')), 'element');
+    case 'named_expression': return bind(targets(node.get('name')), valueKind(node.get('value'), unwrap), () => defDetails(node, node.get('value'), null));
+    case 'for_statement': case 'for_in_clause': return bind(targets(node.get('left')), 'element', () => defDetails(node, node.get('right'), null));
     case 'as_pattern': {
       const inExcept = node.parent && node.parent.type === 'except_clause';
-      return bind(targets(node.get('alias')), inExcept ? 'error' : 'context');
+      return bind(targets(node.get('alias')), inExcept ? 'error' : 'context', () => defDetails(node, inExcept ? null : node.namedNodes[0], null));
     }
     default: return [];
   }
@@ -267,6 +280,142 @@ function useKind(node, unwrap) {
 }
 
 /**
+ * The arguments of an argument list, without comments.
+ * @param {object} list
+ * @returns {object[]}
+ */
+function argumentsOf(list) {
+  return list.namedNodes.filter((child) => child.type !== 'comment');
+}
+
+/**
+ * The call a node is an argument of, directly or unpacked with * or **, with its position and keyword, or null.
+ * @param {object} node
+ * @returns {{call: object, index: number, keyword?: string}|null}
+ */
+function argumentOf(node) {
+  const { parent, child } = holder(node, WRAPPERS);
+  if (!parent) return null;
+  if (parent.type === 'list_splat' || parent.type === 'dictionary_splat') return argumentOf(parent);
+  if (parent.type === 'argument_list' && parent.parent && parent.parent.type === 'call') return { call: parent.parent, index: argumentsOf(parent).indexOf(child) };
+  const list = parent.type === 'keyword_argument' && child.field === 'value' ? parent.parent : null;
+  if (!list || list.type !== 'argument_list' || !list.parent || list.parent.type !== 'call') return null;
+  return { call: list.parent, index: argumentsOf(list).indexOf(parent), keyword: parent.get('name').text };
+}
+
+/**
+ * What a call is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * @param {object} call
+ * @param {Function} unwrap
+ * @returns {import('../core').CallDescriptor}
+ */
+function describeCall(call, unwrap) {
+  const callee = unwrap(call.get('function'));
+  const list = call.get('arguments');
+  const plain = (node) => (node && node.type === 'string' && node.namedNodes.some((child) => child.type === 'interpolation') ? null : node);
+  const args = list && list.type === 'argument_list' ? argumentsOf(list).map((arg, index) => (arg.type === 'keyword_argument' ? { node: plain(unwrap(arg.get('value'))), index, keyword: arg.get('name').text } : { node: plain(unwrap(arg)), index })) : [];
+  const name = calledName(callee);
+  const outer = holder(call, WRAPPERS).parent;
+  return {
+    name,
+    receiver: callee && callee.type === 'attribute' ? callee.get('object').text : null,
+    path: callee ? pathOf(callee.text, name) : [name],
+    literals: literalArgs(args, LITERALS),
+    awaited: Boolean(outer) && outer.type === 'await',
+    macro: false,
+  };
+}
+
+/**
+ * The field a read of a variable reads or writes, or the call it is the receiver or an argument of.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {{field?: string, call?: object}}
+ */
+function describeUse(node, unwrap) {
+  const { parent, child } = holder(node, WRAPPERS);
+  if (parent && parent.type === 'attribute' && child.field === 'object') {
+    const outer = holder(parent, WRAPPERS);
+    if (outer.parent && outer.parent.type === 'call' && outer.child.field === 'function') return { call: { ...describeCall(outer.parent, unwrap), argIndex: -1 } };
+    return { field: parent.get('attribute').text };
+  }
+  const call = argumentCall((found) => describeCall(found, unwrap), argumentOf(node));
+  return call ? { call } : {};
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function callable(node) {
+  return FUNCTIONS.has(node.type) && Boolean(node.get('body'));
+}
+
+/**
+ * The guards, error handlers, transaction scopes, returns, parameters and decorators of a function.
+ * @param {object} fn
+ * @param {Function} unwrap
+ * @returns {import('../core').FlowFacts}
+ */
+function flowFacts(fn, unwrap) {
+  const exitOf = (node) => EXITS[node.type] || null;
+  const parameters = fn.get('parameters');
+  const decorators = fn.parent && fn.parent.type === 'decorated_definition' ? fn.parent.namedNodes.filter((child) => child.type === 'decorator').map((child) => child.text) : [];
+  return collectFacts(fn, {
+    identifiers: IDENTIFIERS,
+    isRead,
+    callable,
+    params: () => {
+      const params = (parameters ? argumentsOf(parameters) : []).map((param) => ({ param, name: paramName(param) })).filter((item) => item.name).map(({ param, name }) => ({
+        name: name.text,
+        type: param.get('type') ? param.get('type').text : null,
+        attrs: [],
+        default: param.get('value') ? param.get('value').text : null,
+      }));
+      const container = decorators.length ? fn.parent.parent : fn.parent;
+      const method = fn.type === 'function_definition' && container && container.type === 'block' && container.parent && container.parent.type === 'class_definition';
+      const bound = method && !decorators.some((text) => /^@staticmethod\b/.test(text)) && parameters && argumentsOf(parameters)[0];
+      if (!bound || !['identifier', 'typed_parameter'].includes(bound.type)) return { params, receiver: null };
+      const [receiver, ...rest] = params;
+      return { params: rest, receiver: { name: receiver.name, type: receiver.type } };
+    },
+    attachments: () => decorators,
+    registration: () => argumentCall((call) => describeCall(call, unwrap), argumentOf(fn)),
+    guardOf: (node) => {
+      if (node.type === 'if_statement' || node.type === 'elif_clause') return { test: node.get('condition'), exits: branchExit(node.get('consequence'), exitOf), runsWhen: true };
+      return node.type === 'assert_statement' ? { test: node.namedNodes[0], exits: 'throw', runsWhen: false } : null;
+    },
+    subject: (test) => paramTest(test, unwrap),
+    tryOf: (node) => {
+      if (node.type !== 'try_statement') return null;
+      const handlers = node.namedNodes.filter((child) => child.type === 'except_clause' || child.type === 'except_group_clause').map((handler) => {
+        const caught = handler.get('value') || handler.namedNodes.find((child) => child.type !== 'block' && !/comment$/.test(child.type));
+        const type = caught && caught.type === 'as_pattern' ? caught.namedNodes[0] : caught;
+        return { type: type ? type.text : null, kind: catchKind(handler.namedNodes.find((child) => child.type === 'block'), exitOf) };
+      });
+      return tryFact(node, node.get('body'), handlers);
+    },
+    scopeOf: (node) => {
+      if (node.type !== 'with_statement') return null;
+      const clause = node.namedNodes.find((child) => child.type === 'with_clause');
+      for (const item of clause ? clause.namedNodes.filter((child) => child.type === 'with_item') : []) {
+        const value = item.get('value');
+        const expr = value && unwrap(value.type === 'as_pattern' ? value.namedNodes[0] : value);
+        const call = expr && expr.type === 'await' ? unwrap(expr.namedNodes[0]) : expr;
+        if (!call || call.type !== 'call') continue;
+        const described = describeCall(call, unwrap);
+        if (TRANSACTION_CALL.test(described.name)) return { start: node.start, end: node.end, kind: 'transaction', call: described };
+      }
+      return null;
+    },
+    returnOf: (node) => {
+      if (node.type === 'return_statement') return node.namedNodes[0] || node;
+      return node.field === 'body' && node.parent && node.parent.type === 'lambda' ? node : null;
+    },
+  });
+}
+
+/**
  * @param {object} node
  * @returns {object[]|null}
  */
@@ -320,7 +469,7 @@ function isWiring(node) {
  * @returns {boolean}
  */
 function isFunction(node) {
-  return FUNCTIONS.has(node.type) && Boolean(node.get('body')) && !isWiring(node);
+  return callable(node) && !isWiring(node);
 }
 
 /**
@@ -367,6 +516,9 @@ module.exports = adapter({
   skippedInRow: (node) => isDocstring(node) || isWiring(node) || isConstant(node),
   isFunction,
   qualifiedName,
-  flowEvents: (fn, unwrap) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), IDENTIFIERS),
+  flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), IDENTIFIERS, (node) => describeUse(node, unwrap), options),
+  flowFacts,
+  describeCall,
+  callable,
   codeLines,
 });

@@ -1,4 +1,5 @@
-const { adapter, collectFlow, countCode, holder } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf } = require('./treesitter');
+const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
   // Option, Result and their variants
@@ -33,6 +34,9 @@ const NOISE_FIELDS = new Set(['return_type', 'type_parameters', 'type_arguments'
 const FUNCTIONS = new Set(['function_item', 'closure_expression']);
 const LOOPS = new Set(['for_expression', 'while_expression', 'loop_expression']);
 const STRINGS = new Set(['string_literal', 'raw_string_literal', 'char_literal', 'line_comment', 'block_comment']);
+const LITERALS = { string: new Set(['string_literal', 'raw_string_literal']), bool: new Set(['boolean_literal']), null: new Set(), number: new Set(['integer_literal', 'float_literal']) };
+const EXITS = { return_expression: 'return', break_expression: 'break', continue_expression: 'continue' };
+const PANICS = new Set(['panic', 'unreachable', 'todo', 'unimplemented']);
 
 /** Set by sourceFiles: whether #[cfg(test)] items are read. */
 const options = { includeTests: false };
@@ -225,31 +229,34 @@ function targets(pattern) {
  * @returns {object[]}
  */
 function define(node, record, unwrap) {
-  const bind = (list, what) => {
-    list.forEach((id) => record(id.text, id.start, 'def', what));
+  const bind = (list, what, details) => {
+    list.forEach((id) => record(id.text, id.start, 'def', what, details));
     return list;
   };
   switch (node.type) {
     case 'parameters': case 'closure_parameters':
-      return bind(node.namedNodes.flatMap((param) => (param.type === 'parameter' ? targets(param.get('pattern')) : targets(param))), 'param');
+      return node.namedNodes.flatMap((param) => (param.type === 'parameter' ? bind(targets(param.get('pattern')), 'param', () => defDetails(param, null, param.get('type'))) : bind(targets(param), 'param', () => defDetails(param, null, null))));
     case 'let_declaration': {
       const value = node.get('value');
       const pattern = node.get('pattern');
       if (!value) return targets(pattern);
-      return bind(targets(pattern), pattern && pattern.type === 'identifier' ? valueKind(value, unwrap) : `unpack:${valueKind(value, unwrap)}`);
+      return bind(targets(pattern), pattern && pattern.type === 'identifier' ? valueKind(value, unwrap) : `unpack:${valueKind(value, unwrap)}`, () => defDetails(node, value, node.get('type')));
     }
-    case 'let_condition': return bind(targets(node.get('pattern')), `match:${valueKind(node.get('value'), unwrap)}`);
-    case 'match_arm': return bind(targets(node.get('pattern')), 'match');
+    case 'let_condition': return bind(targets(node.get('pattern')), `match:${valueKind(node.get('value'), unwrap)}`, () => defDetails(node, node.get('value'), null));
+    case 'match_arm': {
+      const match = node.parent && node.parent.parent;
+      return bind(targets(node.get('pattern')), 'match', () => defDetails(node, match && match.type === 'match_expression' ? match.get('value') : null, null));
+    }
     case 'assignment_expression': {
       const left = node.get('left');
-      return left && left.type === 'identifier' ? bind([left], valueKind(node.get('right'), unwrap)) : [];
+      return left && left.type === 'identifier' ? bind([left], valueKind(node.get('right'), unwrap), () => defDetails(node, node.get('right'), null)) : [];
     }
     case 'compound_assignment_expr': {
       const left = node.get('left');
       const op = node.nodes.find((child) => !child.named);
-      return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`) : [];
+      return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`, () => defDetails(node, node.get('right'), null)) : [];
     }
-    case 'for_expression': return bind(targets(node.get('pattern')), 'element');
+    case 'for_expression': return bind(targets(node.get('pattern')), 'element', () => defDetails(node, node.get('value'), null));
     default: return [];
   }
 }
@@ -309,6 +316,221 @@ function useKind(node, unwrap) {
     case 'type_cast_expression': return 'cast';
     default: return 'use';
   }
+}
+
+/**
+ * The call or macro a node is an argument of, with its position, or null. A macro argument's position counts the
+ * commas before it at the top of the macro's token tree.
+ * @param {object} node
+ * @returns {{call: object, index: number}|null}
+ */
+function argumentOf(node) {
+  const { parent, child } = holder(node, WRAPPERS);
+  if (!parent) return null;
+  if (parent.type === 'arguments' && parent.parent && parent.parent.type === 'call_expression') {
+    return { call: parent.parent, index: parent.namedNodes.filter((item) => !item.type.endsWith('comment')).indexOf(child) };
+  }
+  if (parent.type !== 'token_tree') return null;
+  let top = child;
+  let tree = parent;
+  while (tree.parent && tree.parent.type === 'token_tree') {
+    top = tree;
+    tree = tree.parent;
+  }
+  if (!tree.parent || tree.parent.type !== 'macro_invocation') return null;
+  return { call: tree.parent, index: tree.nodes.slice(0, tree.nodes.indexOf(top)).filter((token) => token.type === ',').length };
+}
+
+/**
+ * The arguments of a macro: the tokens between the commas at the top of its token tree, kept only where one token
+ * makes up the whole argument.
+ * @param {object} macro
+ * @returns {{node: object, index: number}[]}
+ */
+function macroArguments(macro) {
+  const tree = macro.namedNodes.find((child) => child.type === 'token_tree');
+  const groups = [[]];
+  for (const token of tree ? tree.nodes.slice(1, -1) : []) {
+    if (token.type === ',') groups.push([]);
+    else if (!token.type.endsWith('comment')) groups[groups.length - 1].push(token);
+  }
+  return groups.map((tokens, index) => ({ node: tokens.length === 1 ? tokens[0] : null, index }));
+}
+
+/**
+ * What a call or macro invocation is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * @param {object} call a call_expression or macro_invocation
+ * @param {Function} unwrap
+ * @returns {import('../core').CallDescriptor}
+ */
+function describeCall(call, unwrap) {
+  const outer = holder(call, WRAPPERS).parent;
+  const awaited = Boolean(outer) && outer.type === 'await_expression';
+  if (call.type === 'macro_invocation') {
+    const macro = call.get('macro') || call;
+    const name = lastName(macro);
+    return { name, receiver: null, path: pathOf(macro.text, name), literals: literalArgs(macroArguments(call), LITERALS), awaited, macro: true };
+  }
+  const callee = unwrap(call.get('function'));
+  const target = callee && callee.type === 'generic_function' ? callee.get('function') : callee;
+  const list = call.get('arguments');
+  const args = (list ? list.namedNodes.filter((item) => !item.type.endsWith('comment')) : []).map((arg, index) => ({ node: unwrap(arg), index }));
+  const name = lastName(callee);
+  return {
+    name,
+    receiver: target && target.type === 'field_expression' ? target.get('value').text : null,
+    path: target ? pathOf(target.text, name) : [name],
+    literals: literalArgs(args, LITERALS),
+    awaited,
+    macro: false,
+  };
+}
+
+/**
+ * The field a read of a variable reads or writes, or the call it is the receiver or an argument of. A dereference,
+ * like the one in `&mut *tx`, is looked through.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {{field?: string, call?: object}}
+ */
+function describeUse(node, unwrap) {
+  let target = node;
+  let up = holder(target, WRAPPERS).parent;
+  while (up && up.type === 'unary_expression' && up.nodes.some((token) => !token.named && token.type === '*')) {
+    target = up;
+    up = holder(target, WRAPPERS).parent;
+  }
+  const { parent, child } = holder(target, WRAPPERS);
+  if (parent && parent.type === 'field_expression' && child.field === 'value') {
+    const outer = holder(parent, WRAPPERS);
+    if (outer.parent && outer.parent.type === 'call_expression' && outer.child.field === 'function') return { call: { ...describeCall(outer.parent, unwrap), argIndex: -1 } };
+    return { field: (parent.get('field') || parent).text };
+  }
+  const call = argumentCall((found) => describeCall(found, unwrap), argumentOf(target));
+  return call ? { call } : {};
+}
+
+/**
+ * How a single node leaves the code around it: return, break, continue, or a panic as 'throw'.
+ * @param {object} node
+ * @returns {string|null}
+ */
+function exitOf(node) {
+  if (node.type === 'macro_invocation') return PANICS.has(lastName(node.get('macro') || node)) ? 'throw' : null;
+  return EXITS[node.type] || null;
+}
+
+/**
+ * The value a function returns by its last expression, when node is that expression.
+ * @param {object} node
+ * @returns {object|null}
+ */
+function tailOf(node) {
+  const block = node.parent;
+  if (!block || block.type !== 'block' || block.field !== 'body' || !block.parent || !FUNCTIONS.has(block.parent.type)) return null;
+  const inner = block.namedNodes.filter((child) => !child.type.endsWith('comment'));
+  if (inner[inner.length - 1] !== node) return null;
+  if (node.type === 'expression_statement') return node.nodes.some((child) => child.type === ';') ? null : node.namedNodes[0] || null;
+  return /(_statement|_declaration|_item)$/.test(node.type) ? null : node;
+}
+
+/**
+ * The parameters a function declares, as written, with self kept apart as the receiver.
+ * @param {object} fn
+ * @returns {{params: import('../core').FlowFacts['params'], receiver: import('../core').FlowFacts['receiver']}}
+ */
+function paramsOf(fn) {
+  const list = fn.get('parameters');
+  const all = (list ? list.namedNodes : []).filter((param) => !param.type.endsWith('comment') && param.type !== 'attribute_item');
+  const self = all.find((param) => param.type === 'self_parameter' || (param.type === 'parameter' && (param.get('pattern') || {}).type === 'self'));
+  const params = all.filter((param) => param !== self).map((param) => {
+    const pattern = param.type === 'parameter' ? param.get('pattern') : param;
+    const bound = targets(pattern);
+    return { name: bound.length ? bound[0].text : (pattern || param).text, type: param.get('type') ? param.get('type').text : null, attrs: [], default: null };
+  });
+  return { params, receiver: self ? { name: 'self', type: self.get('type') ? self.get('type').text : self.text } : null };
+}
+
+/**
+ * The attributes written in front of an item.
+ * @param {object} fn
+ * @returns {string[]}
+ */
+function attributesOf(fn) {
+  const siblings = fn.parent ? fn.parent.nodes : [];
+  const found = [];
+  for (let i = siblings.indexOf(fn) - 1; i >= 0; i -= 1) {
+    if (siblings[i].type.endsWith('comment')) continue;
+    if (siblings[i].type !== 'attribute_item') break;
+    found.unshift(siblings[i].text);
+  }
+  return found;
+}
+
+/**
+ * Whether a pattern matches the Err variant.
+ * @param {object|null} pattern
+ * @returns {boolean}
+ */
+function isErrPattern(pattern) {
+  return Boolean(pattern) && /^Err\s*\(/.test(pattern.text);
+}
+
+/**
+ * @param {object} node
+ * @returns {boolean}
+ */
+function callable(node) {
+  return FUNCTIONS.has(node.type) && Boolean(node.get('body')) && !insideTest(node);
+}
+
+/**
+ * The guards, Err handlers, transaction scopes, returns, parameters and attributes of a function.
+ * @param {object} fn
+ * @param {Function} unwrap
+ * @returns {import('../core').FlowFacts}
+ */
+function flowFacts(fn, unwrap) {
+  return collectFacts(fn, {
+    identifiers: FLOW_IDENTIFIERS,
+    isRead,
+    callable,
+    params: paramsOf,
+    attachments: attributesOf,
+    registration: () => argumentCall((call) => describeCall(call, unwrap), argumentOf(fn)),
+    guardOf: (node) => {
+      if (node.type === 'if_expression') {
+        const condition = node.get('condition');
+        const pattern = condition && condition.type === 'let_condition';
+        return { test: pattern ? condition.get('value') : condition, exits: branchExit(node.get('consequence'), exitOf), runsWhen: pattern ? null : true };
+      }
+      const match = node.type === 'match_arm' && node.parent && node.parent.parent;
+      const exits = match && match.type === 'match_expression' ? branchExit(node.get('value'), exitOf) : null;
+      return exits ? { test: match.get('value'), exits, runsWhen: null } : null;
+    },
+    subject: (test) => paramTest(test, unwrap),
+    tryOf: (node) => {
+      if (node.type === 'match_expression') {
+        const value = node.get('value');
+        const arms = (node.get('body') || { namedNodes: [] }).namedNodes.filter((item) => item.type === 'match_arm' && isErrPattern(item.get('pattern')));
+        return arms.length && value ? tryFact(node, value, arms.map((arm) => ({ type: arm.get('pattern').text, kind: catchKind(arm.get('value'), exitOf) }))) : null;
+      }
+      const condition = node.type === 'if_expression' ? node.get('condition') : null;
+      if (!condition || condition.type !== 'let_condition' || !isErrPattern(condition.get('pattern'))) return null;
+      return tryFact(node, condition.get('value'), [{ type: condition.get('pattern').text, kind: catchKind(node.get('consequence'), exitOf) }]);
+    },
+    scopeOf: (node) => {
+      let value = node.type === 'let_declaration' ? node.get('value') : null;
+      while (value && ['try_expression', 'await_expression'].includes(value.type)) value = value.namedNodes[0];
+      const described = value && value.type === 'call_expression' ? describeCall(value, unwrap) : null;
+      return described && TRANSACTION_CALL.test(described.name) ? { start: node.start, end: blockEnd(node), kind: 'transaction', call: described } : null;
+    },
+    returnOf: (node) => {
+      if (node.type === 'return_expression') return node.namedNodes[0] || node;
+      if (node.field === 'body' && node.parent && node.parent.type === 'closure_expression' && node.type !== 'block') return node;
+      return tailOf(node);
+    },
+  });
 }
 
 /**
@@ -457,7 +679,7 @@ function ownName(fn) {
  * @returns {boolean}
  */
 function isFunction(node) {
-  if (!FUNCTIONS.has(node.type) || !node.get('body') || isWiring(node) || insideTest(node)) return false;
+  if (!callable(node) || isWiring(node)) return false;
   // A closure that is one expression, like `|| InvalidAction(format!(...))`, is part of the function around it.
   // rustfmt spreads it over several lines, but on its own it is too small to share.
   return !(node.type === 'closure_expression' && soleExpression(node.get('body')));
@@ -522,7 +744,10 @@ const rust = adapter({
   skippedInRow: (node) => isDeclaration(node) || isWiring(node) || isTestItem(node),
   isFunction,
   qualifiedName,
-  flowEvents: (fn, unwrap) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), FLOW_IDENTIFIERS),
+  flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), FLOW_IDENTIFIERS, (node) => describeUse(node, unwrap), options),
+  flowFacts,
+  describeCall,
+  callable,
   codeLines,
   attachments: new Set(['attribute_item']),
 });
