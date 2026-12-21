@@ -33,8 +33,23 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   attachments of a function, for following data through it
  * @property {(call: object) => CallDescriptor} describeCall what a call or constructor call is: its name, receiver,
  *   path, literal arguments and whether it is awaited
+ * @property {(node: object) => CallFact|null} callFact the fact of a call node, or null for any other node
  * @property {(node: object) => boolean} callable whether a node is a function with a body, including the wiring and
  *   forwarding functions the duplication check leaves out
+ * @property {(node: object) => string|null} typeOf the type a declaring node, function or expression has as written:
+ *   its annotation, a function's return type, or the type its value evidently has, like the class a `new` builds; a
+ *   generic call's type argument is not one, since the call may return one value of it or many
+ * @property {(root: object) => Declaration[]} declarations the record types a file declares
+ * @property {(root: object, file: string) => Binding[]} bindings the names a file binds at its top level, imports
+ *   with the module they come from
+ * @property {(file: string) => string|null} moduleOf the module other files import a file's top-level names from,
+ *   written as a binding writes it, or null when a language binds no names by module
+ * @property {(node: object) => LiteralShape|null} literalShape the fields a literal object, dictionary, initializer or
+ *   struct expression sets, given the value or the node that declares it
+ * @property {(node: object) => StringPart[]|null} stringParts the parts of a string, template or interpolated string,
+ *   or of strings joined together, given the value or the node that declares it, or null when it is not one
+ * @property {TypeVocabulary} vocab the language's names for types that wrap or collect others, primitive types and
+ *   standard-library I/O
  * @property {(text: string) => number} codeLines lines that hold code rather than blanks or comments, for any text
  * @property {(node: object, text: string) => number} lines how many lines of code a node spans
  */
@@ -56,7 +71,10 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {string} what where a definition's value comes from, or how a use reads the variable
  * @property {[number, number]} [span] a definition's value expression; every use inside it is an input of the value
  * @property {object} [node] the declaring node of a definition, or the identifier of a use
- * @property {string} [type] a definition's annotated type, as written
+ * @property {string} [type] a definition's annotated type, as written; in the consistency input, the type its value
+ *   evidently has when it has no annotation
+ * @property {LiteralShape} [shape] in the consistency input, the fields a definition's literal value sets
+ * @property {StringPart[]} [parts] in the consistency input, the parts of a definition's value when it is a string
  * @property {string} [field] the field a read-field or write-field use reads or writes
  * @property {CallDescriptor & {argIndex: number, keyword?: string}} [call] the call a use is an argument or receiver
  *   of; argIndex is -1 for the receiver
@@ -73,6 +91,106 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   literal arguments, strings without their quotes
  * @property {boolean} awaited whether the call is awaited directly
  * @property {boolean} macro whether the call is a macro invocation
+ * @property {boolean} construct whether the call makes a new object of a type: a constructor call written with new,
+ *   like new SqlCommand(sql, conn), a call of a class by its name in Python, like requests.Session(), or a Type::new
+ *   or Type::default call in Rust
+ * @property {string[]} typeArgs the type arguments written on the callee, like ["_", "Order"] for
+ *   query_as::<_, Order>
+ * @property {number} pos where the call starts, in the language's own offsets
+ * @property {number} end where the call ends
+ */
+
+/**
+ * One piece of a string: literal text, a variable put into it, or any other expression put into it.
+ * @typedef {{text: string}|{name: string}|{expr: string}} StringPart
+ */
+
+/**
+ * The fields a literal object sets, and the plain string value of each field that has one.
+ * @typedef {object} LiteralShape
+ * @property {string[]} fields
+ * @property {Object<string, string>} values
+ */
+
+/**
+ * What one argument of a call is.
+ * @typedef {object} ArgumentFact
+ * @property {number} index
+ * @property {string} [keyword] the name a named or keyword argument is passed by
+ * @property {string} kind how its value is made, as in a definition's `what`
+ * @property {[number, number]} [span] where its value is written; every use inside it is read to make the argument
+ * @property {string} [ref] the argument as written when it is plain names, like "order", "views.list" or
+ *   "handlers::orders::list_orders"
+ * @property {string} [type] its evident type
+ * @property {LiteralShape} [shape] the fields it sets when it is a literal object
+ * @property {StringPart[]} [parts] its parts when it is a string
+ */
+
+/**
+ * One call inside a function, and where its result goes.
+ * @typedef {object} CallFact
+ * @property {CallDescriptor} call
+ * @property {[number, number]} top where the call's result starts and ends, awaits, tries and parentheses around it
+ *   included, so a definition whose span equals it holds the result
+ * @property {ArgumentFact[]} args
+ * @property {string} use how the result is used, as for a use of a variable
+ * @property {string} [field] the field read from the result, when the result is read from directly
+ * @property {{pos: number, end: number, argIndex: number}} [into] the call the result is the receiver (argIndex -1) or
+ *   an argument of
+ */
+
+/**
+ * A record type a file declares: a class, struct, record, interface or object type.
+ * @typedef {object} Declaration
+ * @property {string} name
+ * @property {{name: string, type: string|null, marks: string[], names?: string[]}[]} fields its fields, with the
+ *   attributes or decorators on each, and, for a field with no written type that is set by a call, like Python's
+ *   id = Column(Integer), the names that call is made with
+ * @property {string[]} bases the types it extends or implements, as written
+ * @property {string[]} marks the attributes or decorators on it, as written
+ * @property {string[]} methods the names of the methods it declares that work on an instance of it; constructors,
+ *   static or associated functions and special methods like Python's __str__ are left out
+ * @property {Object<string, StringPart[]>} constants the string values it keeps at class level, by name: a const,
+ *   static or instance field or a class attribute set to a string where it is declared, or a const of an impl block
+ *   for it in the same file in Rust
+ * @property {boolean} [enum] whether its values are a fixed set of names, like a Rust enum whose variants carry no
+ *   data or a Python Enum subclass, so a value of it is a plain value rather than a record
+ * @property {number} start where it starts; in the consistency input, file and line take its place
+ */
+
+/**
+ * A name a file binds at its top level.
+ * @typedef {object} Binding
+ * @property {string} name the name as the file uses it
+ * @property {string|null} module for an import, the module it comes from: a package as written, like "requests",
+ *   "axios" or "sqlx", or a module of the codebase written from the repo root, like "js/server/db" for '../db' or
+ *   "app.db" for .db; null for a name the file defines itself
+ * @property {string|null} member the name imported from the module, like "query" for { query } or Client for
+ *   reqwest::Client; null when the module itself is bound
+ * @property {boolean} [default] true for the name the file exports as the module itself, like pool in
+ *   `module.exports = pool` or `export default pool`
+ * @property {StringPart[]} [parts] for a name the file defines with a string value, like FIND_ORDER in
+ *   `const FIND_ORDER = 'SELECT ...'`, the parts of that string
+ */
+
+/**
+ * A language's names for types, used to tell what data a type stands for.
+ * @typedef {object} TypeVocabulary
+ * @property {Set<string>} wrappers types that wrap one value of the type in their first argument, like Promise or
+ *   Option
+ * @property {Set<string>} collections types that hold many values of the type in their first argument, like List
+ * @property {Set<string>} primitives built-in types that are not records
+ * @property {Map<string, string>} stdlibPorts standard-library names that do I/O, by root name, type or path prefix,
+ *   with the kind of I/O: http, file, process or net
+ * @property {Set<string>} textCalls standard-library names, by root name, type or path prefix, whose calls only build,
+ *   format or print text, so a path given to them, like '/tmp' to path.join or '/orders/{}' to format!, is not a URL
+ * @property {Set<string>} asyncCalls standard-library and runtime names, by root name, type, module or path prefix,
+ *   whose calls only schedule, wait for or combine work, like Promise.all, asyncio.sleep, Task.WhenAll or
+ *   tokio::spawn, so awaiting them is no sign of I/O and what they give back is what the work they wait for gave back
+ * @property {Set<string>} wrapperCalls names of calls that wrap a value in one of the wrapper types, besides the
+ *   wrapper types' own names, like Ok and Some in Rust
+ * @property {boolean} classValues whether a class name can be passed to a function as a value, like Order in
+ *   session.query(Order)
  */
 
 /**
@@ -90,7 +208,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   handlers share, or 'mixed' when they differ
  * @property {{start: number, end: number, kind: 'transaction', call: CallDescriptor}[]} scopes code run inside a
  *   transaction
- * @property {{pos: number, node: object}[]} returns values the function itself returns
+ * @property {{pos: number, node: object}[]} returns values the function itself returns; in the consistency input each
+ *   has the type, literal shape and string parts of the returned value in place of its node
+ * @property {CallFact[]} calls every call in the function, those inside nested functions included
  * @property {{name: string, type: string|null, attrs: string[], default: string|null}[]} params the parameters a
  *   caller passes as arguments, so params[i] lines up with a call descriptor's argIndex i in a method call
  * @property {{name: string, type: string|null}|null} receiver the parameter that is the object a method is called on
@@ -486,8 +606,31 @@ function detached(list) {
 }
 
 /**
+ * A copy of a definition or returned value without its syntax-tree node, with the type, literal shape and string
+ * parts of the value it holds, read from the node first, so a SQL text or URL kept in a variable or const can still be
+ * read where the variable is used. The type replaces the annotation as written, so a C# `var` gives way to the type of
+ * its value. Uses are copied as they are.
+ * @param {Language} lang
+ * @param {{node?: object, kind?: string, type?: string}} item
+ * @returns {object}
+ */
+function detachedValue(lang, item) {
+  const { node, ...rest } = item;
+  if (!node || rest.kind === 'use') return rest;
+  delete rest.type;
+  const type = lang.typeOf(node);
+  const shape = lang.literalShape(node);
+  const parts = lang.stringParts(node);
+  if (type) rest.type = type;
+  if (shape) rest.shape = shape;
+  if (parts) rest.parts = parts;
+  return rest;
+}
+
+/**
  * The consistency input of one function with a body, including wiring, forwarding and ignored ones, so data can be
- * followed through them. Events and facts are kept without their syntax-tree nodes.
+ * followed through them. Events and facts are kept without their syntax-tree nodes; definitions and returned values
+ * keep the type and literal shape read from them.
  * @param {Language} lang
  * @param {object} node
  * @param {string} file repo-relative path
@@ -495,7 +638,8 @@ function detached(list) {
  * @param {number} count how many functions of this file so far have this name, this one included
  * @param {(pos: number) => number} lineOf
  * @returns {{key: string, name: string, file: string, startLine: number, endLine: number, ignored: boolean,
- *   attachments: string[], params: FlowFacts['params'], events: Map<string, FlowEvent[]>, facts: FlowFacts}}
+ *   attachments: string[], params: FlowFacts['params'], returnType: string|null, events: Map<string, FlowEvent[]>,
+ *   calls: CallFact[], facts: FlowFacts}}
  */
 function flowFunction(lang, node, file, name, count, lineOf) {
   const facts = lang.flowFacts(node);
@@ -509,9 +653,23 @@ function flowFunction(lang, node, file, name, count, lineOf) {
     ignored: Boolean(node.dryCheckIgnored),
     attachments: facts.attachments,
     params: facts.params,
-    events: new Map([...events].map(([variable, list]) => [variable, detached(list)])),
-    facts: { ...facts, guards: detached(facts.guards), tries: detached(facts.tries), returns: detached(facts.returns) },
+    returnType: lang.typeOf(node),
+    events: new Map([...events].map(([variable, list]) => [variable, list.map((event) => detachedValue(lang, event))])),
+    calls: facts.calls,
+    facts: { ...facts, guards: detached(facts.guards), tries: detached(facts.tries), returns: facts.returns.map((item) => detachedValue(lang, item)) },
   };
+}
+
+/**
+ * The record types a file declares, with the file and line in place of the start offset.
+ * @param {Language} lang
+ * @param {object} root
+ * @param {string} file repo-relative path
+ * @param {(pos: number) => number} lineOf
+ * @returns {object[]}
+ */
+function fileDeclarations(lang, root, file, lineOf) {
+  return lang.declarations(root).map(({ start, ...rest }) => ({ ...rest, file, line: lineOf(start) }));
 }
 
 /**
@@ -525,15 +683,16 @@ function flowFunction(lang, node, file, name, count, lineOf) {
  * @param {Map<string, number>} intern shared subtree ids
  * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean,
- *   flow: {file: string, functions: object[]}|null}} counted holds 1 for each code line that is read, by line number;
- *   flow is null unless options.consistency is set
+ *   flow: {file: string, declarations: object[], bindings: Binding[], calls: CallFact[], functions: object[]}|null}}
+ *   counted holds 1 for each code line that is read, by line number; flow is null unless options.consistency is set,
+ *   and its calls are those outside any function, like route registrations at the top level of a file
  */
 function fingerprint(lang, file, text, intern, options = {}) {
   const consistency = Boolean(options.consistency);
   const root = lang.parse(file, text);
   const lineOf = lineIndex(text);
   const skip = ignored(lang, root, text, lineOf);
-  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: consistency ? { file, functions: [] } : null };
+  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: consistency ? { file, declarations: [], bindings: [], calls: [], functions: [] } : null };
   const flags = lang.codeLineFlags(root, text);
   const read = (node) => !node.dryCheckIgnored;
   const view = { ...lang, all: (node) => lang.all(node).filter(read), children: (node) => lang.children(node).filter(read) };
@@ -552,15 +711,20 @@ function fingerprint(lang, file, text, intern, options = {}) {
   const seen = new Map();
   const flowSeen = new Map();
   const functions = [];
-  const visit = (node, owner) => {
-    if (consistency && lang.callable(node)) {
+  const topCalls = [];
+  const visit = (node, owner, top) => {
+    const callable = consistency && lang.callable(node);
+    if (callable) {
       const name = lang.qualifiedName(node);
       const count = (flowSeen.get(name) || 0) + 1;
       flowSeen.set(name, count);
       functions.push(flowFunction(lang, node, file, name, count, lineOf));
     }
+    const fact = consistency && top && !callable ? lang.callFact(node) : null;
+    if (fact) topCalls.push(fact);
+    const inside = top && !callable;
     if (!read(node)) {
-      for (const child of lang.all(node)) visit(child, owner);
+      for (const child of lang.all(node)) visit(child, owner, inside);
       return;
     }
     const run = view.runOf(node);
@@ -609,11 +773,12 @@ function fingerprint(lang, file, text, intern, options = {}) {
         runs: stepRuns(steps),
       });
     }
-    for (const child of (consistency ? lang : view).all(node)) visit(child, inner);
+    for (const child of (consistency ? lang : view).all(node)) visit(child, inner, inside);
   };
-  visit(root, '(top level)');
+  visit(root, '(top level)', true);
   const counted = readLines(view, root, lineOf, skip.ranges, flags);
-  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false, flow: consistency ? { file, functions } : null };
+  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf), bindings: lang.bindings(root, file), calls: topCalls, functions } : null;
+  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false, flow };
 }
 
 module.exports = { fingerprint, TRANSACTION_CALL };

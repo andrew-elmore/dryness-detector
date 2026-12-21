@@ -59,7 +59,7 @@ function prepare(files) {
  * @param {Map<string, number>} intern shared subtree ids
  * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, ignored: boolean,
- *   flow: {file: string, functions: object[]}|null}}
+ *   flow: {file: string, declarations: object[], calls: object[], functions: object[]}|null}}
  */
 function extractUnits(file, text, intern, options) {
   return fingerprint(languageOf(file), file, text, intern, options);
@@ -75,4 +75,4 @@ function codeLines(text, file) {
   return ((file && languageOf(file)) || javascript).codeLines(text);
 }
 
-module.exports = { isSourceFile, sourceFiles, prepare, extractUnits, codeLines };
+module.exports = { languageOf, isSourceFile, sourceFiles, prepare, extractUnits, codeLines };

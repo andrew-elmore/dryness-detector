@@ -1,4 +1,4 @@
-const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, countCode, holder, pathOf } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, countCode, holder, pathOf, mergeParts, joinParts, holeOf, callFact, resultNode } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
@@ -26,6 +26,23 @@ const LOOPS = new Set(['for_statement', 'while_statement']);
 const COMPREHENSIONS = new Set(['list_comprehension', 'dictionary_comprehension', 'set_comprehension', 'generator_expression']);
 const LITERALS = { string: new Set(['string']), bool: new Set(['true', 'false']), null: new Set(['none']), number: new Set(['integer', 'float']) };
 const EXITS = { raise_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
+const RESULT_PASSES = new Set(['await']);
+const ENUM_BASES = new Set(['Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag']);
+const VOCAB = {
+  wrappers: new Set(['Optional', 'Awaitable', 'Annotated', 'Final', 'ClassVar']),
+  collections: new Set(['List', 'list', 'Sequence', 'MutableSequence', 'Iterable', 'Iterator', 'Collection', 'Set', 'set', 'FrozenSet', 'frozenset', 'AbstractSet']),
+  primitives: new Set(['str', 'int', 'float', 'bool', 'bytes', 'complex', 'None', 'object', 'Any', 'dict', 'Dict', 'Mapping', 'tuple', 'Tuple']),
+  stdlibPorts: new Map([['open', 'file'], ['pathlib', 'file'], ['Path', 'file'], ['shutil', 'file'], ['urllib', 'http'], ['http.client', 'http'], ['socket', 'net'], ['subprocess', 'process']]),
+  textCalls: new Set(['os.path', 'posixpath', 'ntpath', 'urllib.parse', 'print', 'str', 'logging']),
+  asyncCalls: new Set([
+    'asyncio.sleep', 'asyncio.gather', 'asyncio.wait', 'asyncio.wait_for', 'asyncio.shield', 'asyncio.create_task', 'asyncio.ensure_future',
+    'asyncio.as_completed', 'asyncio.run', 'asyncio.timeout', 'asyncio.to_thread', 'asyncio.TaskGroup', 'asyncio.Event', 'asyncio.Lock',
+    'asyncio.Semaphore', 'asyncio.Condition', 'asyncio.Queue', 'asyncio.Future', 'asyncio.get_event_loop', 'asyncio.get_running_loop',
+    'time.sleep', 'threading', 'concurrent.futures',
+  ]),
+  wrapperCalls: new Set(),
+  classValues: true,
+};
 
 /**
  * @param {object} node
@@ -304,7 +321,8 @@ function argumentOf(node) {
 }
 
 /**
- * What a call is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * What a call is: its name, receiver, path, literal arguments, whether it is awaited, and whether it calls a class by
+ * its name, which by Python's naming starts with a capital and is not all capitals, to make an object.
  * @param {object} call
  * @param {Function} unwrap
  * @returns {import('../core').CallDescriptor}
@@ -323,7 +341,283 @@ function describeCall(call, unwrap) {
     literals: literalArgs(args, LITERALS),
     awaited: Boolean(outer) && outer.type === 'await',
     macro: false,
+    construct: /^_*[A-Z]\w*[a-z]\w*$/.test(name.split('.').pop()),
+    typeArgs: [],
+    pos: call.start,
+    end: call.end,
   };
+}
+
+/**
+ * The arguments of a call node, with the keyword of each keyword argument and the value inside * and ** unpacking.
+ * @param {object} call
+ * @param {Function} unwrap
+ * @returns {{node: object|null, index: number, keyword?: string}[]}
+ */
+function callArguments(call, unwrap) {
+  const list = call.get('arguments');
+  if (!list || list.type !== 'argument_list') return [];
+  return argumentsOf(list).map((arg, index) => {
+    if (arg.type === 'keyword_argument') return { node: unwrap(arg.get('value')), index, keyword: arg.get('name').text };
+    if (arg.type === 'list_splat' || arg.type === 'dictionary_splat') return { node: arg.namedNodes[0] ? unwrap(arg.namedNodes[0]) : null, index };
+    return { node: unwrap(arg), index };
+  });
+}
+
+/**
+ * The last plain name of a callee, like "Order" for models.Order.
+ * @param {object|null} callee
+ * @returns {string}
+ */
+function lastName(callee) {
+  if (!callee) return '';
+  if (callee.type === 'attribute') return (callee.get('attribute') || callee).text;
+  return callee.type === 'identifier' ? callee.text : '';
+}
+
+/**
+ * The value a declaring node gives its names: the right side of an assignment or walrus, or the node itself. An
+ * assignment that unpacks into several names gives no one of them the whole value.
+ * @param {object} node
+ * @returns {object|null}
+ */
+function valueOf(node) {
+  if (node.type === 'assignment') return unpacks(node) ? null : node.get('right');
+  if (node.type === 'named_expression') return node.get('value');
+  return node;
+}
+
+/**
+ * Whether an assignment unpacks its value into a pattern of names, like `a, b = pair`.
+ * @param {object} node an assignment
+ * @returns {boolean}
+ */
+function unpacks(node) {
+  const left = node.get('left');
+  return Boolean(left) && left.type !== 'identifier';
+}
+
+/**
+ * The type a declaration or expression has as written: its annotation, a function's return annotation, or the class a
+ * call to a capitalized name builds. The names an assignment unpacks into have no type here.
+ * @param {object|null} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function typeOf(node, unwrap) {
+  if (!node) return null;
+  switch (node.type) {
+    case 'typed_parameter': case 'typed_default_parameter': return node.get('type') ? node.get('type').text : null;
+    case 'function_definition': return node.get('return_type') ? node.get('return_type').text : null;
+    case 'assignment':
+      if (unpacks(node)) return null;
+      return node.get('type') ? node.get('type').text : typeOf(node.get('right'), unwrap);
+    case 'named_expression': return typeOf(node.get('value'), unwrap);
+    case 'await': case 'parenthesized_expression': return typeOf(node.namedNodes[0], unwrap);
+    case 'call': {
+      const callee = unwrap(node.get('function'));
+      return /^[A-Z]/.test(lastName(callee)) ? callee.text : null;
+    }
+    default: return null;
+  }
+}
+
+/**
+ * The text of a string node with no interpolation, or null.
+ * @param {object|null} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function plainString(node, unwrap) {
+  const parts = node && stringParts(node, unwrap);
+  return parts && parts.length === 1 && 'text' in parts[0] ? parts[0].text : null;
+}
+
+/**
+ * The fields a dictionary literal, or a call that builds a class or dict from keyword arguments, sets, with the
+ * plain string value of each field that has one.
+ * @param {object|null} node a value or a declaring node
+ * @param {Function} unwrap
+ * @returns {import('../core').LiteralShape|null}
+ */
+function literalShape(node, unwrap) {
+  const value = node && valueOf(node);
+  const expr = value && unwrap(value);
+  if (!expr) return null;
+  const shape = { fields: [], values: {} };
+  const add = (name, valueNode) => {
+    shape.fields.push(name);
+    const text = plainString(valueNode && unwrap(valueNode), unwrap);
+    if (text !== null) shape.values[name] = text;
+  };
+  if (expr.type === 'dictionary') {
+    for (const pair of expr.namedNodes.filter((child) => child.type === 'pair')) {
+      const key = plainString(unwrap(pair.get('key')), unwrap);
+      if (key !== null) add(key, pair.get('value'));
+    }
+    return shape;
+  }
+  const name = expr.type === 'call' ? lastName(unwrap(expr.get('function'))) : '';
+  if (!/^[A-Z]/.test(name) && name !== 'dict') return null;
+  for (const arg of callArguments(expr, unwrap).filter((item) => item.keyword)) add(arg.keyword, arg.node);
+  return shape;
+}
+
+/**
+ * The parts of a string: its text, and each interpolated value as a name or an expression. Concatenated strings and
+ * strings joined with + are read too.
+ * @param {object|null} node a value or a declaring node
+ * @param {Function} unwrap
+ * @returns {import('../core').StringPart[]|null}
+ */
+function stringParts(node, unwrap) {
+  const value = node && valueOf(node);
+  const expr = value && unwrap(value);
+  if (!expr) return null;
+  if (expr.type === 'string') {
+    return mergeParts(expr.namedNodes.flatMap((child) => {
+      if (child.type === 'string_content' || child.type === 'escape_sequence') return [{ text: child.text }];
+      return child.type === 'interpolation' ? [holeOf(child.get('expression') && unwrap(child.get('expression')))] : [];
+    }));
+  }
+  if (expr.type === 'concatenated_string') return mergeParts(expr.namedNodes.filter((child) => child.type === 'string').flatMap((child) => stringParts(child, unwrap)));
+  if (expr.type !== 'binary_operator' || !expr.nodes.some((child) => !child.named && child.type === '+')) return null;
+  const left = unwrap(expr.get('left'));
+  const right = unwrap(expr.get('right'));
+  return joinParts(stringParts(left, unwrap), stringParts(right, unwrap), [holeOf(left), holeOf(right)]);
+}
+
+/**
+ * The decorators written on a definition, as text.
+ * @param {object} node
+ * @returns {string[]}
+ */
+function decoratorTexts(node) {
+  return node.parent && node.parent.type === 'decorated_definition' ? node.parent.namedNodes.filter((child) => child.type === 'decorator').map((child) => child.text) : [];
+}
+
+/**
+ * The instance methods a class body defines: functions that are not special methods like __init__ or __str__ and are
+ * not marked @staticmethod or @classmethod.
+ * @param {object|null} body
+ * @returns {string[]}
+ */
+function declaredMethods(body) {
+  const functions = (body ? body.namedNodes : []).map((child) => (child.type === 'decorated_definition' ? child.get('definition') : child)).filter((child) => child && child.type === 'function_definition' && child.get('name'));
+  const shared = (fn) => decoratorTexts(fn).some((text) => /^@(staticmethod|classmethod)\b/.test(text));
+  return functions.filter((fn) => !/^__\w+__$/.test(fn.get('name').text) && !shared(fn)).map((fn) => fn.get('name').text);
+}
+
+/**
+ * The names a call is made with: the name it calls, and each argument that is a plain name or path or a plain string,
+ * like Column and Integer for Column(Integer, primary_key=True), or relationship and Order for
+ * relationship("Order").
+ * @param {object} call
+ * @param {Function} unwrap
+ * @returns {string[]}
+ */
+function callNames(call, unwrap) {
+  const args = callArguments(call, unwrap).map(({ node }) => node && (['identifier', 'attribute'].includes(node.type) ? node.text : plainString(node, unwrap)));
+  return [call.get('function').text, ...args].filter(Boolean);
+}
+
+/**
+ * Every class in a file, with its bases, decorators, methods, class-level fields (the typed ones, and the untyped ones
+ * set by a call, like id = Column(Integer), with the names that call is made with), the string values its class
+ * attributes are set to, and whether it extends one of the standard library's enum types.
+ * @param {object} root
+ * @param {Function} unwrap
+ * @returns {import('../core').Declaration[]}
+ */
+function declarations(root, unwrap) {
+  const found = [];
+  const visit = (node) => {
+    if (node.type === 'class_definition' && node.get('name')) {
+      const bases = node.get('superclasses');
+      const body = node.get('body');
+      const assignments = (body ? body.namedNodes : []).filter((child) => child.type === 'expression_statement').map((child) => child.namedNodes[0]).filter((expr) => expr && expr.type === 'assignment' && expr.get('left').type === 'identifier');
+      const fields = assignments.filter((expr) => expr.get('type') || (expr.get('right') && expr.get('right').type === 'call'));
+      const constants = {};
+      assignments.map((expr) => [expr.get('left').text, stringParts(expr, unwrap)]).filter(([, parts]) => parts).forEach(([name, parts]) => { constants[name] = parts; });
+      const baseTexts = bases ? bases.namedNodes.filter((child) => !['keyword_argument', 'comment'].includes(child.type)).map((child) => child.text) : [];
+      found.push({
+        name: node.get('name').text,
+        fields: fields.map((expr) => (expr.get('type') ? { name: expr.get('left').text, type: expr.get('type').text, marks: [] } : { name: expr.get('left').text, type: null, marks: [], names: callNames(expr.get('right'), unwrap) })),
+        bases: baseTexts,
+        marks: decoratorTexts(node),
+        methods: declaredMethods(body),
+        constants,
+        enum: baseTexts.some((base) => ENUM_BASES.has(base.split('.').pop())),
+        start: node.start,
+      });
+    }
+    node.nodes.forEach(visit);
+  };
+  visit(root);
+  return found;
+}
+
+/**
+ * The dotted name of the module an import names, with a relative one like .db or ..db read from the file's folder, so
+ * from .db import session in app/x.py names app.db. One that names no folder, like . in a file at the repo root,
+ * stays as written.
+ * @param {object} node a dotted_name or relative_import
+ * @param {string} file repo-relative path
+ * @returns {string}
+ */
+function moduleName(node, file) {
+  const dots = node.text.match(/^\.*/)[0].length;
+  if (!dots) return node.text;
+  const folders = file.split('/').slice(0, -1);
+  const base = folders.slice(0, Math.max(0, folders.length - dots + 1));
+  return [...base, ...(node.text.slice(dots) ? [node.text.slice(dots)] : [])].join('.') || node.text;
+}
+
+/**
+ * The dotted name other files import a file's top-level names from, read from the repo root, so app/db.py and
+ * app/db/__init__.py are app.db.
+ * @param {string} file repo-relative path
+ * @returns {string}
+ */
+function moduleOf(file) {
+  return file.replace(/\.pyi?$/, '').replace(/(^|\/)__init__$/, '').split('/').join('.');
+}
+
+/**
+ * The names a file binds at its top level: each import, with the module it comes from and the name imported from it,
+ * and each module-level variable, function and class, with neither, and with the parts of the string a variable is
+ * set to.
+ * @param {object} root
+ * @param {string} file repo-relative path
+ * @param {Function} unwrap
+ * @returns {import('../core').Binding[]}
+ */
+function bindings(root, file, unwrap) {
+  const found = [];
+  const add = (name, module, member) => found.push({ name, module, member });
+  const visit = (node) => {
+    const names = node.namedNodes.filter((child) => child.field === 'name');
+    if (node.type === 'import_statement') {
+      names.forEach((item) => (item.type === 'aliased_import' ? add(item.get('alias').text, item.get('name').text, null) : add(item.text.split('.')[0], item.text.split('.')[0], null)));
+      return;
+    }
+    if (node.type === 'import_from_statement') {
+      const module = moduleName(node.get('module_name'), file);
+      names.forEach((item) => (item.type === 'aliased_import' ? add(item.get('alias').text, module, item.get('name').text) : add(item.text, module, item.text)));
+      return;
+    }
+    if (['function_definition', 'class_definition'].includes(node.type)) {
+      if (node.get('name')) add(node.get('name').text, null, null);
+      return;
+    }
+    if (node.type === 'lambda' || COMPREHENSIONS.has(node.type)) return;
+    const parts = node.type === 'assignment' && node.get('left').type === 'identifier' ? stringParts(node, unwrap) : null;
+    if (parts) found.push({ name: node.get('left').text, module: null, member: null, parts });
+    else if (node.type === 'assignment') targets(node.get('left')).forEach((id) => add(id.text, null, null));
+    node.namedNodes.forEach(visit);
+  };
+  visit(root);
+  return found;
 }
 
 /**
@@ -352,6 +646,38 @@ function callable(node) {
 }
 
 /**
+ * The rules callFact reads a call with.
+ * @param {Function} unwrap
+ * @returns {object}
+ */
+function callReader(unwrap) {
+  return {
+    describeCall: (call) => describeCall(call, unwrap),
+    useKind: (node) => useKind(node, unwrap),
+    describeUse: (node) => describeUse(node, unwrap),
+    start: (node) => node.start,
+    end: (node) => node.end,
+    text: (node) => node.text,
+    valueKind: (node) => valueKind(node, unwrap),
+    typeOf: (node) => typeOf(node, unwrap),
+    literalShape: (node) => literalShape(node, unwrap),
+    stringParts: (node) => stringParts(node, unwrap),
+  };
+}
+
+/**
+ * The fact of a call: what it is, what its arguments are and where its result goes; null for any other node.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @param {object} [reader] the rules from callReader, when they are already built
+ * @returns {import('../core').CallFact|null}
+ */
+function callFactOf(node, unwrap, reader = null) {
+  if (node.type !== 'call') return null;
+  return callFact(node, callArguments(node, unwrap), resultNode(node, WRAPPERS, RESULT_PASSES), reader || callReader(unwrap));
+}
+
+/**
  * The guards, error handlers, transaction scopes, returns, parameters and decorators of a function.
  * @param {object} fn
  * @param {Function} unwrap
@@ -359,8 +685,9 @@ function callable(node) {
  */
 function flowFacts(fn, unwrap) {
   const exitOf = (node) => EXITS[node.type] || null;
+  const reader = callReader(unwrap);
   const parameters = fn.get('parameters');
-  const decorators = fn.parent && fn.parent.type === 'decorated_definition' ? fn.parent.namedNodes.filter((child) => child.type === 'decorator').map((child) => child.text) : [];
+  const decorators = decoratorTexts(fn);
   return collectFacts(fn, {
     identifiers: IDENTIFIERS,
     isRead,
@@ -412,6 +739,7 @@ function flowFacts(fn, unwrap) {
       if (node.type === 'return_statement') return node.namedNodes[0] || node;
       return node.field === 'body' && node.parent && node.parent.type === 'lambda' ? node : null;
     },
+    callOf: (node) => callFactOf(node, unwrap, reader),
   });
 }
 
@@ -519,6 +847,14 @@ module.exports = adapter({
   flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), IDENTIFIERS, (node) => describeUse(node, unwrap), options),
   flowFacts,
   describeCall,
+  callFact: callFactOf,
   callable,
+  typeOf,
+  declarations,
+  bindings,
+  moduleOf,
+  literalShape,
+  stringParts,
+  vocab: VOCAB,
   codeLines,
 });

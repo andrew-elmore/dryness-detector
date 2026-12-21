@@ -1,4 +1,4 @@
-const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf, mergeParts, holeOf, callFact, resultNode, typeArgumentTexts } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
@@ -37,6 +37,20 @@ const STRINGS = new Set(['string_literal', 'raw_string_literal', 'char_literal',
 const LITERALS = { string: new Set(['string_literal', 'raw_string_literal']), bool: new Set(['boolean_literal']), null: new Set(), number: new Set(['integer_literal', 'float_literal']) };
 const EXITS = { return_expression: 'return', break_expression: 'break', continue_expression: 'continue' };
 const PANICS = new Set(['panic', 'unreachable', 'todo', 'unimplemented']);
+const RESULT_PASSES = new Set(['await_expression', 'try_expression']);
+const VOCAB = {
+  wrappers: new Set(['Option', 'Result', 'Box', 'Rc', 'Arc', 'Cow', 'Json', 'Path', 'Query']),
+  collections: new Set(['Vec', 'VecDeque', 'HashSet', 'BTreeSet', 'LinkedList', 'BinaryHeap']),
+  primitives: new Set(['i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'f32', 'f64', 'bool', 'char', 'str', 'String', '()', 'Self']),
+  stdlibPorts: new Map([['std::fs', 'file'], ['fs', 'file'], ['File', 'file'], ['std::net', 'net'], ['TcpStream', 'net'], ['TcpListener', 'net'], ['UdpSocket', 'net'], ['std::process', 'process'], ['Command', 'process'], ['tokio::fs', 'file'], ['tokio::net', 'net'], ['tokio::process', 'process']]),
+  textCalls: new Set(['format', 'format_args', 'concat', 'print', 'println', 'eprint', 'eprintln', 'write', 'writeln', 'panic', 'Path', 'PathBuf', 'std::path']),
+  asyncCalls: new Set([
+    'tokio::time', 'tokio::spawn', 'tokio::task', 'tokio::join', 'tokio::try_join', 'tokio::select', 'tokio::sync', 'futures::future',
+    'futures::join', 'futures::try_join', 'futures::select', 'futures::stream', 'futures::executor', 'std::thread', 'async_std::task',
+  ]),
+  wrapperCalls: new Set(['Ok', 'Some']),
+  classValues: false,
+};
 
 /** Set by sourceFiles: whether #[cfg(test)] items are read. */
 const options = { includeTests: false };
@@ -222,13 +236,16 @@ function targets(pattern) {
 }
 
 /**
- * Records the variables a node defines, and returns the identifiers that were names rather than reads.
+ * Records the variables a node defines, and returns the identifiers that were names rather than reads. A const or
+ * static written inside a function is a definition only when the events carry details, for the consistency input, so
+ * the duplication fingerprint stays as it was.
  * @param {object} node
  * @param {Function} record
  * @param {Function} unwrap
+ * @param {import('../core').FlowEventOptions} [options]
  * @returns {object[]}
  */
-function define(node, record, unwrap) {
+function define(node, record, unwrap, options = {}) {
   const bind = (list, what, details) => {
     list.forEach((id) => record(id.text, id.start, 'def', what, details));
     return list;
@@ -257,6 +274,11 @@ function define(node, record, unwrap) {
       return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`, () => defDetails(node, node.get('right'), null)) : [];
     }
     case 'for_expression': return bind(targets(node.get('pattern')), 'element', () => defDetails(node, node.get('value'), null));
+    case 'const_item': case 'static_item': {
+      const name = node.get('name');
+      const value = node.get('value');
+      return options.details && name && value ? bind([name], valueKind(value, unwrap), () => defDetails(node, value, node.get('type'))) : [];
+    }
     default: return [];
   }
 }
@@ -342,10 +364,10 @@ function argumentOf(node) {
 }
 
 /**
- * The arguments of a macro: the tokens between the commas at the top of its token tree, kept only where one token
- * makes up the whole argument.
+ * The arguments of a macro: the tokens between the commas at the top of its token tree, with the node kept only where
+ * one token makes up the whole argument, and the argument's text as written.
  * @param {object} macro
- * @returns {{node: object, index: number}[]}
+ * @returns {{node: object|null, index: number, text: string}[]}
  */
 function macroArguments(macro) {
   const tree = macro.namedNodes.find((child) => child.type === 'token_tree');
@@ -354,11 +376,12 @@ function macroArguments(macro) {
     if (token.type === ',') groups.push([]);
     else if (!token.type.endsWith('comment')) groups[groups.length - 1].push(token);
   }
-  return groups.map((tokens, index) => ({ node: tokens.length === 1 ? tokens[0] : null, index }));
+  return groups.map((tokens, index) => ({ node: tokens.length === 1 ? tokens[0] : null, index, text: tokens.length ? macro.doc.text.slice(tokens[0].start, tokens[tokens.length - 1].end) : '' }));
 }
 
 /**
- * What a call or macro invocation is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * What a call or macro invocation is: its name, receiver, path, literal arguments, whether it is awaited, and whether
+ * it makes a new value of a type by Rust's naming, as Type::new, Type::new_with(...) or Type::default do.
  * @param {object} call a call_expression or macro_invocation
  * @param {Function} unwrap
  * @returns {import('../core').CallDescriptor}
@@ -369,21 +392,357 @@ function describeCall(call, unwrap) {
   if (call.type === 'macro_invocation') {
     const macro = call.get('macro') || call;
     const name = lastName(macro);
-    return { name, receiver: null, path: pathOf(macro.text, name), literals: literalArgs(macroArguments(call), LITERALS), awaited, macro: true };
+    return { name, receiver: null, path: pathOf(macro.text, name), literals: literalArgs(macroArguments(call), LITERALS), awaited, macro: true, construct: false, typeArgs: [], pos: call.start, end: call.end };
   }
   const callee = unwrap(call.get('function'));
   const target = callee && callee.type === 'generic_function' ? callee.get('function') : callee;
-  const list = call.get('arguments');
-  const args = (list ? list.namedNodes.filter((item) => !item.type.endsWith('comment')) : []).map((arg, index) => ({ node: unwrap(arg), index }));
   const name = lastName(callee);
+  const path = target ? pathOf(target.text, name) : [name];
   return {
     name,
     receiver: target && target.type === 'field_expression' ? target.get('value').text : null,
-    path: target ? pathOf(target.text, name) : [name],
-    literals: literalArgs(args, LITERALS),
+    path,
+    literals: literalArgs(callArguments(call, unwrap), LITERALS),
     awaited,
     macro: false,
+    construct: Boolean(target) && target.type === 'scoped_identifier' && /^[A-Z]/.test(path[path.length - 2] || '') && /^(new(_\w+)?|default)$/.test(name),
+    typeArgs: callee && callee.type === 'generic_function' ? typeArgumentTexts(callee.get('type_arguments')) : [],
+    pos: call.start,
+    end: call.end,
   };
+}
+
+/**
+ * The arguments of a call, or of a macro where one token makes up the whole argument.
+ * @param {object} call a call_expression or macro_invocation
+ * @param {Function} unwrap
+ * @returns {{node: object|null, index: number}[]}
+ */
+function callArguments(call, unwrap) {
+  if (call.type === 'macro_invocation') return macroArguments(call);
+  const list = call.get('arguments');
+  return (list ? list.namedNodes.filter((item) => !item.type.endsWith('comment')) : []).map((arg, index) => ({ node: unwrap(arg), index }));
+}
+
+/**
+ * The type an impl block is for, when a node sits inside one, so Self can be written out.
+ * @param {object} node
+ * @returns {string|null}
+ */
+function implType(node) {
+  for (let current = node.parent; current; current = current.parent) {
+    if (current.type === 'impl_item' && current.get('type')) return current.get('type').text;
+  }
+  return null;
+}
+
+/**
+ * A type as written, with Self replaced by the type of the impl block around it.
+ * @param {object|null} type
+ * @returns {string|null}
+ */
+function writtenType(type) {
+  if (!type) return null;
+  return type.text === 'Self' ? implType(type) || 'Self' : type.text;
+}
+
+/**
+ * The type a declaration or expression has as written: its annotation, a function's return type, the struct it
+ * builds, or the type a Type::f call is on. A turbofish call's type argument, like Vec<Order> in .json::<Vec<Order>>(),
+ * is no type of its result, which may wrap it; the call keeps it in typeArgs. A parameter unpacked by a
+ * one-field tuple-struct pattern, like State(pool): State<PgPool>, has the type inside; the names any other pattern
+ * binds, like `let Order { id, status } = ...`, have no type here.
+ * @param {object|null} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function typeOf(node, unwrap) {
+  if (!node) return null;
+  switch (node.type) {
+    case 'parameter': {
+      const pattern = node.get('pattern');
+      const type = node.get('type');
+      const inner = pattern && pattern.type === 'tuple_struct_pattern' ? pattern.namedNodes.filter((child) => child.field !== 'type') : [];
+      const args = type && type.type === 'generic_type' ? typeArgumentTexts(type.get('type_arguments')) : [];
+      if (inner.length === 1 && args.length === 1 && (pattern.get('type') || {}).text === (type.get('type') || {}).text) return args[0];
+      return unpacks(node) ? null : writtenType(type);
+    }
+    case 'let_declaration': return unpacks(node) ? null : writtenType(node.get('type')) || typeOf(node.get('value'), unwrap);
+    case 'function_item': case 'field_declaration': return writtenType(node.get(node.type === 'function_item' ? 'return_type' : 'type'));
+    case 'struct_expression': return writtenType(node.get('name'));
+    case 'call_expression': {
+      const callee = unwrap(node.get('function'));
+      const path = callee && callee.type === 'scoped_identifier' ? callee.get('path') : null;
+      const last = path && (path.type === 'scoped_identifier' ? path.get('name') : path);
+      return last && /^[A-Z]/.test(last.text) ? writtenType(path) : null;
+    }
+    case 'await_expression': case 'try_expression': case 'parenthesized_expression': case 'reference_expression':
+      return typeOf(node.namedNodes[node.namedNodes.length - 1], unwrap);
+    default: return null;
+  }
+}
+
+/**
+ * Whether a let or a parameter binds its value to a pattern of names rather than one name, like
+ * `let Order { id, status } = order` or `let (a, b) = pair`.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function unpacks(node) {
+  const pattern = node.get('pattern');
+  return Boolean(pattern) && pattern.type !== 'identifier';
+}
+
+/**
+ * The value a declaring node gives its names: a let's, const's or static's value, an assignment's right side, or the
+ * node itself. A let that unpacks into several names gives no one of them the whole value.
+ * @param {object} node
+ * @returns {object|null}
+ */
+function valueOf(node) {
+  if (node.type === 'let_declaration') return unpacks(node) ? null : node.get('value');
+  if (node.type === 'const_item' || node.type === 'static_item') return node.get('value');
+  if (node.type === 'assignment_expression') return node.get('right');
+  return node;
+}
+
+/**
+ * The fields a struct expression sets, with the plain string value of each field that has one. `..base` is left out.
+ * @param {object|null} node a value or a declaring node
+ * @param {Function} unwrap
+ * @returns {import('../core').LiteralShape|null}
+ */
+function literalShape(node, unwrap) {
+  const value = node && valueOf(node);
+  const expr = value && unwrap(value);
+  if (!expr || expr.type !== 'struct_expression') return null;
+  const body = expr.get('body');
+  const shape = { fields: [], values: {} };
+  for (const field of body ? body.namedNodes : []) {
+    if (field.type === 'shorthand_field_initializer') shape.fields.push(field.text);
+    if (field.type !== 'field_initializer' || !field.get('field')) continue;
+    const name = field.get('field').text;
+    shape.fields.push(name);
+    const parts = stringParts(field.get('value'), unwrap);
+    if (parts && parts.length === 1 && 'text' in parts[0] && field.get('value').type !== 'macro_invocation') shape.values[name] = parts[0].text;
+  }
+  return shape;
+}
+
+/**
+ * The parts of a format! string: its text, and each {} placeholder as the argument it takes, or the name written in
+ * it.
+ * @param {object} macro
+ * @returns {import('../core').StringPart[]|null}
+ */
+function formatParts(macro) {
+  const args = macroArguments(macro);
+  const template = args.length && args[0].node && args[0].node.type === 'string_literal' ? args[0].node.namedNodes.map((child) => child.text).join('') : null;
+  if (template === null) return null;
+  const parts = [];
+  let next = 1;
+  let at = 0;
+  const argument = (index) => {
+    if (!args[index]) return { expr: '' };
+    return args[index].node ? holeOf(args[index].node) : { expr: args[index].text };
+  };
+  for (const match of template.matchAll(/\{\{|\}\}|\{([^{}]*)\}/g)) {
+    parts.push({ text: template.slice(at, match.index) });
+    at = match.index + match[0].length;
+    if (match[0] === '{{' || match[0] === '}}') {
+      parts.push({ text: match[0][0] });
+      continue;
+    }
+    const spec = match[1].split(':')[0].trim();
+    if (!spec) parts.push(argument(next++));
+    else if (/^\d+$/.test(spec)) parts.push(argument(Number(spec) + 1));
+    else parts.push({ name: spec });
+  }
+  parts.push({ text: template.slice(at) });
+  return mergeParts(parts);
+}
+
+/**
+ * The parts of a string: its text, or for format!, its text and each value put into it.
+ * @param {object|null} node a value or a declaring node
+ * @param {Function} unwrap
+ * @returns {import('../core').StringPart[]|null}
+ */
+function stringParts(node, unwrap) {
+  const value = node && valueOf(node);
+  const expr = value && unwrap(value);
+  if (!expr) return null;
+  if (expr.type === 'string_literal' || expr.type === 'raw_string_literal') return mergeParts(expr.namedNodes.filter((child) => ['string_content', 'escape_sequence'].includes(child.type)).map((child) => ({ text: child.text })));
+  return expr.type === 'macro_invocation' && lastName(expr.get('macro')) === 'format' ? formatParts(expr) : null;
+}
+
+/**
+ * The attributes written in front of a node inside a list, like those on a struct field.
+ * @param {object} node
+ * @returns {string[]}
+ */
+function leadingAttributes(node) {
+  const siblings = node.parent ? node.parent.namedNodes : [];
+  const found = [];
+  for (let i = siblings.indexOf(node) - 1; i >= 0 && siblings[i].type === 'attribute_item'; i -= 1) found.unshift(siblings[i].text);
+  return found;
+}
+
+/**
+ * The fields of a struct, named or by position, or the variants of an enum.
+ * @param {object} node
+ * @returns {{name: string, type: string|null, marks: string[]}[]}
+ */
+function declaredFields(node) {
+  const body = node.get('body');
+  if (!body) return [];
+  if (body.type === 'ordered_field_declaration_list') return body.namedNodes.filter((child) => child.field === 'type').map((child, index) => ({ name: String(index), type: child.text, marks: [] }));
+  if (body.type === 'enum_variant_list') return body.namedNodes.filter((child) => child.type === 'enum_variant').map((variant) => ({ name: (variant.get('name') || variant).text, type: variant.get('body') ? variant.get('body').text : null, marks: leadingAttributes(variant) }));
+  return body.namedNodes.filter((child) => child.type === 'field_declaration' && child.get('name')).map((field) => ({ name: field.get('name').text, type: writtenType(field.get('type')), marks: leadingAttributes(field) }));
+}
+
+/**
+ * The methods an impl block without a trait defines: its functions that take self.
+ * @param {object} impl
+ * @returns {string[]}
+ */
+function implMethods(impl) {
+  const body = impl.get('body');
+  const takesSelf = (fn) => Boolean(fn.get('parameters')) && fn.get('parameters').namedNodes.some((param) => param.type === 'self_parameter');
+  return (body ? body.namedNodes : []).filter((child) => child.type === 'function_item' && child.get('name') && takesSelf(child)).map((child) => child.get('name').text);
+}
+
+/**
+ * The string values the consts of an impl block are set to, by name.
+ * @param {object} impl
+ * @param {Function} unwrap
+ * @returns {Object<string, import('../core').StringPart[]>}
+ */
+function implConstants(impl, unwrap) {
+  const constants = {};
+  const body = impl.get('body');
+  for (const item of (body ? body.namedNodes : []).filter((child) => child.type === 'const_item' && child.get('name'))) {
+    const parts = stringParts(item, unwrap);
+    if (parts) constants[item.get('name').text] = parts;
+  }
+  return constants;
+}
+
+/**
+ * Every struct and enum in a file, outside test code, with its attributes, fields, the traits impl blocks in the
+ * same file implement for it, the methods impl blocks without a trait in the same file give it, the string values
+ * the consts of its impl blocks in the same file are set to, and whether it is an enum whose variants carry no data.
+ * @param {object} root
+ * @param {Function} unwrap
+ * @returns {import('../core').Declaration[]}
+ */
+function declarations(root, unwrap) {
+  if (isTestFile(root)) return [];
+  const items = [];
+  const traits = new Map();
+  const methods = new Map();
+  const constants = new Map();
+  const visit = (node) => {
+    if (isTestItem(node)) return;
+    if ((node.type === 'struct_item' || node.type === 'enum_item') && node.get('name')) items.push(node);
+    if (node.type === 'impl_item' && node.get('type')) {
+      const type = node.get('type').text.replace(/<.*$/, '');
+      if (node.get('trait')) traits.set(type, [...(traits.get(type) || []), node.get('trait').text]);
+      else methods.set(type, [...(methods.get(type) || []), ...implMethods(node)]);
+      constants.set(type, { ...constants.get(type), ...implConstants(node, unwrap) });
+    }
+    node.nodes.forEach(visit);
+  };
+  visit(root);
+  return items.map((node) => {
+    const name = node.get('name').text;
+    const fields = declaredFields(node);
+    const valued = node.type === 'enum_item' && fields.every((field) => field.type === null);
+    return { name, fields, bases: traits.get(name) || [], marks: attributesOf(node), methods: methods.get(name) || [], constants: constants.get(name) || {}, enum: valued, start: node.start };
+  });
+}
+
+/**
+ * The paths a use tree brings in, each with the name it binds, like reqwest::Client as Client or sqlx::query as q for
+ * `use sqlx::query as q`. A glob binds no name of its own and is left out.
+ * @param {object} node part of a use_declaration's argument
+ * @param {string} prefix the path written before it
+ * @returns {{name: string, path: string}[]}
+ */
+function usePaths(node, prefix) {
+  const join = (text) => (prefix ? `${prefix}::${text}` : text);
+  if (node.type === 'self') return prefix ? [{ name: prefix.split('::').pop(), path: prefix }] : [];
+  if (node.type === 'use_as_clause') return [{ name: node.get('alias').text, path: join(node.get('path').text) }];
+  if (node.type === 'scoped_use_list') return usePaths(node.get('list'), node.get('path') ? join(node.get('path').text) : prefix);
+  if (node.type === 'use_list') return node.namedNodes.flatMap((child) => usePaths(child, prefix));
+  if (node.type === 'scoped_identifier') return [{ name: node.get('name').text, path: join(node.text) }];
+  return ['identifier', 'crate', 'super'].includes(node.type) ? [{ name: node.text, path: join(node.text) }] : [];
+}
+
+/**
+ * The module path other files use a file's top-level names from, read from its crate's src folder, so src/db.rs and
+ * src/db/mod.rs are crate::db and src/lib.rs is crate; null for a file outside a src folder.
+ * @param {string} file repo-relative path
+ * @returns {string|null}
+ */
+function moduleOf(file) {
+  const inside = file.replace(/\.rs$/, '').match(/(?:^|\/)src\/(.+)$/);
+  if (!inside) return null;
+  const segments = inside[1].split('/').filter((segment) => segment !== 'mod');
+  return ['crate', ...(['lib', 'main'].includes(segments.join('/')) ? [] : segments)].join('::');
+}
+
+/**
+ * The names a file binds at its top level: each name a use declaration brings in, with the module path before it and
+ * the name used from it, and each function, static, const, struct, enum and module the file declares, with neither,
+ * and with the parts of the string a static or const is set to.
+ * @param {object} root
+ * @param {string} file repo-relative path
+ * @param {Function} unwrap
+ * @returns {import('../core').Binding[]}
+ */
+function bindings(root, file, unwrap) {
+  const found = [];
+  for (const node of root.namedNodes) {
+    if (node.type === 'use_declaration' && node.get('argument')) {
+      for (const { name, path } of usePaths(node.get('argument'), '')) {
+        const segments = path.split('::');
+        found.push({ name, module: segments.length > 1 ? segments.slice(0, -1).join('::') : path, member: segments.length > 1 ? segments[segments.length - 1] : null });
+      }
+    } else if (['function_item', 'static_item', 'const_item', 'struct_item', 'enum_item', 'mod_item'].includes(node.type) && node.get('name') && !isTestItem(node)) {
+      const binding = { name: node.get('name').text, module: null, member: null };
+      const parts = node.type === 'static_item' || node.type === 'const_item' ? stringParts(node, unwrap) : null;
+      if (parts) binding.parts = parts;
+      found.push(binding);
+    }
+  }
+  return found;
+}
+
+/**
+ * The call a field expression names the method of, looking through a turbofish, like the call of
+ * `.json::<Vec<Order>>()`; null when the field is read rather than called.
+ * @param {object} field a field_expression
+ * @returns {object|null}
+ */
+function methodCallOf(field) {
+  let outer = holder(field, WRAPPERS);
+  if (outer.parent && outer.parent.type === 'generic_function' && outer.child.field === 'function') outer = holder(outer.parent, WRAPPERS);
+  return outer.parent && outer.parent.type === 'call_expression' && outer.child.field === 'function' ? outer.parent : null;
+}
+
+/**
+ * How a call's result is used: as for a read of a variable, except that a result a turbofish method is called on,
+ * like the one `.json::<Vec<Order>>()` is called on, is that call's receiver rather than a field read. useKind keeps
+ * reading it as a field read, since the duplication check's fingerprints are built from it.
+ * @param {object} node the call with the nodes around it that its result passes through
+ * @param {Function} unwrap
+ * @returns {string}
+ */
+function resultUseKind(node, unwrap) {
+  const { parent, child } = holder(node, WRAPPERS);
+  const call = parent && parent.type === 'field_expression' && child.field === 'value' ? methodCallOf(parent) : null;
+  return call ? `receiver:${calleeName(parent)}` : useKind(node, unwrap);
 }
 
 /**
@@ -402,8 +761,8 @@ function describeUse(node, unwrap) {
   }
   const { parent, child } = holder(target, WRAPPERS);
   if (parent && parent.type === 'field_expression' && child.field === 'value') {
-    const outer = holder(parent, WRAPPERS);
-    if (outer.parent && outer.parent.type === 'call_expression' && outer.child.field === 'function') return { call: { ...describeCall(outer.parent, unwrap), argIndex: -1 } };
+    const call = methodCallOf(parent);
+    if (call) return { call: { ...describeCall(call, unwrap), argIndex: -1 } };
     return { field: (parent.get('field') || parent).text };
   }
   const call = argumentCall((found) => describeCall(found, unwrap), argumentOf(target));
@@ -485,12 +844,46 @@ function callable(node) {
 }
 
 /**
+ * The rules callFact reads a call with.
+ * @param {Function} unwrap
+ * @returns {object}
+ */
+function callReader(unwrap) {
+  return {
+    describeCall: (call) => describeCall(call, unwrap),
+    useKind: (node) => resultUseKind(node, unwrap),
+    describeUse: (node) => describeUse(node, unwrap),
+    start: (node) => node.start,
+    end: (node) => node.end,
+    text: (node) => node.text,
+    valueKind: (node) => valueKind(node, unwrap),
+    typeOf: (node) => typeOf(node, unwrap),
+    literalShape: (node) => literalShape(node, unwrap),
+    stringParts: (node) => stringParts(node, unwrap),
+  };
+}
+
+/**
+ * The fact of a call or macro invocation: what it is, what its arguments are and where its result goes; null for any
+ * other node.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @param {object} [reader] the rules from callReader, when they are already built
+ * @returns {import('../core').CallFact|null}
+ */
+function callFactOf(node, unwrap, reader = null) {
+  if (node.type !== 'call_expression' && node.type !== 'macro_invocation') return null;
+  return callFact(node, callArguments(node, unwrap), resultNode(node, WRAPPERS, RESULT_PASSES), reader || callReader(unwrap));
+}
+
+/**
  * The guards, Err handlers, transaction scopes, returns, parameters and attributes of a function.
  * @param {object} fn
  * @param {Function} unwrap
  * @returns {import('../core').FlowFacts}
  */
 function flowFacts(fn, unwrap) {
+  const reader = callReader(unwrap);
   return collectFacts(fn, {
     identifiers: FLOW_IDENTIFIERS,
     isRead,
@@ -530,6 +923,7 @@ function flowFacts(fn, unwrap) {
       if (node.field === 'body' && node.parent && node.parent.type === 'closure_expression' && node.type !== 'block') return node;
       return tailOf(node);
     },
+    callOf: (node) => callFactOf(node, unwrap, reader),
   });
 }
 
@@ -744,10 +1138,18 @@ const rust = adapter({
   skippedInRow: (node) => isDeclaration(node) || isWiring(node) || isTestItem(node),
   isFunction,
   qualifiedName,
-  flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record) => define(node, record, unwrap), isRead, (node) => useKind(node, unwrap), FLOW_IDENTIFIERS, (node) => describeUse(node, unwrap), options),
+  flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record, read) => define(node, record, unwrap, read), isRead, (node) => useKind(node, unwrap), FLOW_IDENTIFIERS, (node) => describeUse(node, unwrap), options),
   flowFacts,
   describeCall,
+  callFact: callFactOf,
   callable,
+  typeOf,
+  declarations,
+  bindings,
+  moduleOf,
+  literalShape,
+  stringParts,
+  vocab: VOCAB,
   codeLines,
   attachments: new Set(['attribute_item']),
 });

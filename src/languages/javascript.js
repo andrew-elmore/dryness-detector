@@ -1,7 +1,7 @@
 const path = require('path');
 const ts = require('typescript');
 const { KNOWN, GLOBAL_OBJECTS } = require('./javascript-known');
-const { pathOf } = require('./treesitter');
+const { pathOf, mergeParts, joinParts, callFact } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const SCRIPT_KINDS = {
@@ -20,7 +20,16 @@ const EQUALITY = new Map([
   [ts.SyntaxKind.ExclamationEqualsToken, false],
   [ts.SyntaxKind.ExclamationEqualsEqualsToken, false],
 ]);
-
+const VOCAB = {
+  wrappers: new Set(['Promise', 'PromiseLike', 'Awaited', 'Readonly', 'Partial', 'Required', 'NonNullable']),
+  collections: new Set(['Array', 'ReadonlyArray', 'Set', 'ReadonlySet', 'Iterable', 'AsyncIterable']),
+  primitives: new Set(['string', 'number', 'boolean', 'bigint', 'symbol', 'any', 'unknown', 'void', 'never', 'object', 'null', 'undefined', 'String', 'Number', 'Boolean', 'Object', 'Date', 'Function', 'Record', 'Map']),
+  stdlibPorts: new Map([['fetch', 'http'], ['XMLHttpRequest', 'http'], ['http', 'http'], ['https', 'http'], ['fs', 'file'], ['fs/promises', 'file'], ['child_process', 'process'], ['net', 'net']]),
+  textCalls: new Set(['path', 'url', 'URL', 'URLSearchParams', 'console', 'String', 'encodeURI', 'encodeURIComponent']),
+  asyncCalls: new Set(['Promise', 'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask', 'requestAnimationFrame', 'timers', 'timers/promises', 'node:timers', 'node:timers/promises']),
+  wrapperCalls: new Set(),
+  classValues: true,
+};
 
 /**
  * @param {ts.Node} node
@@ -182,7 +191,8 @@ function literalOf(node) {
 }
 
 /**
- * What a call or constructor call is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * What a call or constructor call is: its name, receiver, path, literal arguments, whether it is awaited, and whether
+ * it is a constructor call.
  * @param {ts.CallExpression|ts.NewExpression} call
  * @returns {import('../core').CallDescriptor}
  */
@@ -202,7 +212,262 @@ function describeCall(call) {
     literals,
     awaited: Boolean(parent) && ts.isAwaitExpression(parent),
     macro: false,
+    construct: ts.isNewExpression(call),
+    typeArgs: (call.typeArguments || []).map((type) => type.getText()),
+    pos: call.pos,
+    end: call.end,
   };
+}
+
+/**
+ * The call with the awaits and parentheses around it, whose value is the call's result.
+ * @param {ts.CallExpression|ts.NewExpression} call
+ * @returns {ts.Node}
+ */
+function resultOf(call) {
+  let { parent, child } = outerOf(call);
+  while (parent && ts.isAwaitExpression(parent)) ({ parent, child } = outerOf(parent));
+  return child;
+}
+
+/**
+ * A property's name as written, without quotes.
+ * @param {ts.PropertyName} name
+ * @returns {string}
+ */
+function propertyName(name) {
+  return ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : name.getText();
+}
+
+/**
+ * The type a declaration or expression has as written: its annotation, a function's return type, a cast, the class a
+ * `new` builds. A variable holding a function has no type here, and neither do the names a destructuring pattern
+ * binds, since the type is that of the whole value. A generic call's type argument, like Order in db.query<Order>(sql),
+ * is no type of its result, which may hold one Order or many; the call keeps it in typeArgs.
+ * @param {ts.Node|undefined} node
+ * @returns {string|null}
+ */
+function typeOf(node) {
+  if (!node) return null;
+  if ((ts.isParameter(node) || ts.isVariableDeclaration(node)) && !ts.isIdentifier(node.name)) return null;
+  if (ts.isParameter(node) || ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) {
+    if (node.type) return node.type.getText();
+    return node.initializer && !isFunctionUnit(unwrap(node.initializer)) ? typeOf(node.initializer) : null;
+  }
+  if (isFunctionUnit(node)) return node.type ? node.type.getText() : null;
+  if (isAssignment(node)) return typeOf(node.right);
+  if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(node))) return node.type.getText();
+  if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node)) return typeOf(node.expression);
+  if (ts.isNewExpression(node)) return `${unwrap(node.expression).getText()}${node.typeArguments ? `<${node.typeArguments.map((type) => type.getText()).join(', ')}>` : ''}`;
+  return null;
+}
+
+/**
+ * The fields an object literal sets, with the plain string value of each field that has one. Spreads are left out.
+ * The names a destructuring pattern binds have no shape.
+ * @param {ts.Node|undefined} node a value or a declaring node
+ * @returns {import('../core').LiteralShape|null}
+ */
+function literalShape(node) {
+  if (!node) return null;
+  if (ts.isVariableDeclaration(node)) return ts.isIdentifier(node.name) ? literalShape(node.initializer) : null;
+  if (isAssignment(node)) return literalShape(node.right);
+  const expr = unwrap(node);
+  if (!expr || !ts.isObjectLiteralExpression(expr)) return null;
+  const shape = { fields: [], values: {} };
+  for (const property of expr.properties) {
+    if (!property.name) continue;
+    const name = propertyName(property.name);
+    shape.fields.push(name);
+    const literal = ts.isPropertyAssignment(property) ? literalOf(unwrap(property.initializer)) : null;
+    if (literal && literal.kind === 'string') shape.values[name] = literal.value;
+  }
+  return shape;
+}
+
+/**
+ * The part a value that is not text stands for inside a string: a variable name, or the expression as written.
+ * @param {ts.Node} node
+ * @returns {import('../core').StringPart}
+ */
+function holeOf(node) {
+  const expr = unwrap(node);
+  return ts.isIdentifier(expr) ? { name: expr.text } : { expr: expr.getText() };
+}
+
+/**
+ * The parts of a string: its text, and each value put into a template or joined with + as a name or an expression.
+ * The names a destructuring pattern binds hold no string, and neither does a compound assignment like +=, which adds
+ * to the string held before.
+ * @param {ts.Node|undefined} node a value or a declaring node
+ * @returns {import('../core').StringPart[]|null}
+ */
+function stringParts(node) {
+  if (node && ts.isVariableDeclaration(node)) return ts.isIdentifier(node.name) ? stringParts(node.initializer) : null;
+  if (node && isAssignment(node)) return node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? stringParts(node.right) : null;
+  const expr = node && unwrap(node);
+  if (!expr) return null;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return [{ text: expr.text }];
+  if (ts.isTemplateExpression(expr)) return mergeParts([{ text: expr.head.text }, ...expr.templateSpans.flatMap((span) => [holeOf(span.expression), { text: span.literal.text }])]);
+  if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.PlusToken) return null;
+  return joinParts(stringParts(expr.left), stringParts(expr.right), [holeOf(expr.left), holeOf(expr.right)]);
+}
+
+/**
+ * The fields of an interface, an object type alias or a class: property signatures and declarations, and constructor
+ * parameters that declare properties.
+ * @param {ts.Node} node
+ * @returns {{name: string, type: string|null, marks: string[]}[]|null} null when the node declares no record
+ */
+function declaredFields(node) {
+  let members = null;
+  if (ts.isInterfaceDeclaration(node) || ts.isClassDeclaration(node)) members = node.members;
+  else if (ts.isTypeAliasDeclaration(node) && ts.isTypeLiteralNode(node.type)) members = node.type.members;
+  if (!members) return null;
+  const fields = [];
+  for (const member of members) {
+    if ((ts.isPropertySignature(member) || ts.isPropertyDeclaration(member)) && member.name) fields.push({ name: propertyName(member.name), type: typeOf(member), marks: decoratorsOf(member) });
+    if (!ts.isConstructorDeclaration(member)) continue;
+    for (const param of member.parameters.filter((item) => ts.isParameterPropertyDeclaration(item, member) && ts.isIdentifier(item.name))) {
+      fields.push({ name: param.name.text, type: param.type ? param.type.getText() : null, marks: decoratorsOf(param) });
+    }
+  }
+  return fields;
+}
+
+/**
+ * The instance methods of an interface, an object type alias or a class: method signatures and method declarations
+ * that are not static.
+ * @param {ts.Node} node
+ * @returns {string[]}
+ */
+function declaredMethods(node) {
+  const members = ts.isTypeAliasDeclaration(node) ? node.type.members : node.members;
+  const isStatic = (member) => (ts.getModifiers(member) || []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
+  return members.filter((member) => (ts.isMethodSignature(member) || ts.isMethodDeclaration(member)) && member.name && !isStatic(member)).map((member) => propertyName(member.name));
+}
+
+/**
+ * The string values a class keeps in its properties where they are declared, static or not, by name.
+ * @param {ts.Node} node
+ * @returns {Object<string, import('../core').StringPart[]>}
+ */
+function declaredConstants(node) {
+  const constants = {};
+  for (const member of ts.isClassDeclaration(node) ? node.members : []) {
+    const parts = ts.isPropertyDeclaration(member) && member.initializer ? stringParts(member.initializer) : null;
+    if (parts) constants[propertyName(member.name)] = parts;
+  }
+  return constants;
+}
+
+/**
+ * Every named interface, object type alias and class in a file, with its bases, decorators, fields, methods and the
+ * string values it keeps.
+ * @param {ts.SourceFile} root
+ * @returns {import('../core').Declaration[]}
+ */
+function declarations(root) {
+  const found = [];
+  const visit = (node) => {
+    const fields = node.name ? declaredFields(node) : null;
+    if (fields) {
+      const bases = (node.heritageClauses || []).flatMap((clause) => clause.types.map((type) => type.getText()));
+      found.push({ name: node.name.text, fields, bases, marks: decoratorsOf(node), methods: declaredMethods(node), constants: declaredConstants(node), start: node.getStart() });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return found;
+}
+
+/**
+ * The module a require('x') call brings in, or the field read from one, like y in require('x').y.
+ * @param {ts.Node|undefined} node
+ * @returns {{spec: string, member: string|null}|null}
+ */
+function requiredModule(node) {
+  const expr = node && unwrap(node);
+  if (expr && ts.isPropertyAccessExpression(expr)) {
+    const inner = requiredModule(expr.expression);
+    return inner && !inner.member ? { spec: inner.spec, member: expr.name.text } : null;
+  }
+  const required = expr && ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'require';
+  return required && expr.arguments.length === 1 && ts.isStringLiteralLike(expr.arguments[0]) ? { spec: expr.arguments[0].text, member: null } : null;
+}
+
+/**
+ * A module as a binding names it: a package as written, a Node built-in without its node: prefix, so 'node:fs' is
+ * fs, or a relative path read from the file's folder, without its extension or a trailing /index, so '../db' in
+ * server/repos/orders.js is server/db.
+ * @param {string} spec
+ * @param {string} file repo-relative path
+ * @returns {string}
+ */
+function modulePath(spec, file) {
+  if (!/^\.\.?(\/|$)/.test(spec)) return spec.replace(/^node:/, '');
+  return moduleOf(path.posix.join(path.posix.dirname(file), spec));
+}
+
+/**
+ * The module other files import a file's top-level names from, as a binding names it: its path without the extension
+ * or a trailing /index, so server/db/index.ts is server/db.
+ * @param {string} file repo-relative path
+ * @returns {string}
+ */
+function moduleOf(file) {
+  return file.replace(/\.(m|c)?[jt]sx?$/, '').replace(/\/index$/, '');
+}
+
+/**
+ * The name a statement exports as the module's default, as in `export default pool`, `export = pool` or
+ * `module.exports = pool`, or null.
+ * @param {ts.Statement} statement
+ * @returns {string|null}
+ */
+function defaultExport(statement) {
+  if (ts.isExportAssignment(statement)) return ts.isIdentifier(statement.expression) ? statement.expression.text : null;
+  if (!ts.isExpressionStatement(statement) || !ts.isBinaryExpression(statement.expression)) return null;
+  const { left, operatorToken, right } = statement.expression;
+  const exports = ts.isPropertyAccessExpression(left) && ts.isIdentifier(left.expression) && left.expression.text === 'module' && left.name.text === 'exports';
+  return exports && operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(right) ? right.text : null;
+}
+
+/**
+ * The names a file binds at its top level: each import or require, with the module it comes from and the name
+ * imported from it, and each module-level variable, function, class and enum, with neither, and with the parts of
+ * the string a variable is set to. A default or namespace import binds the module itself. The name the file exports
+ * as its default is marked.
+ * @param {ts.SourceFile} root
+ * @param {string} file repo-relative path
+ * @returns {import('../core').Binding[]}
+ */
+function bindings(root, file) {
+  const found = [];
+  const add = (name, spec, member) => found.push({ name, module: spec === null ? null : modulePath(spec, file), member });
+  const defaults = new Set(root.statements.map(defaultExport).filter(Boolean));
+  for (const statement of root.statements) {
+    if (ts.isImportDeclaration(statement) && statement.importClause && ts.isStringLiteralLike(statement.moduleSpecifier)) {
+      const spec = statement.moduleSpecifier.text;
+      const { name, namedBindings } = statement.importClause;
+      if (name) add(name.text, spec, null);
+      if (namedBindings && ts.isNamespaceImport(namedBindings)) add(namedBindings.name.text, spec, null);
+      if (namedBindings && ts.isNamedImports(namedBindings)) namedBindings.elements.forEach((item) => add(item.name.text, spec, (item.propertyName || item.name).text));
+    } else if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference) && ts.isStringLiteralLike(statement.moduleReference.expression)) {
+      add(statement.name.text, statement.moduleReference.expression.text, null);
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const required = requiredModule(declaration.initializer);
+        const parts = required ? null : stringParts(declaration);
+        if (required && ts.isIdentifier(declaration.name)) add(declaration.name.text, required.spec, required.member);
+        else if (required && !required.member && ts.isObjectBindingPattern(declaration.name)) {
+          declaration.name.elements.forEach((item) => (ts.isIdentifier(item.name) ? add(item.name.text, required.spec, item.propertyName ? propertyName(item.propertyName) : item.name.text) : bindingNames(item.name).forEach((each) => add(each, null, null))));
+        } else if (parts) found.push({ name: declaration.name.text, module: null, member: null, parts });
+        else bindingNames(declaration.name).forEach((each) => add(each, null, null));
+      }
+    } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) && statement.name) add(statement.name.text, null, null);
+  }
+  return found.map((binding) => (defaults.has(binding.name) ? { ...binding, default: true } : binding));
 }
 
 /**
@@ -432,6 +697,28 @@ function decoratorsOf(node) {
 }
 
 /**
+ * What kind of value a call argument is, as valueKind tells, with undefined read as the literal it stands for.
+ * @param {ts.Node} node the argument, with parentheses, casts and non-null assertions taken off
+ * @returns {string}
+ */
+function argumentKind(node) {
+  return node && literalOf(node) ? 'literal' : valueKind(node);
+}
+
+const CALL_READER = { describeCall, useKind, describeUse, start: (node) => node.pos, end: (node) => node.end, text: (node) => node.getText(), valueKind: argumentKind, typeOf, literalShape, stringParts };
+
+/**
+ * The fact of a call or `new`: what it is, what its arguments are and where its result goes; null for any other node.
+ * @param {ts.Node} node
+ * @returns {import('../core').CallFact|null}
+ */
+function callFactOf(node) {
+  if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return null;
+  const args = (node.arguments || []).map((arg, index) => ({ node: unwrap(arg), index }));
+  return callFact(node, args, resultOf(node), CALL_READER);
+}
+
+/**
  * The guards, error handlers, transaction scopes, returns, parameters and decorators of a function.
  * @param {ts.Node} fn
  * @returns {import('../core').FlowFacts}
@@ -446,7 +733,7 @@ function flowFacts(fn) {
   const self = all.length && all[0].name === 'this' ? all[0] : null;
   const params = self ? all.slice(1) : all;
   const found = argumentOf(fn);
-  const facts = { guards: [], tries: [], scopes: [], returns: [], params, receiver: self && { name: self.name, type: self.type }, attachments: decoratorsOf(fn), registration: found ? { ...describeCall(found.call), argIndex: found.index } : null };
+  const facts = { guards: [], tries: [], scopes: [], returns: [], calls: [], params, receiver: self && { name: self.name, type: self.type }, attachments: decoratorsOf(fn), registration: found ? { ...describeCall(found.call), argIndex: found.index } : null };
   const names = (expression) => {
     const seen = new Set();
     const visit = (node) => {
@@ -458,6 +745,8 @@ function flowFacts(fn) {
   };
   if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, node: fn.body });
   const visit = (node, own) => {
+    const call = callFactOf(node);
+    if (call) facts.calls.push(call);
     if (ts.isIfStatement(node)) {
       const subject = paramTest(node.expression);
       const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
@@ -663,7 +952,15 @@ module.exports = {
   flowEvents,
   flowFacts,
   describeCall,
+  callFact: callFactOf,
   callable: isFunctionUnit,
+  typeOf,
+  declarations,
+  bindings,
+  moduleOf,
+  literalShape,
+  stringParts,
+  vocab: VOCAB,
   codeLines,
   lines: (node, text) => codeLines(text.slice(node.getStart(), node.end)),
 };

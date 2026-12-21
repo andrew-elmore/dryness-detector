@@ -201,7 +201,15 @@ function adapter(spec) {
     flowEvents: (fn, options = {}) => spec.flowEvents(fn, unwrap, options),
     flowFacts: (fn) => spec.flowFacts(fn, unwrap),
     describeCall: (call) => spec.describeCall(call, unwrap),
+    callFact: (node) => spec.callFact(node, unwrap),
     callable: spec.callable,
+    typeOf: (node) => spec.typeOf(node, unwrap),
+    declarations: (root) => spec.declarations(root, unwrap),
+    bindings: (root, file) => spec.bindings(root, file, unwrap),
+    moduleOf: spec.moduleOf || (() => null),
+    literalShape: (node) => spec.literalShape(node, unwrap),
+    stringParts: (node) => spec.stringParts(node, unwrap),
+    vocab: spec.vocab,
     codeLines: spec.codeLines,
     lines: (node) => node.doc.rows[node.endRow + 1] - node.doc.rows[node.startRow],
   };
@@ -210,9 +218,9 @@ function adapter(spec) {
 /**
  * Collects the events of the data-flow fingerprint for one function, given a language's rules for definitions and uses.
  * @param {Node} fn
- * @param {(node: Node, record: Function) => Set<Node>|void} define records definitions and returns the identifiers it
- *   used up; record takes (name, pos, kind, what, details) where details, when given, returns the span, node and type
- *   and is only called when options.details is set
+ * @param {(node: Node, record: Function, options: import('../core').FlowEventOptions) => Set<Node>|void} define
+ *   records definitions and returns the identifiers it used up; record takes (name, pos, kind, what, details) where
+ *   details, when given, returns the span, node and type and is only called when options.details is set
  * @param {(node: Node) => boolean} isRead whether an identifier not used up by define is a read of a variable
  * @param {(node: Node) => string} useKind how a read is used
  * @param {Set<string>} identifiers identifier node types
@@ -229,7 +237,7 @@ function collectFlow(fn, define, isRead, useKind, identifiers, describeUse, opti
   };
   const visit = (node) => {
     if (node.dryCheckIgnored && !options.includeIgnored) return;
-    for (const used of define(node, record) || []) taken.add(used);
+    for (const used of define(node, record, options) || []) taken.add(used);
     if (identifiers.has(node.type) && !taken.has(node) && isRead(node)) record(node.text, node.start, 'use', useKind(node), options.details && (() => ({ node, ...describeUse(node) })));
     for (const child of node.nodes) visit(child);
   };
@@ -273,6 +281,136 @@ function pathOf(text, name) {
   while (/(::)?<[^<>]*>/.test(plain)) plain = plain.replace(/(::)?<[^<>]*>/g, '');
   const parts = plain.split(/::|\./);
   return parts.every((part) => /^[A-Za-z_$][\w$]*$/.test(part)) ? parts : [name];
+}
+
+/**
+ * The text when it is plain names joined by '.' or '::', like "views.list" or "handlers::orders::list_orders", or
+ * null for anything else.
+ * @param {string} text
+ * @returns {string|null}
+ */
+function plainPath(text) {
+  const plain = text.replace(/\s+/g, '');
+  return /^[A-Za-z_$][\w$]*((\.|::)[A-Za-z_$][\w$]*)*$/.test(plain) ? plain : null;
+}
+
+/**
+ * String parts with neighbouring text joined and empty text dropped, keeping one empty text part when nothing else
+ * is left.
+ * @param {import('../core').StringPart[]} parts
+ * @returns {import('../core').StringPart[]}
+ */
+function mergeParts(parts) {
+  const merged = [];
+  for (const part of parts) {
+    const last = merged[merged.length - 1];
+    if ('text' in part && last && 'text' in last) last.text += part.text;
+    else if (!('text' in part) || part.text) merged.push({ ...part });
+  }
+  return merged.length ? merged : [{ text: '' }];
+}
+
+/**
+ * The parts of a string joined from two sides with +, or null when neither side is a string.
+ * @param {import('../core').StringPart[]|null} left
+ * @param {import('../core').StringPart[]|null} right
+ * @param {[import('../core').StringPart, import('../core').StringPart]} holes what stands for each side that is not
+ *   a string
+ * @returns {import('../core').StringPart[]|null}
+ */
+function joinParts(left, right, holes) {
+  if (!left && !right) return null;
+  return mergeParts([...(left || [holes[0]]), ...(right || [holes[1]])]);
+}
+
+/**
+ * The part a value that is not text stands for inside a string: a variable name, or the expression as written.
+ * @param {Node|null} node
+ * @returns {import('../core').StringPart}
+ */
+function holeOf(node) {
+  if (node && node.type === 'identifier') return { name: node.text };
+  return { expr: node ? node.text : '' };
+}
+
+/**
+ * What one argument of a call is: where its value is written, how it is made, the plain name or path it is, its
+ * evident type, the fields of a literal object it builds and the parts of a string. A literal, like null, None, true
+ * or False, is no name, so it never reads as a variable or a handler.
+ * @param {object|null} node the argument's value, or null when it cannot be read as one expression
+ * @param {number} index
+ * @param {string|undefined} keyword
+ * @param {object} reader the language's rules
+ * @param {(node: object) => number} reader.start
+ * @param {(node: object) => number} reader.end
+ * @param {(node: object) => string} reader.text
+ * @param {(node: object) => string} reader.valueKind
+ * @param {(node: object) => string|null} reader.typeOf
+ * @param {(node: object) => import('../core').LiteralShape|null} reader.literalShape
+ * @param {(node: object) => import('../core').StringPart[]|null} reader.stringParts
+ * @returns {import('../core').ArgumentFact}
+ */
+function argumentFact(node, index, keyword, reader) {
+  const fact = { index, kind: node ? reader.valueKind(node) : 'value' };
+  if (keyword) fact.keyword = keyword;
+  if (!node) return fact;
+  fact.span = [reader.start(node), reader.end(node)];
+  const ref = fact.kind === 'literal' ? null : plainPath(reader.text(node));
+  const type = reader.typeOf(node);
+  const shape = reader.literalShape(node);
+  const parts = reader.stringParts(node);
+  if (ref) fact.ref = ref;
+  if (type) fact.type = type;
+  if (shape) fact.shape = shape;
+  if (parts) fact.parts = parts;
+  return fact;
+}
+
+/**
+ * The fact for one call: what it is, what its arguments are, and where its result goes.
+ * @param {object} call the call node
+ * @param {{node: object|null, index: number, keyword?: string}[]} args
+ * @param {object} top the call with the await, try and parentheses around it, whose value is the call's result
+ * @param {object} reader the language's rules: those of argumentFact, plus describeCall, useKind, describeUse, start
+ *   and end
+ * @returns {import('../core').CallFact}
+ */
+function callFact(call, args, top, reader) {
+  const fact = {
+    call: reader.describeCall(call),
+    top: [reader.start(top), reader.end(top)],
+    args: args.map((arg) => argumentFact(arg.node, arg.index, arg.keyword, reader)),
+    use: reader.useKind(top),
+  };
+  const { field, call: into } = reader.describeUse(top);
+  if (field) fact.field = field;
+  if (into) fact.into = { pos: into.pos, end: into.end, argIndex: into.argIndex };
+  return fact;
+}
+
+/**
+ * The call node with the nodes around it that only wait for, unwrap or bracket its result.
+ * @param {Node} call
+ * @param {object} wrappers the language's wrapper node types
+ * @param {Set<string>} passes node types the result passes through, like await_expression
+ * @returns {Node}
+ */
+function resultNode(call, wrappers, passes) {
+  let top = call;
+  for (;;) {
+    const { parent, child } = holder(top, wrappers);
+    if (!parent || !passes.has(parent.type)) return child;
+    top = parent;
+  }
+}
+
+/**
+ * The type arguments written in a type argument list node, as text.
+ * @param {Node|null} list
+ * @returns {string[]}
+ */
+function typeArgumentTexts(list) {
+  return list ? list.namedNodes.filter((child) => !/comment$/.test(child.type)).map((child) => child.text) : [];
 }
 
 /**
@@ -396,11 +534,12 @@ function paramTest(test, unwrap) {
  * @param {(node: Node) => object|null} rules.tryOf
  * @param {(node: Node) => object|null} rules.scopeOf
  * @param {(node: Node) => Node|null} rules.returnOf the returned value or statement
+ * @param {(node: Node) => import('../core').CallFact|null} rules.callOf the fact of a call node
  * @returns {import('../core').FlowFacts}
  */
 function collectFacts(fn, rules) {
   const { params, receiver } = rules.params(fn);
-  const facts = { guards: [], tries: [], scopes: [], returns: [], params, receiver, attachments: rules.attachments(fn), registration: rules.registration(fn) };
+  const facts = { guards: [], tries: [], scopes: [], returns: [], calls: [], params, receiver, attachments: rules.attachments(fn), registration: rules.registration(fn) };
   const names = (node) => {
     const found = new Set();
     const visit = (current) => {
@@ -424,6 +563,8 @@ function collectFacts(fn, rules) {
     if (scope) facts.scopes.push(scope);
     const returned = own ? rules.returnOf(node) : null;
     if (returned) facts.returns.push({ pos: returned.start, node: returned });
+    const call = rules.callOf(node);
+    if (call) facts.calls.push(call);
     for (const child of node.nodes) visit(child, own && !rules.callable(child));
   };
   for (const child of fn.nodes) visit(child, true);
@@ -470,4 +611,7 @@ function holder(node, wrappers) {
   return { parent, child };
 }
 
-module.exports = { load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder };
+module.exports = {
+  load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder,
+  mergeParts, joinParts, holeOf, callFact, resultNode, typeArgumentTexts, unquote,
+};

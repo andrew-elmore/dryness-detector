@@ -1,4 +1,4 @@
-const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf, mergeParts, joinParts, holeOf, callFact, resultNode, typeArgumentTexts, unquote } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
@@ -44,6 +44,18 @@ const LOOPS = new Set(['for_statement', 'foreach_statement', 'while_statement', 
 const STRINGS = new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal', 'character_literal', 'interpolated_string_expression']);
 const LITERALS = { string: new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal']), bool: new Set(['boolean_literal']), null: new Set(['null_literal']), number: new Set(['integer_literal', 'real_literal']) };
 const EXITS = { throw_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
+const DECLARATIONS = new Set(['class_declaration', 'struct_declaration', 'record_declaration', 'record_struct_declaration']);
+const RESULT_PASSES = new Set(['await_expression']);
+const VOCAB = {
+  wrappers: new Set(['Task', 'ValueTask', 'ActionResult', 'Nullable', 'Lazy']),
+  collections: new Set(['List', 'IList', 'IEnumerable', 'ICollection', 'IReadOnlyList', 'IReadOnlyCollection', 'IQueryable', 'IOrderedQueryable', 'IOrderedEnumerable', 'IAsyncEnumerable', 'HashSet', 'ISet', 'Collection', 'ObservableCollection', 'ImmutableList', 'ImmutableArray', 'Array']),
+  primitives: new Set(['bool', 'byte', 'sbyte', 'char', 'decimal', 'double', 'float', 'int', 'uint', 'long', 'ulong', 'short', 'ushort', 'nint', 'nuint', 'object', 'string', 'void', 'dynamic', 'String', 'Object', 'Guid', 'DateTime', 'DateTimeOffset', 'TimeSpan']),
+  stdlibPorts: new Map([['File', 'file'], ['Directory', 'file'], ['FileStream', 'file'], ['StreamReader', 'file'], ['StreamWriter', 'file'], ['HttpClient', 'http'], ['Process', 'process'], ['TcpClient', 'net'], ['Socket', 'net']]),
+  textCalls: new Set(['string', 'String', 'Path', 'Uri', 'Console', 'Debug', 'Trace', 'StringBuilder']),
+  asyncCalls: new Set(['Task', 'ValueTask', 'Parallel', 'Thread', 'SemaphoreSlim', 'TaskCompletionSource', 'PeriodicTimer']),
+  wrapperCalls: new Set(),
+  classValues: false,
+};
 
 /**
  * @param {object} node
@@ -320,7 +332,8 @@ function argumentOf(node) {
 }
 
 /**
- * What a call or constructor call is: its name, receiver, path, literal arguments, and whether it is awaited.
+ * What a call or constructor call is: its name, receiver, path, literal arguments, whether it is awaited, and whether
+ * it is a constructor call.
  * @param {object} call an invocation_expression or object_creation_expression
  * @param {Function} unwrap
  * @returns {import('../core').CallDescriptor}
@@ -328,13 +341,7 @@ function argumentOf(node) {
 function describeCall(call, unwrap) {
   const creation = call.type === 'object_creation_expression';
   const callee = creation ? call.get('type') : unwrap(call.get('function'));
-  const list = call.namedNodes.find((child) => child.type === 'argument_list');
-  const args = (list ? list.namedNodes.filter((child) => child.type === 'argument') : []).map((arg, index) => {
-    const value = arg.namedNodes.find((child) => child.field !== 'name');
-    const item = { node: value ? unwrap(value) : null, index };
-    if (arg.get('name')) item.keyword = arg.get('name').text;
-    return item;
-  });
+  const args = callArguments(call, unwrap);
   const name = creation ? simpleName(callee) : calledName(callee);
   let receiver = null;
   if (!creation && callee && callee.type === 'member_access_expression') receiver = callee.get('expression').text;
@@ -347,7 +354,305 @@ function describeCall(call, unwrap) {
     literals: literalArgs(args, LITERALS),
     awaited: Boolean(outer) && outer.type === 'await_expression',
     macro: false,
+    construct: creation,
+    typeArgs: typeArgsOf(callee),
+    pos: call.start,
+    end: call.end,
   };
+}
+
+/**
+ * The type arguments written on the name a callee or created type ends in, like ["Order"] for _db.Set<Order>.
+ * @param {object|null} callee
+ * @returns {string[]}
+ */
+function typeArgsOf(callee) {
+  let name = callee;
+  if (callee && (callee.type === 'member_access_expression' || callee.type === 'member_binding_expression' || callee.type === 'qualified_name')) name = callee.get('name');
+  if (callee && callee.type === 'conditional_access_expression') {
+    const binding = callee.namedNodes.find((child) => child.type === 'member_binding_expression');
+    name = binding && binding.get('name');
+  }
+  return name && name.type === 'generic_name' ? typeArgumentTexts(name.namedNodes.find((child) => child.type === 'type_argument_list')) : [];
+}
+
+/**
+ * The arguments of a call or constructor call, with the name of each named argument.
+ * @param {object} call
+ * @param {Function} unwrap
+ * @returns {{node: object|null, index: number, keyword?: string}[]}
+ */
+function callArguments(call, unwrap) {
+  const list = call.namedNodes.find((child) => child.type === 'argument_list');
+  return (list ? list.namedNodes.filter((child) => child.type === 'argument') : []).map((arg, index) => {
+    const value = arg.namedNodes.find((child) => child.field !== 'name');
+    const item = { node: value ? unwrap(value) : null, index };
+    if (arg.get('name')) item.keyword = arg.get('name').text;
+    return item;
+  });
+}
+
+/**
+ * A type as written, unless it is `var`.
+ * @param {object|null} type
+ * @returns {string|null}
+ */
+function explicitType(type) {
+  return type && type.type !== 'implicit_type' ? type.text : null;
+}
+
+/**
+ * The value a variable declarator is given, if any.
+ * @param {object} declarator
+ * @returns {object|null}
+ */
+function declaratorValue(declarator) {
+  const name = declarator.get('name');
+  return declarator.namedNodes.find((child) => child !== name && child.field !== 'name' && child.type !== 'bracketed_argument_list') || null;
+}
+
+/**
+ * The type a declaration or expression has as written: its declared type, a method's return type, the type a `new`
+ * builds or a cast. A `var` declaration takes the type of its value. A generic call's type argument, like Order in
+ * QueryAsync<Order>(sql), is no type of its result, which may hold one Order or many; the call keeps it in typeArgs.
+ * @param {object|null} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function typeOf(node, unwrap) {
+  if (!node) return null;
+  switch (node.type) {
+    case 'parameter': case 'property_declaration': case 'declaration_pattern': case 'catch_declaration':
+    case 'declaration_expression': case 'foreach_statement':
+      return explicitType(node.get('type'));
+    case 'method_declaration': case 'local_function_statement': return explicitType(node.get('returns') || node.get('type'));
+    case 'variable_declaration': {
+      const first = node.namedNodes.find((child) => child.type === 'variable_declarator');
+      return explicitType(node.get('type')) || (first ? typeOf(declaratorValue(first), unwrap) : null);
+    }
+    case 'variable_declarator': {
+      const declared = node.parent && node.parent.type === 'variable_declaration' ? explicitType(node.parent.get('type')) : null;
+      return declared || typeOf(declaratorValue(node), unwrap);
+    }
+    case 'field_declaration': return typeOf(node.namedNodes.find((child) => child.type === 'variable_declaration'), unwrap);
+    case 'assignment_expression': return typeOf(node.get('right'), unwrap);
+    case 'object_creation_expression': return node.get('type') ? node.get('type').text : null;
+    case 'cast_expression': return node.get('type') ? node.get('type').text : null;
+    case 'as_expression': return node.get('right') ? node.get('right').text : null;
+    case 'await_expression': case 'parenthesized_expression': return typeOf(node.namedNodes[0], unwrap);
+    default: return null;
+  }
+}
+
+/**
+ * The value a declaring node gives its name: a declarator's value, an assignment's right side, or the node itself.
+ * @param {object} node
+ * @returns {object|null}
+ */
+function valueOf(node) {
+  if (node.type === 'variable_declarator') return declaratorValue(node);
+  if (node.type === 'assignment_expression') return node.get('right');
+  return node;
+}
+
+/**
+ * The plain text of a string literal with no interpolation, or null.
+ * @param {object|null} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function plainString(node, unwrap) {
+  const parts = node && stringParts(node, unwrap);
+  return parts && parts.length === 1 && 'text' in parts[0] ? parts[0].text : null;
+}
+
+/**
+ * The members an anonymous object sets: `name = value`, or a name taken from the value, like Status for order.Status.
+ * @param {object} expr an anonymous_object_creation_expression
+ * @returns {{name: string, value: object|null}[]}
+ */
+function anonymousMembers(expr) {
+  const groups = [[]];
+  for (const child of expr.nodes.slice(2, -1)) {
+    if (child.type === ',') groups.push([]);
+    else if (!/comment$/.test(child.type)) groups[groups.length - 1].push(child);
+  }
+  return groups.filter((group) => group.length).map((group) => {
+    const equals = group.findIndex((child) => child.type === '=');
+    if (equals > 0) return { name: group[0].text, value: group[equals + 1] || null };
+    const only = group[group.length - 1];
+    const name = only.type === 'member_access_expression' ? simpleName(only.get('name')) : only.text;
+    return { name, value: only };
+  });
+}
+
+/**
+ * The members an anonymous object or an object initializer sets, with the plain string value of each member that
+ * has one.
+ * @param {object|null} node a value or a declaring node
+ * @param {Function} unwrap
+ * @returns {import('../core').LiteralShape|null}
+ */
+function literalShape(node, unwrap) {
+  const value = node && valueOf(node);
+  const expr = value && unwrap(value);
+  if (!expr) return null;
+  let members = null;
+  if (expr.type === 'anonymous_object_creation_expression') members = anonymousMembers(expr);
+  const initializer = ['object_creation_expression', 'implicit_object_creation_expression'].includes(expr.type) ? expr.namedNodes.find((child) => child.type === 'initializer_expression') : expr.type === 'initializer_expression' ? expr : null;
+  if (initializer) {
+    members = initializer.namedNodes.filter((child) => child.type === 'assignment_expression' && child.get('left')).map((child) => ({ name: simpleName(child.get('left')), value: child.get('right') }));
+  }
+  if (!members) return null;
+  const shape = { fields: [], values: {} };
+  for (const member of members) {
+    shape.fields.push(member.name);
+    const text = plainString(member.value && unwrap(member.value), unwrap);
+    if (text !== null) shape.values[member.name] = text;
+  }
+  return shape;
+}
+
+/**
+ * The parts of a string: its text, and each interpolated value as a name or an expression. Strings joined with + are
+ * read too. A compound assignment like +=, which adds to the string held before, holds no string of its own.
+ * @param {object|null} node a value or a declaring node
+ * @param {Function} unwrap
+ * @returns {import('../core').StringPart[]|null}
+ */
+function stringParts(node, unwrap) {
+  if (node && node.type === 'assignment_expression' && (node.get('operator') || {}).type !== '=') return null;
+  const value = node && valueOf(node);
+  const expr = value && unwrap(value);
+  if (!expr) return null;
+  if (expr.type === 'string_literal' || expr.type === 'raw_string_literal') {
+    const content = expr.namedNodes.filter((child) => ['string_literal_content', 'escape_sequence', 'string_content', 'raw_string_content'].includes(child.type));
+    return mergeParts(content.length ? content.map((child) => ({ text: child.text })) : [{ text: unquote(expr.text) }]);
+  }
+  if (expr.type === 'verbatim_string_literal') return [{ text: unquote(expr.text) }];
+  if (expr.type === 'interpolated_string_expression') {
+    return mergeParts(expr.namedNodes.flatMap((child) => {
+      if (['string_content', 'escape_sequence', 'string_literal_content'].includes(child.type)) return [{ text: child.text }];
+      if (child.type !== 'interpolation') return [];
+      const inner = child.namedNodes.find((item) => !['interpolation_brace', 'interpolation_alignment_clause', 'interpolation_format_clause'].includes(item.type));
+      return [holeOf(inner ? unwrap(inner) : null)];
+    }));
+  }
+  if (expr.type !== 'binary_expression' || (expr.get('operator') || {}).type !== '+') return null;
+  const left = unwrap(expr.get('left'));
+  const right = unwrap(expr.get('right'));
+  return joinParts(stringParts(left, unwrap), stringParts(right, unwrap), [holeOf(left), holeOf(right)]);
+}
+
+/**
+ * The attributes written on a declaration or parameter, as text.
+ * @param {object} node
+ * @returns {string[]}
+ */
+function attributeTexts(node) {
+  return node.namedNodes.filter((child) => child.type === 'attribute_list').map((child) => child.text);
+}
+
+/**
+ * The fields of a class, struct or record: a record's positional parameters, its properties, and its fields.
+ * @param {object} node
+ * @returns {{name: string, type: string|null, marks: string[]}[]}
+ */
+function declaredFields(node) {
+  const fields = [];
+  const parameters = node.namedNodes.find((child) => child.type === 'parameter_list');
+  for (const param of parameters ? parameters.namedNodes.filter((child) => child.type === 'parameter' && child.get('name')) : []) {
+    fields.push({ name: param.get('name').text, type: explicitType(param.get('type')), marks: attributeTexts(param) });
+  }
+  const body = node.get('body') || node.namedNodes.find((child) => child.type === 'declaration_list');
+  for (const member of body ? body.namedNodes : []) {
+    if (member.type === 'property_declaration' && member.get('name')) fields.push({ name: member.get('name').text, type: explicitType(member.get('type')), marks: attributeTexts(member) });
+    if (member.type !== 'field_declaration') continue;
+    const declaration = member.namedNodes.find((child) => child.type === 'variable_declaration');
+    for (const declarator of declaration ? declaration.namedNodes.filter((child) => child.type === 'variable_declarator' && child.get('name')) : []) {
+      fields.push({ name: declarator.get('name').text, type: explicitType(declaration.get('type')), marks: attributeTexts(member) });
+    }
+  }
+  return fields;
+}
+
+/**
+ * The instance methods a class, struct or record declares: its method declarations that are not static.
+ * @param {object} node
+ * @returns {string[]}
+ */
+function declaredMethods(node) {
+  const body = node.get('body') || node.namedNodes.find((child) => child.type === 'declaration_list');
+  const isStatic = (member) => member.namedNodes.some((child) => child.type === 'modifier' && child.text === 'static');
+  return (body ? body.namedNodes : []).filter((member) => member.type === 'method_declaration' && member.get('name') && !isStatic(member)).map((member) => member.get('name').text);
+}
+
+/**
+ * The string values a class, struct or record keeps in its fields and properties where they are declared, const,
+ * static or not, by name.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {Object<string, import('../core').StringPart[]>}
+ */
+function declaredConstants(node, unwrap) {
+  const constants = {};
+  const body = node.get('body') || node.namedNodes.find((child) => child.type === 'declaration_list');
+  for (const member of body ? body.namedNodes : []) {
+    const declaration = member.type === 'field_declaration' ? member.namedNodes.find((child) => child.type === 'variable_declaration') : null;
+    const declarators = declaration ? declaration.namedNodes.filter((child) => child.type === 'variable_declarator' && child.get('name')) : [];
+    const values = declarators.map((declarator) => [declarator.get('name').text, stringParts(declarator, unwrap)]);
+    if (member.type === 'property_declaration' && member.get('name') && member.get('value')) values.push([member.get('name').text, stringParts(member.get('value'), unwrap)]);
+    values.filter(([, parts]) => parts).forEach(([name, parts]) => { constants[name] = parts; });
+  }
+  return constants;
+}
+
+/**
+ * Every class, struct and record in a file, with its bases, attributes, fields, methods and the string values it
+ * keeps.
+ * @param {object} root
+ * @param {Function} unwrap
+ * @returns {import('../core').Declaration[]}
+ */
+function declarations(root, unwrap) {
+  const found = [];
+  const visit = (node) => {
+    if (DECLARATIONS.has(node.type) && node.get('name')) {
+      const bases = node.namedNodes.find((child) => child.type === 'base_list');
+      found.push({
+        name: node.get('name').text,
+        fields: declaredFields(node),
+        bases: bases ? bases.namedNodes.filter((child) => !/comment$/.test(child.type)).map((child) => child.text) : [],
+        marks: attributeTexts(node),
+        methods: declaredMethods(node),
+        constants: declaredConstants(node, unwrap),
+        start: node.start,
+      });
+    }
+    node.nodes.forEach(visit);
+  };
+  visit(root);
+  return found;
+}
+
+/**
+ * The names a file binds itself: each alias a using directive gives a namespace or type, like Db for
+ * `using Db = Dapper.SqlMapper;`, with what it names as the module. Types are known by their names across the
+ * codebase, so a plain using binds no name.
+ * @param {object} root
+ * @returns {import('../core').Binding[]}
+ */
+function bindings(root) {
+  const found = [];
+  const visit = (node) => {
+    for (const child of node.namedNodes) {
+      const alias = child.type === 'using_directive' ? child.text.match(/^\s*(?:global\s+)?using\s+(?:static\s+)?(\w+)\s*=\s*([^;]+?)\s*;/) : null;
+      if (alias) found.push({ name: alias[1], module: alias[2], member: null });
+      if (['namespace_declaration', 'file_scoped_namespace_declaration', 'declaration_list'].includes(child.type)) visit(child);
+    }
+  };
+  visit(root);
+  return found;
 }
 
 /**
@@ -412,6 +717,38 @@ function paramsOf(fn) {
 }
 
 /**
+ * The rules callFact reads a call with.
+ * @param {Function} unwrap
+ * @returns {object}
+ */
+function callReader(unwrap) {
+  return {
+    describeCall: (call) => describeCall(call, unwrap),
+    useKind: (node) => useKind(node, unwrap),
+    describeUse: (node) => describeUse(node, unwrap),
+    start: (node) => node.start,
+    end: (node) => node.end,
+    text: (node) => node.text,
+    valueKind: (node) => valueKind(node, unwrap),
+    typeOf: (node) => typeOf(node, unwrap),
+    literalShape: (node) => literalShape(node, unwrap),
+    stringParts: (node) => stringParts(node, unwrap),
+  };
+}
+
+/**
+ * The fact of a call or `new`: what it is, what its arguments are and where its result goes; null for any other node.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @param {object} [reader] the rules from callReader, when they are already built
+ * @returns {import('../core').CallFact|null}
+ */
+function callFactOf(node, unwrap, reader = null) {
+  if (node.type !== 'invocation_expression' && node.type !== 'object_creation_expression') return null;
+  return callFact(node, callArguments(node, unwrap), resultNode(node, WRAPPERS, RESULT_PASSES), reader || callReader(unwrap));
+}
+
+/**
  * The guards, error handlers, transaction scopes, returns, parameters and attributes of a function.
  * @param {object} fn
  * @param {Function} unwrap
@@ -424,6 +761,7 @@ function flowFacts(fn, unwrap) {
     const described = call && describeCall(call, unwrap);
     return described && TRANSACTION_CALL.test(described.name) ? described : null;
   };
+  const reader = callReader(unwrap);
   return collectFacts(fn, {
     identifiers: IDENTIFIERS,
     isRead,
@@ -459,6 +797,7 @@ function flowFacts(fn, unwrap) {
       if (node.type === 'return_statement' || node.type === 'arrow_expression_clause') return node.namedNodes[0] || node;
       return node.field === 'body' && node.parent && node.parent.type === 'lambda_expression' && node.type !== 'block' ? node : null;
     },
+    callOf: (node) => callFactOf(node, unwrap, reader),
   });
 }
 
@@ -598,6 +937,13 @@ module.exports = adapter({
   flowEvents: (fn, unwrap, options) => collectFlow(fn, (node, record) => defineAll(node, record, unwrap), isRead, (node) => useKind(node, unwrap), IDENTIFIERS, (node) => describeUse(node, unwrap), options),
   flowFacts,
   describeCall,
+  callFact: callFactOf,
   callable,
+  typeOf,
+  declarations,
+  bindings,
+  literalShape,
+  stringParts,
+  vocab: VOCAB,
   codeLines: (text) => countCode(text, ['//', '/*', '*', '#region', '#endregion', '#pragma', '#nullable']),
 });
