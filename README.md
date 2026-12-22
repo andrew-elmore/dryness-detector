@@ -114,6 +114,10 @@ Put a `dry-check-ignore-file` comment anywhere in a file to leave out the whole 
 
 The comment must start with the marker, as with ESLint directives: `// dry-check-ignore`, `/* dry-check-ignore */`, `/** dry-check-ignore */` and `# dry-check-ignore` work, and text after the marker, like a reason, is fine. A comment that only mentions the marker later in its text, and text in a string, do nothing.
 
+`dry-check-ignore` and `dry-check-ignore-file` cover both checks. To cover one check only, use `dry-check-ignore-duplication` or `dry-check-ignore-consistency`, and `dry-check-ignore-file-duplication` or `dry-check-ignore-file-consistency` for a whole file.
+
+For the consistency check, ignored code is still followed, so data that passes through an ignored helper is traced as before. An ignored function is never reported and never counts toward the usual way of its group, and a flow whose entry or port call is in an ignored function is left out. A comment that covers the consistency check can also sit above a record declaration (a class, interface, record, struct or enum), which leaves flows of that type out, or above a statement that registers a route, like `app.get('/search', search)`, or in front of one route call in a chain, like `.route("/search", get(search))`, which leaves out that entry. The text after the marker is the reason. It is shown with each finding the comment suppresses, under `suppressed` in `--json` and in `--flows`. Suppressed findings never count.
+
 ## What it compares
 
 In a branch comparison, the branch side is your working tree, including uncommitted and untracked files. The base side is the commit where your branch left the base branch (the merge base), so work merged into develop after you branched doesn't count against you.

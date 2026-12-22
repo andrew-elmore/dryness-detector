@@ -242,7 +242,7 @@ function collectFlow(fn, define, isRead, useKind, identifiers, describeUse, opti
     events.get(name).push(options.details && details ? { pos, kind, what, ...details() } : { pos, kind, what });
   };
   const visit = (node) => {
-    if (node.dryCheckIgnored && !options.includeIgnored) return;
+    if (node.dryCheckIgnored && node.dryCheckIgnored.duplication && !options.includeIgnored) return;
     for (const used of define(node, record, options) || []) taken.add(used);
     if (identifiers.has(node.type) && !taken.has(node) && isRead(node)) record(node.text, node.start, 'use', useKind(node), options.details && (() => ({ node, ...describeUse(node) })));
     for (const child of node.nodes) visit(child);

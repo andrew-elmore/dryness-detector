@@ -52,15 +52,16 @@ function prepare(files) {
 /**
  * Parses one file and fingerprints every function in it, plus every row of items that can be lined up, and, when the
  * consistency check is asked for, reads its consistency input from the same parse. A file with a
- * dry-check-ignore-file comment is not read. A dry-check-ignore comment leaves out the function below it from the
- * fingerprints.
+ * dry-check-ignore-file or dry-check-ignore-file-duplication comment gives no fingerprints. A dry-check-ignore or
+ * dry-check-ignore-duplication comment leaves out the function below it from the fingerprints. Comments that cover
+ * the consistency check mark what they cover as ignored in the consistency input.
  * @param {string} file repo-relative path
  * @param {string} text file contents
  * @param {Map<string, number>} intern shared subtree ids
  * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, ignored: boolean,
  *   flow: {file: string, declarations: object[], bindings: object[], module: object|null, calls: object[],
- *   functions: object[]}|null}}
+ *   functions: object[], ignoredRanges: object[]}|null}}
  */
 function extractUnits(file, text, intern, options) {
   return fingerprint(languageOf(file), file, text, intern, options);

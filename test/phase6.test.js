@@ -202,7 +202,7 @@ module.exports = {
     withRepo('cs', undefined, (dir) => {
       const both = runJson(dir, ['--all', ...SMALL_ARGS]).json;
       const { consistency } = both;
-      assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review']);
+      assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed']);
       assert.deepStrictEqual([consistency.inconsistency, consistency.eligible, consistency.deviating, consistency.resolvedShare, consistency.maxInconsistency, consistency.passed], [21.43, 14, 3, 1, null, true]);
       assert.deepStrictEqual(consistency.findings.map((finding) => `${finding.rule} ${finding.function}`), ['missing-step CustomersController.Get', 'missing-step InvoicesController.Create', 'edge-handling OrdersController.Delete']);
       const finding = consistency.findings[0];

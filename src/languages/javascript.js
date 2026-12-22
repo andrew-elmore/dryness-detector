@@ -856,7 +856,7 @@ function flowEvents(fn, options = {}) {
   const declare = (bindingName, pos, what, details) => bindingNames(bindingName).forEach((name) => record(name, pos, 'def', what, details));
 
   const visit = (node) => {
-    if (node.dryCheckIgnored && !options.includeIgnored) return;
+    if (node.dryCheckIgnored && node.dryCheckIgnored.duplication && !options.includeIgnored) return;
     if (ts.isParameter(node)) declare(node.name, node.pos, 'param', () => defDetails(node, node.initializer, node.type));
     else if (ts.isVariableDeclaration(node)) {
       const list = node.parent;

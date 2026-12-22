@@ -132,11 +132,13 @@ function configuredEntry(fn, configured) {
  * The entry functions of the codebase, those a string binds to a route, with their route and the parameter names the
  * route binds: a function whose decorators or attributes carry a route, one passed with a route literal to the call
  * that registers it, and one a registration elsewhere names, like get(list_orders) in .route("/orders", ...). A
- * function the configured entry globs name is an entry too, as configuredEntry tells.
+ * function the configured entry globs name is an entry too, as configuredEntry tells. An entry registered by a call
+ * written in code an ignore comment leaves out of the consistency check is marked ignored, with that comment's reason.
  * @param {object[]} parts
  * @param {import('./ports').PortContext} context
  * @param {string[]} configured entry globs from the configuration
- * @returns {Map<string, {verb: string|null, path: string, names: string[]}>} by function key
+ * @returns {Map<string, {verb: string|null, path: string, names: string[], ignored?: {reason: string|null}}>} by
+ *   function key
  */
 function entryRoutes(parts, context, configured) {
   const entries = new Map();
@@ -157,7 +159,9 @@ function entryRoutes(parts, context, configured) {
     for (const { item, calls, at } of found) {
       const host = calls.find((fact) => fact.call.pos === item.at.pos && fact.call.end === item.at.end);
       const names = placeholderNames(host ? host.call.literals.map((literal) => literal.value) : []);
-      for (const fn of registered(item.target, at, part.file, context, byName)) if (!entries.has(fn.key)) entries.set(fn.key, { verb: item.verb, path: item.path, names });
+      const range = part.ignoredRanges.find((covered) => covered.start < item.at.end && item.at.end <= covered.end);
+      const ignored = range ? { ignored: { reason: range.reason } } : {};
+      for (const fn of registered(item.target, at, part.file, context, byName)) if (!entries.has(fn.key)) entries.set(fn.key, { verb: item.verb, path: item.path, names, ...ignored });
     }
   }
   return entries;
@@ -1001,13 +1005,15 @@ function summaryOf(fn, flows, access) {
  * The flows of a codebase: its ports and port calls, its entry functions, for each function the flows inside it and
  * its summary, where a flow ends at a call to code of the codebase and another starts at its result, and the flows
  * traced across functions and files from where data enters to where it leaves, with how many of the calls that carry
- * data are linked.
+ * data are linked. A function is ignored when an ignore comment leaves it out of the consistency check, or leaves out
+ * the call that registers it as an entry; ignoredData holds the identity key of each record type an ignore comment
+ * leaves out, with that comment's reason. Ignored code is still read, so data is followed through it.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
  * @param {FlowOptions} [options] what the configuration says about ports, boundaries and operations
  * @returns {{functions: {key: string, name: string, file: string, line: number, ignored: boolean,
- *   entry: {verb: string|null, path: string}|null, flows: LocalFlow[], summary: object}[],
+ *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, flows: LocalFlow[], summary: object}[],
  *   traced: import('./trace').TracedFlow[], resolution: import('./trace').Resolution, ports: Map<string, object>,
- *   portCalls: object[]}}
+ *   portCalls: object[], ignoredData: Map<string, string|null>}}
  */
 function buildFlows(parts, options = {}) {
   const live = parts.filter((part) => part.lineAt);
@@ -1028,14 +1034,16 @@ function buildFlows(parts, options = {}) {
   const records = functions.map((fn) => {
     const flows = localFlows(fn, env);
     const entry = entries.get(fn.key);
-    return { key: fn.key, name: fn.name, file: fn.file, line: fn.startLine, ignored: fn.ignored, entry: entry ? { verb: entry.verb, path: entry.path } : null, flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
+    const left = fn.ignored ? { reason: fn.ignoreReason } : entry && entry.ignored;
+    return { key: fn.key, name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
   });
+  const ignoredData = new Map(live.flatMap((part) => part.declarations).filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));
   const linkOf = (record, end) => {
     if (end.site) return context.links.at(record.file, end.site);
     return end.tag ? context.links.path(end.tag.split('.'), raw.get(record.key), record.file) : null;
   };
   const { flows: traced, resolution } = traceFlows(records, linkOf);
-  return { functions: records, traced, resolution, ports, portCalls: calls };
+  return { functions: records, traced, resolution, ports, portCalls: calls, ignoredData };
 }
 
 module.exports = { buildFlows };

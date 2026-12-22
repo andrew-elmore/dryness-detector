@@ -2,8 +2,7 @@ const INDEXED_SUBTREE = 6;
 const COUNTED_SUBTREE = 3;
 const MIN_BAG_NODES = 8;
 const CONTROL_STEPS = new Set(['if', 'loop', 'switch', 'try']);
-const IGNORE_FILE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore-file(?![-\w])/;
-const IGNORE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore(?![-\w])/;
+const IGNORE = /^(\/\/[/!]*|\/\*[*!]*|#+)\s*dry-check-ignore(-file)?(?:-(duplication|consistency))?(?![-\w])([\s\S]*)$/;
 const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|start)_?transaction\w*)$/i;
 
 /**
@@ -72,7 +71,7 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
 /**
  * What a flowEvents read takes in. The duplication fingerprint passes neither, so it pays only for pos, kind and what.
  * @typedef {object} FlowEventOptions
- * @property {boolean} [includeIgnored] read code under an ignore comment too
+ * @property {boolean} [includeIgnored] read code an ignore comment leaves out of the duplication check too
  * @property {boolean} [details] add span, node, type, field and call to the events
  */
 
@@ -504,13 +503,14 @@ function lineFinder(text, flags) {
 }
 
 /**
- * Whether a node is or holds a function the check reads.
+ * Whether a node is or holds a function the check reads, or, with a test given, a function that test accepts.
  * @param {Language} lang
  * @param {object} node
+ * @param {(node: object) => boolean} [test] which functions count, the ones the duplication check reads by default
  * @returns {boolean}
  */
-function holdsFunction(lang, node) {
-  return lang.isFunction(node) || lang.all(node).some((child) => holdsFunction(lang, child));
+function holdsFunction(lang, node, test = lang.isFunction) {
+  return test(node) || lang.all(node).some((child) => holdsFunction(lang, child, test));
 }
 
 /**
@@ -555,14 +555,15 @@ function onlyAttachmentsBefore(lang, node, pos, commentStarts) {
  * @param {number} lineStart offset where the line starts
  * @param {(pos: number) => number} lineOf
  * @param {Set<number>} commentStarts
+ * @param {(node: object) => boolean} [test] which functions count, the ones the duplication check reads by default
  * @returns {object|null}
  */
-function functionOnLine(lang, node, line, lineStart, lineOf, commentStarts) {
+function functionOnLine(lang, node, line, lineStart, lineOf, commentStarts, test = lang.isFunction) {
   let found = null;
   const visit = (current) => {
     for (const child of lang.all(current)) {
       if (lineOf(lang.start(child)) > line || lineOf(lang.end(child)) < line) continue;
-      if (lang.isFunction(child) && (lineOf(lang.start(child)) === line || onlyAttachmentsBefore(lang, child, lineStart, commentStarts))) {
+      if (test(child) && (lineOf(lang.start(child)) === line || onlyAttachmentsBefore(lang, child, lineStart, commentStarts))) {
         if (!found || lang.start(child) > lang.start(found)) found = child;
       }
       visit(child);
@@ -608,32 +609,102 @@ function firstAttachment(lang, node, commentStarts) {
 }
 
 /**
- * Flags a node and everything inside it, so every walk skips them.
+ * The checks an ignore comment covers and the reason written after it.
+ * @typedef {object} IgnoreScope
+ * @property {boolean} duplication
+ * @property {boolean} consistency
+ * @property {string|null} reason the text after the marker, for the consistency check to show
+ */
+
+/**
+ * What an ignore comment says: whether it covers the whole file, the checks it covers (a plain marker covers both,
+ * dry-check-ignore-duplication and dry-check-ignore-consistency one each, and the same with -file), and the reason
+ * written after the marker; null for any other comment.
+ * @param {string} text the comment as written
+ * @returns {(IgnoreScope & {file: boolean})|null}
+ */
+function markerOf(text) {
+  const match = IGNORE.exec(text);
+  if (!match) return null;
+  const [, , file, scope, rest] = match;
+  const reason = rest.replace(/\*\/\s*$/, '').replace(/^\s*\*+/gm, ' ').replace(/\s+/g, ' ').replace(/^[\s:\-–—]+/, '').trim();
+  return { file: Boolean(file), duplication: scope !== 'consistency', consistency: scope !== 'duplication', reason: reason || null };
+}
+
+/**
+ * Flags a node and everything inside it with the checks that leave it out, added to any it already has, so each
+ * check's walk skips what that check leaves out. The first consistency reason given is kept.
  * @param {Language} lang
  * @param {object} node
+ * @param {IgnoreScope} scope
  */
-function hide(lang, node) {
-  node.dryCheckIgnored = true;
-  for (const child of lang.tree(node)) hide(lang, child);
+function hide(lang, node, scope) {
+  const flags = node.dryCheckIgnored || { duplication: false, consistency: false, reason: null };
+  node.dryCheckIgnored = {
+    duplication: flags.duplication || scope.duplication,
+    consistency: flags.consistency || scope.consistency,
+    reason: flags.consistency ? flags.reason : scope.consistency ? scope.reason : null,
+  };
+  for (const child of lang.tree(node)) hide(lang, child, scope);
+}
+
+/**
+ * Whether a node is already left out of every check a scope covers.
+ * @param {object} node
+ * @param {IgnoreScope} scope
+ * @returns {boolean}
+ */
+function covers(node, scope) {
+  const flags = node.dryCheckIgnored;
+  return Boolean(flags) && (!scope.duplication || flags.duplication) && (!scope.consistency || flags.consistency);
+}
+
+/**
+ * The call a node is part of the callee of, like the route call `.route("/x", get(h))` for the `.route` a comment is
+ * written in front of inside a chain: climbing from the node, the first call reached from its callee side; null when a
+ * call is reached from one of its arguments or a function comes first.
+ * @param {Language} lang
+ * @param {object} node
+ * @returns {object|null}
+ */
+function calleeCall(lang, node) {
+  for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
+    if (lang.callable(parent)) return null;
+    if (lang.callFact(parent)) return lang.start(child) === lang.start(parent) ? parent : null;
+  }
+  return null;
 }
 
 /**
  * What the ignore comments of a file cover. A comment on its own line covers the declaration right below it, with
  * only comments, decorators and attributes between, when that declaration holds a function. A comment at the end of
  * a line covers the function that starts on that line. A JSX comment in braces alone on its line counts as being on
- * its own line. Covered nodes are flagged so every walk can skip them.
+ * its own line. Covered nodes are flagged with the checks that leave them out, so each check's walk can skip them.
+ * For the consistency check, a comment also covers a function only that check reads, like a forwarding or wiring
+ * function, and flags it for that check alone. A comment that covers no function covers the code right below it instead, like a record
+ * declaration or a statement that registers a route, or, inside a chain, the call it is written in front of, and a
+ * comment at the end of a line the code on that line; the consistency ranges list what each comment covers, with its
+ * reason. Comments that cover only the consistency check are read only when it runs.
  * @param {Language} lang
  * @param {object} root
  * @param {string} text
  * @param {(pos: number) => number} lineOf
- * @returns {{file: boolean, nodes: object[][], ranges: [number, number][]}} each entry of nodes is a covered
- *   declaration with the attributes in front of it
+ * @param {boolean} consistency whether the consistency check runs
+ * @returns {{file: boolean, nodes: object[][], ranges: [number, number][], consistency: {start: number, end: number,
+ *   reason: string|null}[]}} file is true when the duplication check leaves the whole file out; each entry of nodes is
+ *   a declaration the duplication check leaves out, with the attributes in front of it, and ranges are its lines
  */
-function ignored(lang, root, text, lineOf) {
-  const none = { file: false, nodes: [], ranges: [] };
+function ignored(lang, root, text, lineOf, consistency) {
+  const none = { file: false, nodes: [], ranges: [], consistency: [] };
   if (!text.includes('dry-check-ignore')) return none;
   const comments = lang.comments(root, text);
-  if (comments.some((comment) => IGNORE_FILE.test(text.slice(comment.start, comment.end)))) return { ...none, file: true };
+  const marked = comments.map((comment) => ({ ...comment, marker: markerOf(text.slice(comment.start, comment.end)) })).filter((comment) => comment.marker);
+  const fileMarkers = marked.filter((comment) => comment.marker.file).map((comment) => comment.marker);
+  const fileReason = fileMarkers.find((marker) => marker.consistency);
+  const fileScope = { duplication: fileMarkers.some((marker) => marker.duplication), consistency: consistency && Boolean(fileReason), reason: fileReason ? fileReason.reason : null };
+  if (fileScope.duplication && !consistency) return { ...none, file: true };
+  if (fileScope.duplication || fileScope.consistency) hide(lang, root, fileScope);
+  const covered = fileScope.consistency ? [{ start: 0, end: Infinity, reason: fileScope.reason }] : [];
   const commentStarts = new Set(comments.map((comment) => comment.start));
   let code = '';
   let at = 0;
@@ -646,14 +717,23 @@ function ignored(lang, root, text, lineOf) {
   const skipped = (node) => commentStarts.has(lang.start(node)) || blank(lang.start(node), lang.end(node));
   const nodes = [];
   const ranges = [];
-  for (const comment of comments.filter((item) => IGNORE.test(text.slice(item.start, item.end)))) {
+  for (const comment of marked.filter((item) => !item.marker.file)) {
+    let scope = { duplication: comment.marker.duplication, consistency: consistency && comment.marker.consistency, reason: comment.marker.reason };
+    if (!scope.duplication && !scope.consistency) continue;
+    const consistencyOnly = { ...scope, duplication: false };
     const lineStart = code.lastIndexOf('\n', comment.start - 1) + 1;
     const lineEnd = code.indexOf('\n', comment.end) === -1 ? code.length : code.indexOf('\n', comment.end);
     const wrapped = /^\s*\{\s*$/.test(code.slice(lineStart, comment.start)) && /^\s*\}\s*$/.test(code.slice(comment.end, lineEnd));
     let target = null;
     let from = null;
+    let span = null;
     if (!wrapped && !blank(lineStart, comment.start)) {
       target = functionOnLine(lang, root, lineOf(comment.start), lineStart, lineOf, commentStarts);
+      if (!target && scope.consistency) {
+        target = functionOnLine(lang, root, lineOf(comment.start), lineStart, lineOf, commentStarts, lang.callable);
+        if (target) scope = consistencyOnly;
+      }
+      if (!target) span = [lineStart, comment.start];
     } else {
       let pos = wrapped ? lineEnd : comment.end;
       let next = nodeAfter(lang, root, pos, skipped);
@@ -664,18 +744,34 @@ function ignored(lang, root, text, lineOf) {
       }
       if (next && blank(pos, lang.start(next))) {
         const declaration = declarationOf(lang, next, comment.start, commentStarts);
-        if (holdsFunction(lang, declaration)) {
+        const read = holdsFunction(lang, declaration);
+        const callableOnly = !read && scope.consistency && holdsFunction(lang, declaration, lang.callable);
+        if (callableOnly) scope = consistencyOnly;
+        if (read || callableOnly) {
           target = declaration;
           if (declaration !== next) from = null;
+        } else if (scope.consistency) {
+          const call = calleeCall(lang, next);
+          span = call ? [lang.start(next), lang.end(call)] : [lang.start(from || declaration), lang.end(declaration)];
         }
+      } else if (next && scope.consistency && /^[\s.?]+$/.test(code.slice(pos, lang.start(next)))) {
+        const call = calleeCall(lang, next);
+        if (call) span = [lang.start(next), lang.end(call)];
       }
     }
-    if (!target || target.dryCheckIgnored) continue;
+    if (!target) {
+      if (scope.consistency && span) covered.push({ start: span[0], end: span[1], reason: scope.reason });
+      continue;
+    }
+    if (covers(target, scope)) continue;
+    const hiddenBefore = Boolean(target.dryCheckIgnored && target.dryCheckIgnored.duplication);
     from = firstAttachment(lang, from || target, commentStarts);
     const parts = [];
     for (let node = from; node && node !== target; node = nodeAfter(lang, root, lang.end(node), skipped)) parts.push(node);
     parts.push(target);
-    parts.forEach((part) => hide(lang, part));
+    parts.forEach((part) => hide(lang, part, scope));
+    if (scope.consistency) covered.push({ start: lang.start(from), end: lang.end(target), reason: scope.reason });
+    if (!scope.duplication || hiddenBefore) continue;
     nodes.push(parts);
     const first = lineOf(lang.start(from));
     const last = lineOf(Math.max(lang.start(target), lang.end(target) - 1));
@@ -684,7 +780,7 @@ function ignored(lang, root, text, lineOf) {
     const sharedLast = !blank(lang.end(target), lastEnd === -1 ? code.length : lastEnd);
     ranges.push([sharedFirst ? first + 1 : first, sharedLast ? last - 1 : last]);
   }
-  return { file: false, nodes, ranges };
+  return { file: fileScope.duplication, nodes, ranges, consistency: covered };
 }
 
 /**
@@ -705,7 +801,7 @@ function readLines(lang, root, lineOf, ranges, flags) {
     const read = new Set(lang.all(node));
     for (const child of lang.tree(node)) {
       if (read.has(child)) visit(child);
-      else if (!child.dryCheckIgnored) mark(child, 0);
+      else if (!(child.dryCheckIgnored && child.dryCheckIgnored.duplication)) mark(child, 0);
     }
   };
   visit(root);
@@ -747,7 +843,8 @@ function detachedValue(lang, item) {
 /**
  * The consistency input of one function with a body, including wiring, forwarding and ignored ones, so data can be
  * followed through them. Events and facts are kept without their syntax-tree nodes; definitions and returned values
- * keep the type and literal shape read from them.
+ * keep the type and literal shape read from them. ignored tells whether an ignore comment leaves the function out of
+ * the consistency check, and ignoreReason is the reason written after that comment.
  * @param {Language} lang
  * @param {object} node
  * @param {string} file repo-relative path
@@ -755,13 +852,14 @@ function detachedValue(lang, item) {
  * @param {number} count how many functions of this file so far have this name, this one included
  * @param {(pos: number) => number} lineOf
  * @returns {{key: string, name: string, file: string, start: number, startLine: number, endLine: number,
- *   ignored: boolean, attachments: string[], params: FlowFacts['params'], returnType: string|null,
- *   events: Map<string, FlowEvent[]>, calls: CallFact[], facts: FlowFacts}} start is where the function starts, in the
- *   language's own offsets, as ModuleFacts give it
+ *   ignored: boolean, ignoreReason: string|null, attachments: string[], params: FlowFacts['params'],
+ *   returnType: string|null, events: Map<string, FlowEvent[]>, calls: CallFact[], facts: FlowFacts}} start is where
+ *   the function starts, in the language's own offsets, as ModuleFacts give it
  */
 function flowFunction(lang, node, file, name, count, lineOf) {
   const facts = lang.flowFacts(node);
   const events = lang.flowEvents(node, { includeIgnored: true, details: true });
+  const flags = node.dryCheckIgnored;
   return {
     key: `${file}::${name}${count > 1 ? `#${count}` : ''}`,
     name,
@@ -769,7 +867,8 @@ function flowFunction(lang, node, file, name, count, lineOf) {
     start: lang.start(node),
     startLine: lineOf(lang.start(node)),
     endLine: lineOf(lang.end(node)),
-    ignored: Boolean(node.dryCheckIgnored),
+    ignored: Boolean(flags && flags.consistency),
+    ignoreReason: flags && flags.consistency ? flags.reason : null,
     attachments: facts.attachments,
     params: facts.params,
     returnType: lang.typeOf(node),
@@ -780,22 +879,30 @@ function flowFunction(lang, node, file, name, count, lineOf) {
 }
 
 /**
- * The record types a file declares, with the file and line in place of the start offset.
+ * The record types a file declares, with the file and line in place of the start offset. One that starts in code an
+ * ignore comment leaves out of the consistency check is marked ignored, with that comment's reason.
  * @param {Language} lang
  * @param {object} root
  * @param {string} file repo-relative path
  * @param {(pos: number) => number} lineOf
+ * @param {{start: number, end: number, reason: string|null}[]} covered what ignore comments leave out of the
+ *   consistency check
  * @returns {object[]}
  */
-function fileDeclarations(lang, root, file, lineOf) {
-  return lang.declarations(root).map(({ start, ...rest }) => ({ ...rest, file, line: lineOf(start) }));
+function fileDeclarations(lang, root, file, lineOf, covered) {
+  return lang.declarations(root).map(({ start, ...rest }) => {
+    const range = covered.find((item) => item.start <= start && start < item.end);
+    return { ...rest, file, line: lineOf(start), ...(range ? { ignored: true, ignoreReason: range.reason } : {}) };
+  });
 }
 
 /**
  * Parses one file and fingerprints every function in it, plus every row of items that can be lined up, and, when
  * the consistency check is asked for, reads its consistency input in the same pass. Code covered by an ignore comment
- * is left out of the fingerprints, rows and line counts, but stays in the consistency input. A file with a
- * dry-check-ignore-file comment is not read at all.
+ * is left out of the fingerprints, rows and line counts, but stays in the consistency input, marked ignored when the
+ * comment covers the consistency check. A file whose dry-check-ignore-file comment covers the duplication check gives
+ * no fingerprints; it is still read for the consistency input when that check runs, and when the comment covers the
+ * consistency check too, everything in it is marked ignored there.
  * @param {Language} lang
  * @param {string} file repo-relative path
  * @param {string} text file contents
@@ -803,18 +910,21 @@ function fileDeclarations(lang, root, file, lineOf) {
  * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean,
  *   flow: {file: string, declarations: object[], bindings: Binding[], module: ModuleFacts|null, calls: CallFact[],
- *   functions: object[], lineAt?: (pos: number) => number}|null}} counted holds 1 for each code line that is read, by
- *   line number; flow is null unless options.consistency is set, its calls are those outside any function, like route
- *   registrations at the top level of a file, and lineAt turns a position of its events and facts into a line number
+ *   functions: object[], ignoredRanges: {start: number, end: number, reason: string|null}[],
+ *   lineAt?: (pos: number) => number}|null}} counted holds 1 for each code line that is read, by line number; ignored
+ *   is true when the duplication check leaves the whole file out; flow is null unless options.consistency is set, its
+ *   calls are those outside any function, like route registrations at the top level of a file, ignoredRanges is the
+ *   code ignore comments leave out of the consistency check, with each comment's reason, and lineAt turns a position
+ *   of its events and facts into a line number
  */
 function fingerprint(lang, file, text, intern, options = {}) {
   const consistency = Boolean(options.consistency);
   const root = lang.parse(file, text);
   const lineOf = lineIndex(text);
-  const skip = ignored(lang, root, text, lineOf);
-  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: consistency ? { file, declarations: [], bindings: [], module: null, calls: [], functions: [] } : null };
+  const skip = ignored(lang, root, text, lineOf, consistency);
+  if (skip.file && !consistency) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: null };
   const flags = lang.codeLineFlags(root, text);
-  const read = (node) => !node.dryCheckIgnored;
+  const read = (node) => !skip.file && !(node.dryCheckIgnored && node.dryCheckIgnored.duplication);
   const view = { ...lang, all: (node) => lang.all(node).filter(read), children: (node) => lang.children(node).filter(read) };
   const holds = (outer, inner) => outer !== inner && lang.start(outer) <= lang.start(inner) && lang.end(inner) <= lang.end(outer);
   const linesOf = (node) => {
@@ -825,7 +935,7 @@ function fingerprint(lang, file, text, intern, options = {}) {
     });
     return lang.lines(node, text) - hidden.size;
   };
-  const shapes = shapesOf(view, root, intern);
+  const shapes = skip.file ? null : shapesOf(view, root, intern);
   const units = [];
   const sequences = [];
   const seen = new Map();
@@ -896,9 +1006,9 @@ function fingerprint(lang, file, text, intern, options = {}) {
     for (const child of (consistency ? lang : view).all(node)) visit(child, inner, inside);
   };
   visit(root, '(top level)', true);
-  const counted = readLines(view, root, lineOf, skip.ranges, flags);
-  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf), bindings: lang.bindings(root, file), module: lang.imports(root, file), calls: topCalls, functions, lineAt: lineFinder(text, flags) } : null;
-  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false, flow };
+  const counted = skip.file ? new Uint8Array(0) : readLines(view, root, lineOf, skip.ranges, flags);
+  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf, skip.consistency), bindings: lang.bindings(root, file), module: lang.imports(root, file), calls: topCalls, functions, ignoredRanges: skip.consistency, lineAt: lineFinder(text, flags) } : null;
+  return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: skip.file, flow };
 }
 
 module.exports = { fingerprint, TRANSACTION_CALL };

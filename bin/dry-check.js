@@ -83,8 +83,12 @@ minFunctions, minFiles, heuristicMinGroup, usualShare, orderShare, rareShare),
 rule levels (rules), steps done out of view (assume), ports, store boundaries and
 entries (boundaries), calls that do a step (ops) and crossLanguage.
 
-A "dry-check-ignore" comment leaves out the function below it, and a file with a
-"dry-check-ignore-file" comment is not read.
+A "dry-check-ignore" comment leaves out the function below it, and a
+"dry-check-ignore-file" comment the whole file. Both cover both checks; add
+"-duplication" or "-consistency" to cover one check only. For consistency, an
+ignored function is still followed but never reported, and a comment can also
+cover a record declaration or a route registration. Text after the comment is
+the reason shown with each finding it suppresses.
 
 Exit code is 1 when the duplication is above --max-duplication, when the
 inconsistency is above --max-inconsistency, or when the branch scores worse
@@ -578,7 +582,7 @@ function groupListLines(groups) {
 
 /**
  * The consistency check as JSON: the inconsistency percent with what it counts, the limit and whether it passed, the
- * groups with their usual ways, the findings that count and those for review only.
+ * groups with their usual ways, the findings that count, those for review only and those ignore comments suppress.
  * @param {ReturnType<typeof checkConsistency>} check
  * @returns {object}
  */
@@ -594,6 +598,7 @@ function consistencyToJson(check) {
     groups: check.groups,
     findings: check.findings,
     review: check.review,
+    suppressed: check.suppressed,
   };
 }
 
@@ -746,19 +751,22 @@ function opsText(ops) {
 /**
  * The --flows listing: per function, each local flow with its place, source and cardinality, operations and sink;
  * then each flow traced across functions and files, with the functions it passes through, and how many of the calls
- * that carry data are linked; then the groups the traced flows are compared in, with their usual ways.
+ * that carry data are linked; then the groups the traced flows are compared in, with their usual ways; then the
+ * findings ignore comments suppress, each with its reason. A function an ignore comment leaves out of the consistency
+ * check is marked ignored, with the reason.
  * @param {ReturnType<typeof buildFlows>} result
- * @param {object[]} groups the groups of analyzeConsistency
+ * @param {ReturnType<typeof analyzeConsistency>} check
  * @returns {string}
  */
-function formatFlows(result, groups) {
+function formatFlows(result, check) {
   const shown = result.functions.filter((fn) => fn.flows.length);
   const count = shown.reduce((sum, fn) => sum + fn.flows.length, 0);
   const { resolution } = result;
   const out = [`Data flows: ${count} in ${shown.length} functions. A local flow ends at a call to code of this codebase (call) and another starts at its result (callee); traced flows follow them across functions.`];
   out.push('Each flow: file:line  source (records) -> operations -> sink (line). ? marks a guess from a name.');
   for (const fn of shown) {
-    out.push('', `${fn.file}:${fn.line}  ${fn.name}${fn.entry ? `  ${fn.entry.verb || 'ANY'} ${fn.entry.path}` : ''}${fn.summary.role ? `  [${fn.summary.role}]` : ''}`);
+    const ignored = fn.ignored ? `  [ignored${fn.ignoreReason ? `: ${fn.ignoreReason}` : ''}]` : '';
+    out.push('', `${fn.file}:${fn.line}  ${fn.name}${fn.entry ? `  ${fn.entry.verb || 'ANY'} ${fn.entry.path}` : ''}${fn.summary.role ? `  [${fn.summary.role}]` : ''}${ignored}`);
     for (const flow of fn.flows) out.push(`   ${flow.file}:${flow.source.line}  ${flowEnd(flow.source)}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} (line ${flow.sink.line})`);
   }
   out.push('', `Traced flows: ${resolution.flows}, ${resolution.resolvedFlows} resolved. Calls that carry data: ${resolution.calls}, ${Math.round(resolution.share * 100)}% linked (${resolution.strong} strong, ${resolution.weak} weak, ${resolution.unresolved} unresolved).`);
@@ -768,7 +776,19 @@ function formatFlows(result, groups) {
     out.push(`   ${marks}${flowEnd(flow.source)} ${flow.source.file}:${flow.source.line}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} ${flow.sink.file}:${flow.sink.line}`);
     out.push(`      via ${flow.via.map((hop) => `${hop.function} (${hop.file}:${hop.line})`).join(' > ')}`);
   }
-  return [...out, '', ...groupLines(groups)].join('\n');
+  return [...out, '', ...groupLines(check.groups), ...suppressedLines(check.suppressed)].join('\n');
+}
+
+/**
+ * The suppressed part of the --flows listing: each finding an ignore comment suppresses, with the comment's reason and
+ * the explanation; nothing when there is none.
+ * @param {object[]} list
+ * @returns {string[]}
+ */
+function suppressedLines(list) {
+  if (!list.length) return [];
+  const head = `Suppressed: ${list.length} finding${list.length === 1 ? '' : 's'} on code that ignore comments leave out, not counted:`;
+  return ['', head, ...list.flatMap((finding, index) => ['', `${index + 1}. ${findingTitle(finding)}`, `   reason: ${finding.suppressed.reason || '(none given)'}`, ...finding.text.map((line) => `   ${line}`)])];
 }
 
 /**
@@ -797,8 +817,8 @@ function groupLines(groups) {
 }
 
 /**
- * Lists every local data flow of the whole codebase, every flow traced across functions, and the groups they are
- * compared in with their usual ways, for checking how flows are read. The consistency settings of the config file
+ * Lists every local data flow of the whole codebase, every flow traced across functions, the groups they are compared
+ * in with their usual ways, and the findings ignore comments suppress, for checking how flows are read. The consistency settings of the config file
  * apply, as in the check itself.
  * @param {object} options
  * @param {{root: string, branch: string}} info
@@ -809,8 +829,8 @@ async function runFlows(options, info) {
   await prepare(files);
   const intern = new Map();
   const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow), options.consistency);
-  const { groups } = analyzeConsistency({ flows: result, options: options.consistency });
-  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution, groups }, null, 2) : formatFlows(result, groups)}\n`);
+  const check = analyzeConsistency({ flows: result, options: options.consistency });
+  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution, groups: check.groups, suppressed: check.suppressed }, null, 2) : formatFlows(result, check)}\n`);
   return 0;
 }
 

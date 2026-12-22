@@ -143,7 +143,7 @@ async function assertIncludeIgnored(lang, file, source, statement, variable) {
   const root = await parsed(lang, file, source);
   const fn = nodesWhere(lang, root, (node) => lang.callable(node))[0];
   const hide = (node) => {
-    node.dryCheckIgnored = true;
+    node.dryCheckIgnored = { duplication: true, consistency: true, reason: null };
     lang.tree(node).forEach(hide);
   };
   hide(nodesWhere(lang, root, (node) => textOf(lang, node) === statement)[0]);
