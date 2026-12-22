@@ -7,7 +7,7 @@ const { analyze } = require('../src/analyze');
 const { buildFlows } = require('../src/flow/flows');
 const { OPS } = require('../src/flow/taxonomy');
 const { commonSteps } = require('../src/sequence');
-const { analyzeConsistency, RULES } = require('../src/consistency');
+const { analyzeConsistency, diffFindings, RULES } = require('../src/consistency');
 
 const MIN_GROWTH = 1;
 const CONFIG_FILE = '.drycheckrc.json';
@@ -44,7 +44,9 @@ differently from the usual way of their group. Good code passes both.
 With a base branch (default: develop), the duplication part compares the current
 branch with base-branch and lists the functions the branch added or changed that
 closely match other code in the repo, whole functions or copied blocks. Lower
-scores are drier. The consistency part checks the current branch.
+scores are drier. The consistency part checks both sides and marks the findings
+that are new in code the branch added or changed, lists the findings the branch
+fixed, and lists the groups whose usual way the branch shifted.
 Reads JavaScript, TypeScript, Python, C# and Rust (C#, Python and Rust need Node 18+).
 
 With --all there is no comparison: it checks the whole codebase as it is now
@@ -93,9 +95,11 @@ the reason shown with each finding it suppresses.
 Exit code is 1 when the duplication is above --max-duplication, when the
 inconsistency is above --max-inconsistency, or when the branch scores worse
 than the base; 0 otherwise. Consistency changes the exit code only when
---max-inconsistency (or maxInconsistency in the config file) is set. With
---only, only that check decides. It is 2 when the check cannot run, like for a
-bad option, a bad config file or a missing branch.`;
+--max-inconsistency (or maxInconsistency in the config file) is set; then a
+branch also fails when it adds a finding that counts in code it added or
+changed. A finding that comes only from a shift of a usual way never fails a
+branch. With --only, only that check decides. It is 2 when the check cannot
+run, like for a bad option, a bad config file or a missing branch.`;
 
 /**
  * Reads the command line. Only the options it gives are set, so they can override the config file.
@@ -438,14 +442,16 @@ function inconsistencyText(check) {
 
 /**
  * The first line of a consistency finding: its rule, what differs, and the function and place, or the group for a
- * finding about a whole group.
+ * finding about a whole group. In a branch comparison it says when the finding is new on the branch, or comes only from
+ * a usual-way shift.
  * @param {object} finding
  * @returns {string}
  */
 function findingTitle(finding) {
   if (!finding.file) return `${finding.rule}: ${finding.group}`;
   const what = [...finding.missing, ...finding.extra, ...(finding.order.length ? [finding.order.join(' before ')] : [])].join(', ');
-  return `${finding.rule}${what ? ` ${what}` : ''}: ${finding.function} (${finding.file}:${finding.line})`;
+  const mark = finding.new ? '  (new on this branch)' : finding.shifted ? '  (from a usual-way shift)' : '';
+  return `${finding.rule}${what ? ` ${what}` : ''}: ${finding.function} (${finding.file}:${finding.line})${mark}`;
 }
 
 /**
@@ -467,6 +473,20 @@ function consistencyLines(check) {
   const out = [count ? `${check.deviating} of ${check.eligible} compared data flows differ from the usual way of their group (${count} finding${count === 1 ? '' : 's'}):` : 'No compared data flow differs from the usual way of its group.'];
   out.push(...findingLines(check.findings));
   if (check.review.length) out.push('', `${check.review.length} more for review, not counted in the percent:`, ...findingLines(check.review));
+  return out;
+}
+
+/**
+ * The branch part of the consistency report: how many findings that count are new in code the branch added or
+ * changed, the findings of the base the branch fixed, and the groups whose usual way the branch shifted.
+ * @param {ReturnType<typeof branchConsistency>} check
+ * @returns {string[]}
+ */
+function branchConsistencyLines(check) {
+  const { added, fixed, shifts } = check;
+  const out = ['', added ? `${added} finding${added === 1 ? '' : 's'} that count${added === 1 ? 's' : ''} ${added === 1 ? 'is' : 'are'} new in code this branch added or changed.` : 'No finding that counts is new in code this branch added or changed.'];
+  if (fixed.length) out.push('', `${fixed.length} finding${fixed.length === 1 ? '' : 's'} of the base ${fixed.length === 1 ? 'is' : 'are'} gone on this branch:`, ...fixed.map((finding, index) => `${index + 1}. ${findingTitle(finding)}`));
+  if (shifts.length) out.push('', `${shifts.length} group${shifts.length === 1 ? '' : 's'} changed ${shifts.length === 1 ? 'its' : 'their'} usual way on this branch (review only):`, ...shifts.flatMap((shift, index) => ['', `${index + 1}. usual way shifted: ${shift.group}`, ...shift.text.map((line) => `   ${line}`)]));
   return out;
 }
 
@@ -498,10 +518,11 @@ function formatReport(report) {
     out.push(`Score  ${refs.baseRef}: ${fixed(report.baseScore)}   this branch: ${fixed(report.branchScore)}   change: ${delta >= 0 ? '+' : ''}${fixed(delta)} (${verdict})`);
     out.push(`Duplication    ${refs.baseRef}: ${report.duplication.base.toFixed(2)}% of ${report.codeLines.base} code lines   this branch: ${report.duplication.branch.toFixed(2)}% of ${report.codeLines.branch}${limitText(report.options.maxDuplication, report.withinLimit)}`);
   }
-  if (report.consistency) out.push(`Inconsistency  this branch: ${inconsistencyText(report.consistency)}`);
+  const check = report.consistency;
+  if (check) out.push(`Inconsistency  ${refs.baseRef}: ${check.base.inconsistency.toFixed(2)}% of ${check.base.eligible} compared data flows   this branch: ${inconsistencyText(check)}`);
   out.push(...headlineNotes(report));
   if (result) out.push('', ...matchLines(report));
-  if (report.consistency) out.push('', ...consistencyLines(report.consistency));
+  if (check) out.push('', ...consistencyLines(check), ...branchConsistencyLines(check));
   return out.join('\n');
 }
 
@@ -582,11 +603,14 @@ function groupListLines(groups) {
 
 /**
  * The consistency check as JSON: the inconsistency percent with what it counts, the limit and whether it passed, the
- * groups with their usual ways, the findings that count, those for review only and those ignore comments suppress.
- * @param {ReturnType<typeof checkConsistency>} check
+ * groups with their usual ways, the findings that count, those for review only and those ignore comments suppress. A
+ * branch comparison adds the base's numbers, how many findings that count are new, the base findings the branch fixed
+ * and the usual-way shifts.
+ * @param {ReturnType<typeof checkConsistency>|ReturnType<typeof branchConsistency>} check
  * @returns {object}
  */
 function consistencyToJson(check) {
+  const { base } = check;
   return {
     inconsistency: check.inconsistency,
     eligible: check.eligible,
@@ -599,6 +623,12 @@ function consistencyToJson(check) {
     findings: check.findings,
     review: check.review,
     suppressed: check.suppressed,
+    ...(base ? {
+      base: { inconsistency: base.inconsistency, eligible: base.eligible, deviating: base.deviating, resolvedShare: base.resolvedShare, judgedGroups: base.judgedGroups },
+      added: check.added,
+      fixed: check.fixed,
+      shifts: check.shifts,
+    } : {}),
   };
 }
 
@@ -835,32 +865,53 @@ async function runFlows(options, info) {
 }
 
 /**
+ * The consistency check of a branch against its base, both read from the same parse as the duplication check: each
+ * side compared on its own, the branch findings marked new or coming from a usual-way shift, the base findings the
+ * branch fixed, and the shifts. With no limit it always passes; with one it fails when the branch is above it or adds a
+ * new gated finding in code it added or changed.
+ * @param {object[]} baseParts the consistency input of every file of the base
+ * @param {object[]} branchParts the consistency input of every file of the branch
+ * @param {(unit: object) => boolean} touched whether the branch added or changed a function
+ * @param {object} options
+ * @returns {ReturnType<typeof checkConsistency> & ReturnType<typeof diffFindings> & {base: object, added: number}}
+ */
+function branchConsistency(baseParts, branchParts, touched, options) {
+  const base = checkConsistency(baseParts, options);
+  const branch = checkConsistency(branchParts, options);
+  const spans = new Map(branchParts.flatMap((part) => part.functions).map((fn) => [fn.key, fn]));
+  const diff = diffFindings(base, branch, (hop) => spans.has(hop.key) && touched(spans.get(hop.key)));
+  const added = diff.findings.filter((finding) => finding.new).length;
+  return { ...branch, ...diff, base, added, passed: options.maxInconsistency === null || (branch.passed && !added) };
+}
+
+/**
  * Compares the current branch with the base: the duplication of both sides and the places the branch added or
- * changed that closely match other code, and the data flows of the branch that differ from the usual way of their
- * group; either alone with --only. The base side is only read for duplication.
+ * changed that closely match other code, and the consistency of both sides with the findings that are new in code the
+ * branch added or changed, those it fixed and the usual ways it shifted; either alone with --only.
  * @param {object} options
  * @returns {Promise<number>} exit code
  */
 async function runBranch(options) {
   const refs = resolveRefs(process.cwd(), options.base);
   const withDuplication = runs(options, 'duplication');
+  const withConsistency = runs(options, 'consistency');
   const intern = new Map();
-  const allBase = withDuplication ? treeFiles(refs.root, refs.mergeBase) : [];
+  const allBase = treeFiles(refs.root, refs.mergeBase);
   const keptBase = new Set(sourceFiles(allBase.map((entry) => entry.file), options.includeTests));
   const baseEntries = allBase.filter((entry) => keptBase.has(entry.file));
   const branchFiles = sourceFiles(workingFiles(refs.root), options.includeTests);
   await prepare([...baseEntries.map((entry) => entry.file), ...branchFiles]);
-  const blobs = withDuplication ? readBlobs(refs.root, baseEntries.map((entry) => entry.sha)) : null;
-  const baseInput = withDuplication ? fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern) : null;
+  const blobs = readBlobs(refs.root, baseEntries.map((entry) => entry.sha));
+  const baseInput = fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern, withConsistency);
 
-  const branchInput = workingUnits(refs.root, branchFiles, intern, runs(options, 'consistency'));
+  const branchInput = workingUnits(refs.root, branchFiles, intern, withConsistency);
   const report = { refs, options, counts: { files: branchInput.files } };
+  const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
+  const touched = touchedBy(ranges, untracked);
 
   if (withDuplication) {
     const baseResult = analyze(baseInput, options);
     const branchResult = analyze(branchInput, options);
-    const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
-    const touched = touchedBy(ranges, untracked);
     const percent = { base: duplication(baseResult.score, baseInput.lines), branch: duplication(branchResult.score, branchInput.lines) };
     Object.assign(report, {
       result: branchResult,
@@ -873,7 +924,7 @@ async function runBranch(options) {
     });
     Object.assign(report.counts, { functions: branchResult.units.length, touched: branchResult.units.filter(touched).length });
   }
-  if (runs(options, 'consistency')) report.consistency = checkConsistency(branchInput.flows, options);
+  if (withConsistency) report.consistency = branchConsistency(baseInput.flows, branchInput.flows, touched, options);
   const duplicationPassed = !withDuplication || (report.withinLimit && report.branchScore <= report.baseScore + 0.05);
   report.passed = duplicationPassed && (!report.consistency || report.consistency.passed);
   process.stdout.write(`${options.json ? JSON.stringify(toJson(report), null, 2) : formatReport(report)}\n`);

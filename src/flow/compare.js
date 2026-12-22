@@ -86,14 +86,15 @@ function skippedOps(flow, records) {
  * the data is handed to or comes back from.
  * @param {object} flow
  * @param {Map<string, object>} records
- * @returns {{index: number, key: string, function: string, file: string, line: number, entry: object|null}}
+ * @returns {{index: number, key: string, id: string, function: string, file: string, line: number,
+ *   entry: object|null}} id is the function's id of buildFlows, which holds across two versions of the code
  */
 function anchorOf(flow, records) {
   const found = flow.via.findIndex((hop) => records.has(hop.key) && records.get(hop.key).entry);
   const index = found >= 0 ? found : flow.outer;
   const hop = flow.via[index];
   const record = records.get(hop.key);
-  return { index, key: hop.key, function: hop.function, file: hop.file, line: hop.line, entry: record ? record.entry : null };
+  return { index, key: hop.key, id: record ? record.id : hop.key, function: hop.function, file: hop.file, line: hop.line, entry: record ? record.entry : null };
 }
 
 /**
@@ -453,10 +454,22 @@ function examplesText(examples) {
 }
 
 /**
+ * What tells one flow from another across two versions of the code, with no line numbers or counts: the language and
+ * key of its group, the data it carries and the id of the function it is compared at.
+ * @param {{key: string, language: string}} group
+ * @param {object} item
+ * @returns {string}
+ */
+function flowKey(group, item) {
+  return [group.language, group.key, item.flow.identity[0] || '', item.anchor.id].join(' | ');
+}
+
+/**
  * A finding with the facts every rule reports: the rule, its level and how certain it is, the group, where the flow is
  * compared, the data it carries and the boundary it enters by, the flow with its steps, what differs, the usual way
  * with its share and examples, whether an ignore comment suppresses it, with that comment's reason, and the
- * explanation as sentences.
+ * explanation as sentences. key tells the finding from others across two versions of the code: the rule, the flow's
+ * key and the operation, with no line numbers; flowKey is the flow's key alone.
  * @param {string} rule
  * @param {object} item
  * @param {object} group
@@ -480,7 +493,10 @@ function findingOf(rule, item, group, stats, detail, options) {
     ...detail.says,
     ...[examplesText(detail.examples)].filter(Boolean),
   ];
+  const own = flowKey(group, item);
   return {
+    key: [rule, own, detail.op || ''].join(' | '),
+    flowKey: own,
     rule,
     level,
     confidence: detail.certain ? 'certain' : 'heuristic',
@@ -488,7 +504,7 @@ function findingOf(rule, item, group, stats, detail, options) {
     language: group.language,
     ...placeOf(item),
     data: { identity: flow.identity[0] || null, boundary },
-    flow: { source: end(flow.source), ops: item.ops, sink: end(flow.sink), via: flow.via.map((hop) => ({ function: hop.function, file: hop.file, line: hop.line, ops: hop.ops })) },
+    flow: { source: end(flow.source), ops: item.ops, sink: end(flow.sink), via: flow.via.map((hop) => ({ key: hop.key, function: hop.function, file: hop.file, line: hop.line, ops: hop.ops })) },
     missing: detail.missing || [],
     extra: detail.extra || [],
     order: detail.order || [],
@@ -699,6 +715,7 @@ function splitConvention(group, stats, options) {
   const level = levelOf('split-convention', null, options);
   if (!stats.splits.length || level === 'off') return null;
   return {
+    key: ['split-convention', group.language, group.key].join(' | '),
     rule: 'split-convention',
     level: 'review',
     confidence: 'certain',
@@ -753,7 +770,9 @@ function groupSummary(group, stats, judged) {
  * @param {object[]} functions the functions of buildFlows
  * @param {object} options thresholds, rule levels, assumed steps and crossLanguage
  * @param {Map<string, string|null>} [ignoredData] identity keys of ignored record types, with each one's reason
- * @returns {{candidates: number, resolved: number, groups: object[], judged: object[], findings: object[]}}
+ * @returns {{candidates: number, resolved: number, groups: object[], judged: object[],
+ *   compared: {key: string, ops: string}[], findings: object[]}} compared holds each grouped flow that counts, by its
+ *   key with no line numbers, with its operations in order
  */
 function compareFlows(traced, functions, options, ignoredData = new Map()) {
   const records = new Map(functions.map((record) => [record.key, record]));
@@ -765,10 +784,12 @@ function compareFlows(traced, functions, options, ignoredData = new Map()) {
   const groups = [];
   const judged = [];
   const findings = [];
+  const compared = [];
   for (const group of withLeft(groupBy(items, (item) => kindOf(item.flow), options), left, (item) => kindOf(item.flow), options)) {
     const stats = statsOf(group, options);
     const isOn = isJudged(group, options);
     groups.push(groupSummary(group, stats, isOn));
+    compared.push(...group.items.map((item) => ({ key: flowKey(group, item), ops: item.ops.join('>') })));
     if (!isOn) continue;
     judged.push(group);
     findings.push(...missingSteps(group, stats, options), ...extraSteps(group, stats, options), ...stepOrders(group, stats, options), ...layerSkips(group, stats, options));
@@ -778,7 +799,7 @@ function compareFlows(traced, functions, options, ignoredData = new Map()) {
   const edges = edgeHandling(items, left, options);
   judged.push(...edges.groups);
   findings.push(...edges.findings);
-  return { candidates: candidates.length, resolved: resolved.length, groups, judged, findings: findings.filter(Boolean) };
+  return { candidates: candidates.length, resolved: resolved.length, groups, judged, compared, findings: findings.filter(Boolean) };
 }
 
 /**

@@ -260,7 +260,7 @@ module.exports = {
       const lines = text.stdout.split('\n');
       const at = lines.findIndex((line) => line.startsWith('Duplication    fixture: '));
       assert.ok(at > 0, text.stdout);
-      assert.strictEqual(lines[at + 1], 'Inconsistency  this branch: 21.43% of 14 compared data flows (100% of flows resolved)');
+      assert.strictEqual(lines[at + 1], 'Inconsistency  fixture: 21.43% of 14 compared data flows   this branch: 21.43% of 14 compared data flows (100% of flows resolved)');
       assert.ok(lines.includes('Nothing this branch added or changed closely matches other code.'));
       assert.ok(lines.includes('1. missing-step MAP: CustomersController.Get (Shop.Api/Controllers/CustomersController.cs:29)'), text.stdout);
       const { status, json } = runJson(dir, ['fixture', ...SMALL_ARGS, '--max-inconsistency', '10']);

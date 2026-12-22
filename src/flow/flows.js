@@ -1002,15 +1002,33 @@ function summaryOf(fn, flows, access) {
 }
 
 /**
+ * What tells a function from the others across two versions of the code, with no position or count in it, so adding
+ * a function above it does not change it: an entry function by its file and route, any other by its file and
+ * qualified name, followed by its parameter types when the file has more functions of that name and the function's
+ * parameters have written types, like C# overloads. Same-named functions with no written types, like two effect
+ * callbacks of one component, share an id.
+ * @param {{file: string, name: string, params: {type: string|null}[]}} fn
+ * @param {{verb: string|null, path: string}|undefined} entry
+ * @param {boolean} repeated whether the file has more functions of this name
+ * @returns {string}
+ */
+function stableId(fn, entry, repeated) {
+  if (entry) return `${fn.file}::${entry.verb || 'ANY'} ${entry.path}`;
+  const typed = repeated && fn.params.some((param) => param.type);
+  return `${fn.file}::${fn.name}${typed ? `(${fn.params.map((param) => param.type || '').join(', ')})` : ''}`;
+}
+
+/**
  * The flows of a codebase: its ports and port calls, its entry functions, for each function the flows inside it and
  * its summary, where a flow ends at a call to code of the codebase and another starts at its result, and the flows
  * traced across functions and files from where data enters to where it leaves, with how many of the calls that carry
  * data are linked. A function is ignored when an ignore comment leaves it out of the consistency check, or leaves out
  * the call that registers it as an entry; ignoredData holds the identity key of each record type an ignore comment
- * leaves out, with that comment's reason. Ignored code is still read, so data is followed through it.
+ * leaves out, with that comment's reason. Ignored code is still read, so data is followed through it. A function's id
+ * tells it from the others across two versions of the code, where its key holds a count of same-named functions.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
  * @param {FlowOptions} [options] what the configuration says about ports, boundaries and operations
- * @returns {{functions: {key: string, name: string, file: string, line: number, ignored: boolean,
+ * @returns {{functions: {key: string, id: string, name: string, file: string, line: number, ignored: boolean,
  *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, flows: LocalFlow[], summary: object}[],
  *   traced: import('./trace').TracedFlow[], resolution: import('./trace').Resolution, ports: Map<string, object>,
  *   portCalls: object[], ignoredData: Map<string, string|null>}}
@@ -1031,11 +1049,13 @@ function buildFlows(parts, options = {}) {
   };
   const accessing = new Set(calls.map((call) => call.key));
   const raw = new Map(functions.map((fn) => [fn.key, fn]));
+  const named = new Map();
+  for (const fn of functions) named.set(`${fn.file}\n${fn.name}`, (named.get(`${fn.file}\n${fn.name}`) || 0) + 1);
   const records = functions.map((fn) => {
     const flows = localFlows(fn, env);
     const entry = entries.get(fn.key);
     const left = fn.ignored ? { reason: fn.ignoreReason } : entry && entry.ignored;
-    return { key: fn.key, name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
+    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
   });
   const ignoredData = new Map(live.flatMap((part) => part.declarations).filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));
   const linkOf = (record, end) => {
