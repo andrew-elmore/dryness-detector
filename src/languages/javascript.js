@@ -42,6 +42,7 @@ const VOCAB = {
     'test', 'exec', 'match', 'flat', 'fill', 'at', 'apply', 'call', 'bind', 'toFixed', 'toISOString', 'getTime', 'text', 'append',
   ]),
   bareFields: false,
+  continuations: new Set(['then']),
 };
 const TESTS = { type: /\btypeof\b|\binstanceof\b|\bArray\.isArray\s*\(/, null: /[!=]==?\s*(null|undefined)\b|\b(null|undefined)\s*[!=]==?/, joins: ['||', '&&'] };
 const MODULE_SUFFIXES = ['', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '/index.js', '/index.jsx', '/index.ts', '/index.tsx'];
@@ -1033,7 +1034,18 @@ function siteOf(node) {
     if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) return { kind: 'write', target: left.getText(), start: node.right.pos, end: node.right.end };
   }
   if (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword && !isCallee(node) && !isAssigned(node)) return { kind: 'member', target: node.getText(), start: node.pos, end: node.end };
+  if (ts.isPropertyAccessExpression(node) && !isCallee(node) && !isAssigned(node) && isCallResult(node.expression)) return { kind: 'field', target: node.name.text, start: node.pos, end: node.end };
   return null;
+}
+
+/**
+ * Whether an expression is the result of a call, awaited or not, like http.get(url) in (await http.get(url)).data.
+ * @param {ts.Expression} node
+ * @returns {boolean}
+ */
+function isCallResult(node) {
+  const inner = unwrap(node);
+  return ts.isCallExpression(ts.isAwaitExpression(inner) ? unwrap(inner.expression) : inner);
 }
 
 /**

@@ -418,14 +418,16 @@ function percent(value) {
 
 /**
  * The consistency check of a set of files: their flows, built with the ports, store boundaries, entries and
- * operations the configuration names, compared with its thresholds, rule levels and assumed steps, and whether the
+ * operations the configuration names, compared with its thresholds, rule levels and assumed steps, with the
+ * duplication matches for drifted copies and the duplication groups the report lists for tags, and whether the
  * inconsistency is within the limit. With no limit it always passes.
  * @param {object[]} parts the consistency input of every file
  * @param {object} options
+ * @param {{matches: object[], groups?: object[]}} duplication the matches of analyze() and the groups the report lists
  * @returns {ReturnType<typeof analyzeConsistency> & {maxInconsistency: number|null, passed: boolean}}
  */
-function checkConsistency(parts, options) {
-  const result = analyzeConsistency({ flows: buildFlows(parts, options.consistency), options: options.consistency });
+function checkConsistency(parts, options, duplication) {
+  const result = analyzeConsistency({ flows: buildFlows(parts, options.consistency), matches: duplication.matches, duplicationGroups: duplication.groups || [], options: options.consistency });
   return { ...result, maxInconsistency: options.maxInconsistency, passed: withinLimit(result.inconsistency, options.maxInconsistency) };
 }
 
@@ -464,7 +466,8 @@ function findingLines(list) {
 }
 
 /**
- * The consistency part of the report: the findings that count, then those listed for review only.
+ * The consistency part of the report: the findings that count, then those listed for review only, then the notes it
+ * shares with the duplication report.
  * @param {ReturnType<typeof checkConsistency>} check
  * @returns {string[]}
  */
@@ -473,6 +476,7 @@ function consistencyLines(check) {
   const out = [count ? `${check.deviating} of ${check.eligible} compared data flows differ from the usual way of their group (${count} finding${count === 1 ? '' : 's'}):` : 'No compared data flow differs from the usual way of its group.'];
   out.push(...findingLines(check.findings));
   if (check.review.length) out.push('', `${check.review.length} more for review, not counted in the percent:`, ...findingLines(check.review));
+  out.push(...tagLines(check.tags));
   return out;
 }
 
@@ -527,7 +531,8 @@ function formatReport(report) {
 }
 
 /**
- * The duplication part of a branch report: the places the branch added or changed that closely match other code.
+ * The duplication part of a branch report: the places the branch added or changed that closely match other code, with
+ * a note on each pair the consistency check found to be a drifted copy.
  * @param {object} report
  * @returns {string[]}
  */
@@ -546,9 +551,23 @@ function matchLines(report) {
       if (match.block) out.push(`      copied block: ${percent(match.score)} of its lines line up with the other once names and values are ignored`);
       else out.push(`      structure ${percent(match.shape)}, data flow ${percent(match.flow)}, step order ${percent(match.steps)}`);
       if (match.shared.length) out.push(`      shared steps: ${describeSteps(match.shared)}`);
+      for (const finding of driftsOfPair(report.consistency, unit, other)) out.push(`      consistency: drifted copy, ${finding.function} ${[...finding.missing.map((op) => `leaves out ${op}`), ...finding.extra.map((op) => `does ${op}`)].join(', ')} where the other copy does not (${finding.group})`);
     }
   });
   return out;
+}
+
+/**
+ * The drifted-copy findings of a branch's consistency check about two functions the duplication part matched.
+ * @param {object|undefined} check the consistency part of the report, when it ran
+ * @param {object} unit
+ * @param {object} other
+ * @returns {object[]}
+ */
+function driftsOfPair(check, unit, other) {
+  if (!check) return [];
+  const at = (place, item) => place.file === item.file && place.line === item.startLine && place.function === item.name;
+  return [...check.findings, ...check.review].filter((finding) => finding.rule === 'drifted-copy' && [unit, other].every((item) => finding.related.duplication.functions.some((place) => at(place, item))));
 }
 
 /**
@@ -575,17 +594,19 @@ function formatWholeReport(report) {
   }
   if (report.consistency) out.push(`Inconsistency: ${inconsistencyText(report.consistency)}`);
   out.push(...headlineNotes(report));
-  if (result) out.push('', ...groupListLines(report.groups));
+  if (result) out.push('', ...groupListLines(report.groups, report.consistency ? report.consistency.tags : []));
   if (report.consistency) out.push('', ...consistencyLines(report.consistency));
   return out.join('\n');
 }
 
 /**
- * The duplication part of a whole-codebase report: every group of near-duplicate functions, biggest savings first.
+ * The duplication part of a whole-codebase report: every group of near-duplicate functions, biggest savings first,
+ * each with the tags that tie it to the consistency check.
  * @param {object[]} groups
+ * @param {object[]} tags
  * @returns {string[]}
  */
-function groupListLines(groups) {
+function groupListLines(groups, tags) {
   if (!groups.length) return ['Nothing closely matches anything else.'];
   const out = [`${groups.length} group${groups.length === 1 ? '' : 's'} of near-duplicate functions, biggest savings first:`];
   groups.forEach((group, index) => {
@@ -597,13 +618,26 @@ function groupListLines(groups) {
       out.push(`   ${unit.file}:${unit.startLine}  ${unit.name}  (${unit.lines} lines, ${note})`);
     });
     if (group.shared.length) out.push(`   shared steps: ${describeSteps(group.shared)}`);
+    for (const tag of tags.filter((item) => item.duplicationGroup === index + 1)) out.push(`   consistency: ${tag.text}`);
   });
   return out;
 }
 
 /**
+ * The tags of the consistency part of the report: each duplication group the consistency check ties to, with what it
+ * says; nothing when there is none.
+ * @param {object[]} tags
+ * @returns {string[]}
+ */
+function tagLines(tags) {
+  if (!tags.length) return [];
+  return ['', `${tags.length} note${tags.length === 1 ? '' : 's'} shared with the duplication report:`, ...tags.map((tag) => `   duplication group ${tag.duplicationGroup}: ${tag.text}`)];
+}
+
+/**
  * The consistency check as JSON: the inconsistency percent with what it counts, the limit and whether it passed, the
- * groups with their usual ways, the findings that count, those for review only and those ignore comments suppress. A
+ * groups with their usual ways, the findings that count, those for review only and those ignore comments suppress,
+ * and the tags that tie duplication groups to the consistency check. A
  * branch comparison adds the base's numbers, how many findings that count are new, the base findings the branch fixed
  * and the usual-way shifts.
  * @param {ReturnType<typeof checkConsistency>|ReturnType<typeof branchConsistency>} check
@@ -623,6 +657,7 @@ function consistencyToJson(check) {
     findings: check.findings,
     review: check.review,
     suppressed: check.suppressed,
+    tags: check.tags,
     ...(base ? {
       base: { inconsistency: base.inconsistency, eligible: base.eligible, deviating: base.deviating, resolvedShare: base.resolvedShare, judgedGroups: base.judgedGroups },
       added: check.added,
@@ -691,7 +726,8 @@ function workingUnits(root, files, intern, consistency = false) {
 
 /**
  * Checks the whole codebase: scores it and lists every group of near-duplicates, and compares its data flows and
- * lists those that differ from the usual way of their group; either alone with --only.
+ * lists those that differ from the usual way of their group; either alone with --only. The consistency check reads the
+ * near-duplicate matches and groups either way, so it gives the same result with or without --only.
  * @param {object} options
  * @param {{root: string, branch: string}} info
  * @returns {Promise<number>} exit code
@@ -701,16 +737,16 @@ async function runWhole(options, info) {
   await prepare(files);
   const input = workingUnits(info.root, files, new Map(), runs(options, 'consistency'));
   const report = { info, options, counts: { files: input.files } };
+  const result = analyze(input, options);
+  const groups = result.groups
+    .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
+    .sort((x, y) => y.cost - x.cost);
   if (runs(options, 'duplication')) {
-    const result = analyze(input, options);
-    const groups = result.groups
-      .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
-      .sort((x, y) => y.cost - x.cost);
     const percent = duplication(result.score, input.lines);
     Object.assign(report, { result, groups, codeLines: input.lines, duplication: percent, withinLimit: withinLimit(percent, options.maxDuplication) });
     report.counts.functions = result.units.length;
   }
-  if (runs(options, 'consistency')) report.consistency = checkConsistency(input.flows, options);
+  if (runs(options, 'consistency')) report.consistency = checkConsistency(input.flows, options, { matches: result.matches, groups });
   report.passed = (!report.result || report.withinLimit) && (!report.consistency || report.consistency.passed);
   process.stdout.write(`${options.json ? JSON.stringify(wholeToJson(report), null, 2) : formatWholeReport(report)}\n`);
   return report.passed ? 0 : 1;
@@ -750,6 +786,7 @@ function toJson(report) {
           alreadyAlikeOnBase: match.grewBy !== null,
           grewBy: match.grewBy,
           sharedSteps: match.shared,
+          ...(report.consistency ? { driftedCopies: driftsOfPair(report.consistency, item.unit, match.other).map((finding) => ({ rule: finding.rule, function: finding.function, file: finding.file, line: finding.line, group: finding.group, missing: finding.missing, extra: finding.extra })) } : {}),
         })),
       })),
     } : {}),
@@ -873,11 +910,12 @@ async function runFlows(options, info) {
  * @param {object[]} branchParts the consistency input of every file of the branch
  * @param {(unit: object) => boolean} touched whether the branch added or changed a function
  * @param {object} options
+ * @param {{base: object[], branch: object[]}} matches the matches of analyze() on each side, for drifted copies
  * @returns {ReturnType<typeof checkConsistency> & ReturnType<typeof diffFindings> & {base: object, added: number}}
  */
-function branchConsistency(baseParts, branchParts, touched, options) {
-  const base = checkConsistency(baseParts, options);
-  const branch = checkConsistency(branchParts, options);
+function branchConsistency(baseParts, branchParts, touched, options, matches) {
+  const base = checkConsistency(baseParts, options, { matches: matches.base });
+  const branch = checkConsistency(branchParts, options, { matches: matches.branch });
   const spans = new Map(branchParts.flatMap((part) => part.functions).map((fn) => [fn.key, fn]));
   const diff = diffFindings(base, branch, (hop) => spans.has(hop.key) && touched(spans.get(hop.key)));
   const added = diff.findings.filter((finding) => finding.new).length;
@@ -908,10 +946,10 @@ async function runBranch(options) {
   const report = { refs, options, counts: { files: branchInput.files } };
   const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
   const touched = touchedBy(ranges, untracked);
+  const baseResult = analyze(baseInput, options);
+  const branchResult = analyze(branchInput, options);
 
   if (withDuplication) {
-    const baseResult = analyze(baseInput, options);
-    const branchResult = analyze(branchInput, options);
     const percent = { base: duplication(baseResult.score, baseInput.lines), branch: duplication(branchResult.score, branchInput.lines) };
     Object.assign(report, {
       result: branchResult,
@@ -924,7 +962,7 @@ async function runBranch(options) {
     });
     Object.assign(report.counts, { functions: branchResult.units.length, touched: branchResult.units.filter(touched).length });
   }
-  if (withConsistency) report.consistency = branchConsistency(baseInput.flows, branchInput.flows, touched, options);
+  if (withConsistency) report.consistency = branchConsistency(baseInput.flows, branchInput.flows, touched, options, { base: baseResult.matches, branch: branchResult.matches });
   const duplicationPassed = !withDuplication || (report.withinLimit && report.branchScore <= report.baseScore + 0.05);
   report.passed = duplicationPassed && (!report.consistency || report.consistency.passed);
   process.stdout.write(`${options.json ? JSON.stringify(toJson(report), null, 2) : formatReport(report)}\n`);

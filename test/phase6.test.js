@@ -193,7 +193,7 @@ module.exports = {
       assert.ok(limited.stdout.includes('\nInconsistency: 21.43% of 14 compared data flows (100% of flows resolved)   limit: 20% (failed)\n'), limited.stdout);
       assert.ok(/\nDuplication: {3}\d+\.\d\d% of \d+ code lines {3}limit: 50% \(passed\)\n/.test(limited.stdout), limited.stdout);
       const none = run(dir, ['--all', '--min-group', '50']);
-      assert.ok(none.stdout.includes('\nInconsistency: 0.00% of 0 compared data flows (100% of flows resolved; no group of flows is large enough to judge)\n'), none.stdout);
+      assert.ok(none.stdout.includes('\nInconsistency: 0.00% of 2 compared data flows (100% of flows resolved; no group of flows is large enough to judge)\n'), none.stdout);
       assert.ok(none.stdout.includes('\nNo compared data flow differs from the usual way of its group.'), none.stdout);
     });
   },
@@ -202,7 +202,7 @@ module.exports = {
     withRepo('cs', undefined, (dir) => {
       const both = runJson(dir, ['--all', ...SMALL_ARGS]).json;
       const { consistency } = both;
-      assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed']);
+      assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed', 'tags']);
       assert.deepStrictEqual([consistency.inconsistency, consistency.eligible, consistency.deviating, consistency.resolvedShare, consistency.maxInconsistency, consistency.passed], [21.43, 14, 3, 1, null, true]);
       assert.deepStrictEqual(consistency.findings.map((finding) => `${finding.rule} ${finding.function}`), ['missing-step CustomersController.Get', 'missing-step InvoicesController.Create', 'edge-handling OrdersController.Delete']);
       const finding = consistency.findings[0];
@@ -240,7 +240,7 @@ module.exports = {
       assert.strictEqual(run(dir, ['--all']).status, 1, 'the limit and thresholds come from the config file');
       assert.strictEqual(run(dir, ['--all', '--max-inconsistency', '25']).status, 0, 'the command line overrides the config limit');
       const json = runJson(dir, ['--all', '--min-group', '50']).json;
-      assert.deepStrictEqual([json.consistency.eligible, json.consistency.judgedGroups, json.passed], [0, 0, true], 'the command line overrides one consistency key and keeps the others');
+      assert.deepStrictEqual([json.consistency.eligible, json.consistency.judgedGroups, json.passed], [2, 0, true], 'the command line overrides one consistency key and keeps the others; only the drifted-copy pair OrdersController.Get and SuppliersController.Get is compared');
     });
   },
 
@@ -248,7 +248,7 @@ module.exports = {
     withRepo('cs', { consistency: { minGroup: 3, usualShare: 0.6, rules: { 'edge-handling': 'off', 'missing-step:MAP': 'review' } } }, (dir) => {
       const { json } = runJson(dir, ['--all', '--max-inconsistency', '0']);
       assert.deepStrictEqual(json.consistency.findings, []);
-      assert.deepStrictEqual(json.consistency.review.map((finding) => `${finding.rule} ${finding.missing.join()} ${finding.function}`), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create']);
+      assert.deepStrictEqual(json.consistency.review.map((finding) => `${finding.rule} ${finding.missing.join()} ${finding.function}`), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'field-vocabulary  Invoice']);
       assert.deepStrictEqual([json.consistency.inconsistency, json.passed], [0, true]);
     });
   },

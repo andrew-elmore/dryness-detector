@@ -12,10 +12,11 @@ const MAX_FANOUT = 4;
  * @property {'one'|'many'|null} cardinality
  * @property {string[]} identity
  * @property {{function: string, key: string, file: string, line: number, ops: string[], conditions?: object[],
- *   literals?: object[]}[]} via each function the data passes through, in order, with its key, the line it enters at
- *   and the operations done there, those done only under a test of a parameter ({op, param, truthy}), and the true,
- *   false and null literal arguments of the call the data leaves it by; a function the data comes back to after a
- *   call is listed again
+ *   literals?: object[], returns?: true, awaited?: true, unwrapped?: true}[]} via each function the data passes
+ *   through, in order, with its key, the line it enters at and the operations done there, those done only under a test
+ *   of a parameter ({op, param, truthy}), the true, false and null literal arguments of the call the data leaves it
+ *   by, whether it leaves as the returned value, and whether the call whose result it starts at is awaited or
+ *   unwrapped by a field read; a function the data comes back to after a call is listed again
  * @property {number} outer the index in via of the first step in the function that calls the others, like a job that
  *   gets rows from a shared reader and hands them to a shared sender
  * @property {boolean} resolved false when the data passes into a call whose function cannot be told, the path is cut
@@ -37,14 +38,15 @@ const MAX_FANOUT = 4;
  */
 
 /**
- * The step of a path through one local flow.
+ * The step of a path through one local flow, marked awaited when the call whose result the flow starts at is awaited,
+ * and unwrapped when the flow goes on as a field read from that result.
  * @param {object} record a function of buildFlows
  * @param {object} flow one of its local flows
  * @returns {{key: string, function: string, file: string, line: number, ops: object[], literals?: object[], returns:
- *   boolean}}
+ *   boolean, awaited?: true, unwrapped?: true}}
  */
 function hopOf(record, flow) {
-  return { key: record.key, function: record.name, file: record.file, line: flow.source.line, ops: flow.ops, literals: flow.sink.literals, returns: flow.sink.kind === 'return' };
+  return { key: record.key, function: record.name, file: record.file, line: flow.source.line, ops: flow.ops, literals: flow.sink.literals, returns: flow.sink.kind === 'return', ...(flow.source.awaited ? { awaited: true } : {}), ...(flow.unwrapped ? { unwrapped: true } : {}) };
 }
 
 /**
@@ -327,8 +329,9 @@ function collapsed(ops) {
 
 /**
  * One step of a path as a traced flow reports it: the function, its key, file and line, the operations done there,
- * those of them done only under a test of a parameter, and the true, false and null literals the call it leaves by is
- * given.
+ * those of them done only under a test of a parameter, the true, false and null literals the call it leaves by is
+ * given, whether the data leaves it as its returned value, and whether the call whose result the step starts at is
+ * awaited or unwrapped by a field read.
  * @param {object} hop
  * @returns {object}
  */
@@ -342,6 +345,9 @@ function viaHop(hop) {
     ops: hop.ops.map((item) => item.op),
     ...(conditions.length ? { conditions } : {}),
     ...(hop.literals ? { literals: hop.literals } : {}),
+    ...(hop.returns ? { returns: true } : {}),
+    ...(hop.awaited ? { awaited: true } : {}),
+    ...(hop.unwrapped ? { unwrapped: true } : {}),
   };
 }
 

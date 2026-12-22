@@ -242,6 +242,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   by its name
  * @property {boolean} bareFields whether a method reads and writes the fields of its class by their bare names, like
  *   _orders in C#, so a name it does not declare can be a field
+ * @property {Set<string>} continuations method names of the language's built-in async values that hand what the work
+ *   gave back to the function they are given, like then on a JavaScript promise
  */
 
 /**
@@ -299,6 +301,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * - throw: the value thrown or raised
  * - write: the value assigned to a field, member or element; target is the left side as written, like this.orders
  * - member: a read of a member through this or self, like this.orders or self.pending; target is the read as written
+ * - field: a field read from the result of a call, awaited or not, like .data in (await http.get(url)).data; target is
+ *   the field's name
  * - crash: a value asserted to be present, like order! in TypeScript or C#
  * - propagate: a value whose error is handed to the caller, like the call before ? in Rust
  * - swallow: a value whose result is dropped on purpose, like the value of `let _ = ...` in Rust

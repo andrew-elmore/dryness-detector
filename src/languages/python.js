@@ -55,6 +55,7 @@ const VOCAB = {
     'count', 'index', 'find', 'reverse', 'add', 'discard', 'union', 'intersection', 'title', 'isdigit',
   ]),
   bareFields: false,
+  continuations: new Set(),
 };
 const TESTS = { type: /\bisinstance\s*\(|\bissubclass\s*\(|\btype\s*\(/, null: /\bis\s+(not\s+)?None\b|[!=]=\s*None\b/, joins: ['or', 'and'] };
 const RECEIVERS = new Set(['self', 'cls']);
@@ -742,6 +743,17 @@ function comprehensionMaps(node) {
 }
 
 /**
+ * Whether an expression is the result of a call, awaited or not, like client.get(url) in (await client.get(url)).text.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isCallResult(node) {
+  let inner = node;
+  while (inner && ['parenthesized_expression', 'await'].includes(inner.type)) inner = inner.namedNodes.find((item) => item.type !== 'comment');
+  return Boolean(inner) && inner.type === 'call';
+}
+
+/**
  * The site a node is, if the syntax alone shows what is done to a value there.
  * @param {object} node
  * @returns {import('../core').FlowSite|null}
@@ -772,7 +784,9 @@ function siteOf(node) {
       const object = node.get('object');
       const called = parent && parent.type === 'call' && child.field === 'function';
       const assigned = parent && ['assignment', 'augmented_assignment'].includes(parent.type) && child.field === 'left';
-      return object && object.type === 'identifier' && RECEIVERS.has(object.text) && !called && !assigned ? { kind: 'member', target: node.text, start: node.start, end: node.end } : null;
+      const name = node.get('attribute');
+      if (object && object.type === 'identifier' && RECEIVERS.has(object.text) && !called && !assigned) return { kind: 'member', target: node.text, start: node.start, end: node.end };
+      return object && name && isCallResult(object) && !called && !assigned ? { kind: 'field', target: name.text, start: node.start, end: node.end } : null;
     }
     default:
       if (COMPREHENSIONS.has(node.type)) return { kind: 'comprehension', start: node.start, end: node.end, filter: node.namedNodes.some((item) => item.type === 'if_clause'), map: comprehensionMaps(node) };

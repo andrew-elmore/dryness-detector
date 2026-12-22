@@ -69,6 +69,7 @@ const VOCAB = {
     'Trim', 'Replace', 'StartsWith', 'EndsWith', 'Substring', 'ToLower', 'ToUpper', 'GetValueOrDefault',
   ]),
   bareFields: true,
+  continuations: new Set(),
 };
 const TESTS = {
   type: /\bis\s+(?!(not\s+)?null\b)(not\s+)?[A-Za-z_]\w*|\btypeof\s*\(|\.GetType\s*\(/,
@@ -795,7 +796,8 @@ function callFactOf(node, unwrap, reader = null) {
 }
 
 /**
- * The site a node is, if the syntax alone shows what is done to a value there.
+ * The site a node is, if the syntax alone shows what is done to a value there. Task.Result waits for a call rather
+ * than reading data from what it gives back, so it is no field site.
  * @param {object} node
  * @param {Function} unwrap
  * @returns {import('../core').FlowSite|null}
@@ -824,10 +826,23 @@ function siteOf(node, unwrap) {
       const object = node.get('expression');
       const called = parent && parent.type === 'invocation_expression' && child.field === 'function';
       const assigned = parent && parent.type === 'assignment_expression' && child.field === 'left';
-      return object && object.type === 'this' && !called && !assigned ? { kind: 'member', target: node.text, start: node.start, end: node.end } : null;
+      const name = node.get('name');
+      if (object && object.type === 'this' && !called && !assigned) return { kind: 'member', target: node.text, start: node.start, end: node.end };
+      return object && name && name.text !== 'Result' && isCallResult(object) && !called && !assigned ? { kind: 'field', target: name.text, start: node.start, end: node.end } : null;
     }
     default: return null;
   }
+}
+
+/**
+ * Whether an expression is the result of a call, awaited or not, like GetAsync(url) in (await _http.GetAsync(url)).Content.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isCallResult(node) {
+  let inner = node;
+  while (inner && ['parenthesized_expression', 'await_expression'].includes(inner.type)) inner = inner.namedNodes.find((item) => item.type !== 'comment');
+  return Boolean(inner) && inner.type === 'invocation_expression';
 }
 
 /**

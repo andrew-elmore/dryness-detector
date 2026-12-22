@@ -147,7 +147,7 @@ module.exports = {
     withBranch({}, false, (dir) => {
       const { status, json } = runJson(dir, ['fixture', ...SMALL_ARGS, '--max-inconsistency', '25']);
       const { consistency } = json;
-      assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed', 'base', 'added', 'fixed', 'shifts']);
+      assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed', 'tags', 'base', 'added', 'fixed', 'shifts']);
       assert.deepStrictEqual(consistency.base, { inconsistency: 21.43, eligible: 14, deviating: 3, resolvedShare: 1, judgedGroups: consistency.judgedGroups });
       assert.deepStrictEqual([status, consistency.inconsistency, consistency.added, consistency.fixed, consistency.shifts, consistency.passed], [0, 21.43, 0, [], [], true]);
       assert.deepStrictEqual(short(consistency.findings), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'edge-handling SWALLOW OrdersController.Delete']);
@@ -283,7 +283,7 @@ module.exports = {
       const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
       const { consistency } = json;
       const effects = [...consistency.findings, ...consistency.review].filter((finding) => finding.file === 'client/src/pages/OrderHistory.jsx');
-      assert.deepStrictEqual(effects.map((finding) => `${finding.rule} ${finding.new}`), ['missing-step false', 'layer-skip false', 'missing-step false']);
+      assert.deepStrictEqual(effects.map((finding) => `${finding.rule} ${finding.new}`), ['missing-step false', 'layer-skip false', 'missing-step false', 'edge-handling false', 'edge-handling false']);
       assert.ok(effects.every((finding) => finding.key.includes('client/src/pages/OrderHistory.jsx::OrderHistory > (callback to useEffect) |')), JSON.stringify(effects.map((finding) => finding.key)));
       assert.deepStrictEqual([status, consistency.added, consistency.fixed, consistency.shifts], [0, 0, [], []]);
     }, 'js');

@@ -66,6 +66,7 @@ const VOCAB = {
     'entry', 'or_insert', 'starts_with', 'ends_with', 'to_lowercase', 'to_uppercase', 'replace', 'eq', 'cmp', 'fmt',
   ]),
   bareFields: false,
+  continuations: new Set(),
 };
 const TESTS = { type: /(?!)/, null: /\.is_none\s*\(\s*\)|\.is_some\s*\(\s*\)|\bNone\b|\bSome\s*\(/, joins: ['||', '&&'] };
 
@@ -1004,10 +1005,24 @@ function siteOf(node) {
       const value = node.get('value');
       const called = Boolean(methodCallOf(node));
       const assigned = parent && ['assignment_expression', 'compound_assignment_expr'].includes(parent.type) && child.field === 'left';
-      return value && value.type === 'self' && !called && !assigned ? { kind: 'member', target: node.text, start: node.start, end: node.end } : null;
+      const name = node.get('field');
+      if (value && value.type === 'self' && !called && !assigned) return { kind: 'member', target: node.text, start: node.start, end: node.end };
+      return value && name && isCallResult(value) && !called && !assigned ? { kind: 'field', target: name.text, start: node.start, end: node.end } : null;
     }
     default: return null;
   }
+}
+
+/**
+ * Whether an expression is the result of a call, awaited, passed on with ? or not, like fetch_one(&pool) in
+ * query.fetch_one(&pool).await?.id.
+ * @param {object} node
+ * @returns {boolean}
+ */
+function isCallResult(node) {
+  let inner = node;
+  while (inner && ['parenthesized_expression', 'await_expression', 'try_expression'].includes(inner.type)) inner = inner.namedNodes.find((item) => !item.type.endsWith('comment'));
+  return Boolean(inner) && inner.type === 'call_expression';
 }
 
 /**

@@ -14,6 +14,7 @@ const VALIDATE_FAMILY = new Set(['VALIDATE', 'NULL_GUARD', 'TYPE_CHECK']);
 const CONTAINERS = new Set(['write', 'ui', 'throw']);
 const PLACEHOLDERS = /\{(\w+)[^}]*\}|<(?:\w+:)?(\w+)>|:(\w+)/g;
 const FLAG_LITERALS = new Set(['bool', 'null']);
+const UNWRAP = 'UNWRAP';
 
 /**
  * One local flow: a value followed inside one function from where it enters to where it leaves, with what is done to
@@ -25,18 +26,22 @@ const FLAG_LITERALS = new Set(['bool', 'null']);
  * @property {string} function the function's qualified name
  * @property {string} file
  * @property {{kind: string, line: number, part?: string|null, param?: number, field?: string, port?: string,
- *   sql?: boolean, callee?: string, site?: string, holder?: string, certain: boolean}} source field is the name a
- *   destructured parameter binds; sql is true for a port call whose chain carries SQL text; site is where the call a
- *   callee source is the result of is, as pos:end
+ *   sql?: boolean, awaited?: boolean, callee?: string, site?: string, holder?: string, certain: boolean}} source field
+ *   is the name a destructured parameter binds; sql is true for a port call whose chain carries SQL text, awaited for
+ *   a port or callee call whose chain is awaited; site is where the call a callee source is the result of is, as pos:end
  * @property {{op: string, confidence: string, by?: string, conditionalOnParam?: number, conditionTruthy?: boolean}[]}
  *   ops in the order they are done, repeats collapsed; conditionTruthy tells whether an op done under a test of a
  *   parameter is done when that parameter is truthy or when it is falsy
  * @property {{kind: string, line: number, port?: string, sql?: boolean, callee?: string, argIndex?: number,
  *   keyword?: string, site?: string, literals?: object[], tag?: string, prop?: string|null, holder?: string,
- *   certain: boolean}} sink keyword is the name an argument is passed by; site is where the call a call sink hands the
- *   value to is, as pos:end; literals are the true, false and null literal arguments of that call
+ *   fields?: string[], certain: boolean}} sink keyword is the name an argument is passed by; site is where the call a
+ *   call sink hands the value to is, as pos:end; literals are the true, false and null literal arguments of that call;
+ *   fields are the field names of the value a response, a returned value or a port write is handed, when the code
+ *   shows them
  * @property {'one'|'many'|null} cardinality how many records the source holds
  * @property {string[]} identity the strong identity keys the source names, like store:orders or type:Order
+ * @property {boolean} [unwrapped] whether the value goes on as a field read from the result of the call the source is,
+ *   like res.data from `const res = await http.get(url)`
  */
 
 /**
@@ -129,6 +134,20 @@ function configuredEntry(fn, configured) {
 }
 
 /**
+ * The plain names the call a function written in place is passed to is also given, like requireAuth in
+ * router.post('/orders', requireAuth, async (req, res) => ...).
+ * @param {object} fn
+ * @param {object} part the consistency input of the function's file
+ * @returns {string[]}
+ */
+function registrationMarks(fn, part) {
+  const at = fn.facts.registration;
+  if (!at) return [];
+  const host = [...part.calls, ...part.functions.flatMap((other) => other.calls)].find((fact) => fact.call.pos === at.pos && fact.call.end === at.end);
+  return host ? host.args.filter((arg) => arg.ref).map((arg) => arg.ref) : [];
+}
+
+/**
  * The entry functions of the codebase, those a string binds to a route, with their route and the parameter names the
  * route binds: a function whose decorators or attributes carry a route, one passed with a route literal to the call
  * that registers it, and one a registration elsewhere names, like get(list_orders) in .route("/orders", ...). A
@@ -137,8 +156,9 @@ function configuredEntry(fn, configured) {
  * @param {object[]} parts
  * @param {import('./ports').PortContext} context
  * @param {string[]} configured entry globs from the configuration
- * @returns {Map<string, {verb: string|null, path: string, names: string[], ignored?: {reason: string|null}}>} by
- *   function key
+ * @returns {Map<string, {verb: string|null, path: string, names: string[], marks?: string[],
+ *   ignored?: {reason: string|null}}>} by function key; marks are the other plain names the registering call is given,
+ *   like requireAuth in app.post('/orders', requireAuth, create)
  */
 function entryRoutes(parts, context, configured) {
   const entries = new Map();
@@ -148,7 +168,7 @@ function entryRoutes(parts, context, configured) {
     for (const fn of part.functions) {
       const route = routeOf(fn, part.declarations) || configuredEntry(fn, configured);
       const written = [...fn.attachments.flatMap((text) => attachmentCalls(text).map((call) => call.literal)), ...(fn.facts.registration ? fn.facts.registration.literals.map((literal) => literal.value) : [])];
-      if (route) entries.set(fn.key, { ...route, names: placeholderNames(written) });
+      if (route) entries.set(fn.key, { ...route, names: placeholderNames(written), marks: registrationMarks(fn, part) });
     }
   }
   for (const part of parts) {
@@ -159,9 +179,10 @@ function entryRoutes(parts, context, configured) {
     for (const { item, calls, at } of found) {
       const host = calls.find((fact) => fact.call.pos === item.at.pos && fact.call.end === item.at.end);
       const names = placeholderNames(host ? host.call.literals.map((literal) => literal.value) : []);
+      const marks = host ? host.args.filter((arg) => arg.ref && arg.ref !== item.target).map((arg) => arg.ref) : [];
       const range = part.ignoredRanges.find((covered) => covered.start < item.at.end && item.at.end <= covered.end);
       const ignored = range ? { ignored: { reason: range.reason } } : {};
-      for (const fn of registered(item.target, at, part.file, context, byName)) if (!entries.has(fn.key)) entries.set(fn.key, { verb: item.verb, path: item.path, names, ...ignored });
+      for (const fn of registered(item.target, at, part.file, context, byName)) if (!entries.has(fn.key)) entries.set(fn.key, { verb: item.verb, path: item.path, names, marks, ...ignored });
     }
   }
   return entries;
@@ -430,6 +451,65 @@ function sqlMark(port) {
 }
 
 /**
+ * The mark a source at a port call gets when the call's chain is awaited: awaited true, or nothing.
+ * @param {import('./ports').PortCall} port
+ * @returns {{awaited?: true}}
+ */
+function awaitMark(port) {
+  return port.evidence.includes('awaited') ? { awaited: true } : {};
+}
+
+/**
+ * The mark the result of a call to code of the codebase gets when it is awaited where it is made, on the call itself
+ * or on a call chained after it: awaited true, or nothing.
+ * @param {object} scope
+ * @param {import('../core').CallFact} fact
+ * @returns {{awaited?: true}}
+ */
+function awaitedResult(scope, fact) {
+  const end = chainEnd(scope, fact);
+  for (let step = fact; ; step = scope.calls.get(placeKey(step.into))) {
+    if (step.call.awaited) return { awaited: true };
+    if (step === end) return {};
+  }
+}
+
+/**
+ * The field names a value written somewhere shows, and whether a literal shows them: those of the literal object,
+ * dictionary, initializer or struct expression it is, or of the one the local variable it is set from holds, or else
+ * of the record the codebase declares for its type or the variable's; null when it shows none.
+ * @param {object} scope
+ * @param {{shape?: import('../core').LiteralShape, type?: string, ref?: string, pos: number}} value
+ * @returns {{fields: string[], literal: boolean}|null}
+ */
+function valueFields(scope, value) {
+  if (value.shape && value.shape.fields.length) return { fields: value.shape.fields, literal: true };
+  const use = scope.uses.find((item) => item.pos === value.pos && item.def);
+  const def = use ? use.def : null;
+  if (def && def.shape && def.shape.fields.length) return { fields: def.shape.fields, literal: true };
+  const read = typeName(value.type || (def && def.type) || null, scope.vocab);
+  const declared = read && read.name ? scope.env.context.declarations.get(read.name) : null;
+  return declared && declared[0].fields.length ? { fields: declared[0].fields.map((field) => field.name), literal: false } : null;
+}
+
+/**
+ * The fields of the value a sink is handed, read from the outermost value written from start to end that shows them:
+ * the returned value itself, or an argument written there, like the anonymous object in Ok(new { o.Id, o.Total });
+ * literal is set when a literal object shows them rather than a declared type.
+ * @param {object} scope
+ * @param {number} start
+ * @param {number} end
+ * @returns {{fields?: string[], literal?: true}}
+ */
+function sinkFields(scope, start, end) {
+  const { fn } = scope;
+  const returned = fn.facts.returns.filter((item) => item.pos === start && item.end === end).map((item) => ({ ...item, size: item.end - item.pos }));
+  const args = fn.calls.flatMap((fact) => fact.args).filter((arg) => arg.span && start <= arg.span[0] && arg.span[1] <= end).map((arg) => ({ ...arg, pos: arg.span[0], size: arg.span[1] - arg.span[0] }));
+  const found = [...returned, ...args].sort((a, b) => b.size - a.size).map((value) => valueFields(scope, value)).find(Boolean);
+  return found ? { fields: [...new Set(found.fields)], ...(found.literal ? { literal: true } : {}) } : {};
+}
+
+/**
  * Records that a value reaches a sink.
  * @param {object} run the walk of one source
  * @param {import('./taxonomy').Op[]} ops
@@ -502,7 +582,9 @@ function onlyTested(scope, use, container) {
 
 /**
  * Follows one use of a variable to the place it goes to. A use of a variable bound from a field of a value, by
- * destructuring or tuple unpacking, counts as a field read, like name in `const { name } = req.body`.
+ * destructuring or tuple unpacking, counts as a field read, like name in `const { name } = req.body`. A field read of
+ * a name the source's call result is bound to unwraps that result, like res.data, and marks the way it goes on with an
+ * UNWRAP entry that localFlows takes out of the operations.
  * @param {object} scope
  * @param {object} run
  * @param {object} use
@@ -513,11 +595,15 @@ function followUse(scope, run, use, ops, picked = false) {
   const fieldRead = picked || use.what === 'read-field' || use.what === 'index-into';
   const direct = use.call ? scope.calls.get(placeKey(use.call)) : null;
   const container = direct ? callContainer(direct, use.call.argIndex) : containerAt(scope, use.pos, use.pos + 1, null);
-  if (container && !onlyTested(scope, use, container)) step(scope, run, container, [...ops, ...passOps(scope, use.pos, use.pos + 1, container, fieldRead)], fieldRead);
+  const unwrapped = (picked || use.what === 'read-field') && use.def && run.bound && run.bound.has(use.def.id) ? [{ op: UNWRAP, pos: use.pos }] : [];
+  if (container && !onlyTested(scope, use, container)) step(scope, run, container, [...ops, ...unwrapped, ...passOps(scope, use.pos, use.pos + 1, container, fieldRead)], fieldRead);
 }
 
 /**
- * Follows the result of a call to the place it goes to.
+ * Follows the result of a call to the place it goes to. When the call is the one whose result the walk's source is,
+ * a field read from it on the way, like .data in (await http.get(url)).data, unwraps it and marks the way it goes on
+ * with an UNWRAP entry that localFlows takes out of the operations; and when that result is bound to names, those
+ * names are the ones a field read unwraps it from.
  * @param {object} scope
  * @param {object} run
  * @param {import('../core').CallFact} fact
@@ -529,7 +615,11 @@ function followResult(scope, run, fact, ops) {
   run.seen.add(key);
   const next = fact.into ? scope.calls.get(placeKey(fact.into)) : null;
   const container = next ? callContainer(next, fact.into.argIndex) : containerAt(scope, fact.top[0], fact.top[1], fact);
-  if (container) step(scope, run, container, [...ops, ...passOps(scope, fact.call.pos, fact.call.end, container, false), ...testedResult(scope, fact, container)], false);
+  if (!container) return;
+  const own = fact === run.end;
+  if (own && container.type === 'def') run.bound = new Set(boundTogether(scope, container.def).map((def) => def.id));
+  const read = own && scope.fn.facts.sites.some((site) => site.kind === 'field' && site.start <= fact.call.pos && fact.call.end <= site.end && site.start >= container.start && site.end <= container.end);
+  step(scope, run, container, [...ops, ...(read ? [{ op: UNWRAP, pos: fact.call.pos }] : []), ...passOps(scope, fact.call.pos, fact.call.end, container, false), ...testedResult(scope, fact, container)], false);
 }
 
 /**
@@ -590,7 +680,7 @@ function step(scope, run, container, ops, fieldRead) {
       else followDef(scope, run, def, ops, -1, def.what.startsWith('unpack:'));
     }
   } else if (container.type === 'write') stepWrite(scope, run, container, ops, fieldRead);
-  else if (container.type === 'return') emit(run, ops, { kind: scope.entry ? 'response' : 'return', pos, certain: true });
+  else if (container.type === 'return') emit(run, ops, { kind: scope.entry ? 'response' : 'return', pos, certain: true, ...sinkFields(scope, container.start, container.end) });
   else if (container.type === 'ui') emit(run, ops, { kind: 'ui', pos, certain: true, ...(container.site.tag ? { tag: container.site.tag, prop: container.site.prop } : {}) });
   else if (container.type === 'throw') emit(run, ops, { kind: 'error', pos, certain: true });
 }
@@ -628,7 +718,9 @@ function stepWrite(scope, run, container, ops, fieldRead) {
  * argument of a call made on the value is given it as its first parameter, like order in orders.map((order) => ...).
  * A field read handed to the constructor of a declared record is mapped into it. A default given for a missing value,
  * like unwrap_or(20), swallows an error only for a value that can fail, one a port or a call gave back. The calls of a
- * source's own port chain only do what their names say.
+ * source's own port chain only do what their names say. A function handed to a call that continues with the result
+ * of the source's own call, like then in http.get(url).then((res) => res.data), gets that result as its first
+ * parameter, so a field read from that parameter unwraps it.
  * @param {object} scope
  * @param {object} run
  * @param {object} container
@@ -642,7 +734,7 @@ function stepCall(scope, run, container, ops, fieldRead) {
   const port = run.chain && run.chain.has(fact) ? null : portCallOf(scope, fact);
   const callback = Boolean(arg) && arg.kind === 'function';
   if (port) {
-    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain });
+    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, ...sinkFields(scope, container.start, container.end) });
     return;
   }
   const op = callOp(fact.call, vocab, env.context.ops);
@@ -654,7 +746,7 @@ function stepCall(scope, run, container, ops, fieldRead) {
   if (index >= 0 && !callback) {
     const holder = holderOf(scope, fact);
     if (holder) return emit(run, ops, { kind: 'held', pos, holder: `external ${holder}`, certain: true });
-    if (responds(scope, fact)) return emit(run, ops, { kind: 'response', pos, certain: true });
+    if (responds(scope, fact)) return emit(run, ops, { kind: 'response', pos, certain: true, ...sinkFields(scope, container.start, container.end) });
     if (buildsError(fact.call)) return emit(run, ops, { kind: 'error', pos, certain: true });
     if (op && op.op === 'LOG') return emit(run, ops, { kind: 'log', pos, certain: true });
   }
@@ -664,8 +756,10 @@ function stepCall(scope, run, container, ops, fieldRead) {
   const mapped = fact.call.construct && fieldRead && index >= 0 && env.context.declarations.has(simpleName(fact.call.name)) ? [{ op: 'MAP', confidence: 'certain', pos }] : [];
   const next = [...ops, ...done, ...mapped];
   if (index === -1) {
+    const continues = vocab.continuations.has(fact.call.name) && ((run.chain && run.chain.has(fact)) || scope.receiverOf.get(placeKey(fact.call)) === run.end);
     for (const lambda of fact.args.filter((item) => item.kind === 'function' && item.span)) {
       const param = firstParam(scope, lambda.span);
+      if (param && continues) run.bound = new Set([...(run.bound || []), param.id]);
       if (param) followDef(scope, run, param, next);
     }
   }
@@ -770,7 +864,8 @@ function ownPlace(scope, pos) {
 /**
  * The port reads and calls to code of the codebase the function makes itself, as sources: the result of a port call
  * that reads, followed from the first call of its chain so the chain's own calls, like Where or OrderBy, count; and
- * the result of a call to code of the codebase. A read whose SQL returns one page of rows, like one with LIMIT, is
+ * the result of a call to code of the codebase, marked awaited when it is awaited there. A read whose SQL returns one
+ * page of rows, like one with LIMIT, is
  * paginated where it starts. A call that opens a transaction gives a handle rather than data, and
  * a request part read through a call, like await request.json(), is request data rather than a port read.
  * @param {object} scope
@@ -788,9 +883,9 @@ function callSources(scope) {
       const first = callOp(chain[0].call, scope.vocab, scope.env.context.ops);
       const ops = [...(handled && tryOp(handled) ? [tryOp(handled)] : []), ...(first && first.op !== 'LOG' ? [first] : []), ...(port.paged ? [{ op: 'PAGINATE', confidence: 'certain', pos: chain[0].call.pos }] : [])];
       const identity = [...port.tables.map((table) => `store:${table}`), ...port.entities.map((name) => `type:${name}`), ...(port.endpoint ? [`endpoint:${port.endpoint}`] : [])];
-      found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops } });
+      found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), ...awaitMark(port), certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops, end: fact } });
     } else if (!port && env.context.resolves(fact, fn)) {
-      found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, certain: true }, cardinality: null, identity: [], start: { result: fact } });
+      found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, ...awaitedResult(scope, fact), certain: true }, cardinality: null, identity: [], start: { result: fact, end: fact } });
     }
   }
   return found;
@@ -927,12 +1022,13 @@ function localFlows(fn, env) {
   const sources = [...paramSources(scope), ...callSources(scope), ...readSources(scope), ...heldSources(scope)];
   const kept = new Map();
   for (const { source, cardinality, identity, start } of sources) {
-    const run = { flows: [], seen: new Set(), chain: start.chain || null, fallible: Boolean(source.port || source.callee) };
+    const run = { flows: [], seen: new Set(), chain: start.chain || null, end: start.end || null, bound: null, fallible: Boolean(source.port || source.callee) };
     walk(scope, run, start);
     for (const { ops, sink } of run.flows) {
       const { pos: sourcePos, ...sourceRest } = source;
       const { pos: sinkPos, ...sinkRest } = sink;
-      const flow = { key: fn.key, function: fn.name, file: fn.file, source: { ...sourceRest, line: lineAt(sourcePos) }, ops: reported(fn, ops), sink: { ...sinkRest, line: lineAt(sinkPos) }, cardinality, identity };
+      const unwrapped = ops.some((item) => item.op === UNWRAP);
+      const flow = { key: fn.key, function: fn.name, file: fn.file, source: { ...sourceRest, line: lineAt(sourcePos) }, ops: reported(fn, ops.filter((item) => item.op !== UNWRAP)), sink: { ...sinkRest, line: lineAt(sinkPos) }, cardinality, identity, ...(unwrapped ? { unwrapped: true } : {}) };
       const place = `${source.kind}@${sourcePos}>${sink.kind}@${sinkPos}`;
       if (!kept.has(place) || kept.get(place).ops.length < flow.ops.length) kept.set(place, flow);
     }
@@ -1019,19 +1115,37 @@ function stableId(fn, entry, repeated) {
 }
 
 /**
+ * What is written around a function that can say who may call it, as text: its decorators or attributes, those of its
+ * class, the other plain names the call that registers it as an entry is given, and the types and defaults of its
+ * parameters.
+ * @param {object} fn
+ * @param {{marks?: string[]}|undefined} entry
+ * @param {import('./ports').PortContext} context
+ * @returns {string[]}
+ */
+function marksOf(fn, entry, context) {
+  const owner = ownerDeclarations(fn, context).slice(0, 1).flatMap((declaration) => declaration.marks);
+  const params = fn.params.flatMap((param) => [param.type, param.default]).filter(Boolean);
+  return [...fn.attachments, ...owner, ...((entry && entry.marks) || []), ...params];
+}
+
+/**
  * The flows of a codebase: its ports and port calls, its entry functions, for each function the flows inside it and
  * its summary, where a flow ends at a call to code of the codebase and another starts at its result, and the flows
  * traced across functions and files from where data enters to where it leaves, with how many of the calls that carry
  * data are linked. A function is ignored when an ignore comment leaves it out of the consistency check, or leaves out
  * the call that registers it as an entry; ignoredData holds the identity key of each record type an ignore comment
  * leaves out, with that comment's reason. Ignored code is still read, so data is followed through it. A function's id
- * tells it from the others across two versions of the code, where its key holds a count of same-named functions.
+ * tells it from the others across two versions of the code, where its key holds a count of same-named functions; its
+ * marks are what marksOf reads around it. dataRecords are the data records the codebase declares, outside ignored
+ * code, with their field names.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
  * @param {FlowOptions} [options] what the configuration says about ports, boundaries and operations
  * @returns {{functions: {key: string, id: string, name: string, file: string, line: number, ignored: boolean,
- *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, flows: LocalFlow[], summary: object}[],
- *   traced: import('./trace').TracedFlow[], resolution: import('./trace').Resolution, ports: Map<string, object>,
- *   portCalls: object[], ignoredData: Map<string, string|null>}}
+ *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, marks: string[], flows: LocalFlow[],
+ *   summary: object}[], traced: import('./trace').TracedFlow[], resolution: import('./trace').Resolution,
+ *   ports: Map<string, object>, portCalls: object[], ignoredData: Map<string, string|null>,
+ *   dataRecords: {name: string, file: string, line: number, fields: string[]}[]}}
  */
 function buildFlows(parts, options = {}) {
   const live = parts.filter((part) => part.lineAt);
@@ -1055,15 +1169,17 @@ function buildFlows(parts, options = {}) {
     const flows = localFlows(fn, env);
     const entry = entries.get(fn.key);
     const left = fn.ignored ? { reason: fn.ignoreReason } : entry && entry.ignored;
-    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
+    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, marks: marksOf(fn, entry, context), flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
   });
-  const ignoredData = new Map(live.flatMap((part) => part.declarations).filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));
+  const declared = live.flatMap((part) => part.declarations);
+  const ignoredData = new Map(declared.filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));
+  const dataRecords = declared.filter((declaration) => !declaration.ignored && isRecord(declaration.name, context)).map((declaration) => ({ name: declaration.name, file: declaration.file, line: declaration.line, fields: declaration.fields.map((field) => field.name) }));
   const linkOf = (record, end) => {
     if (end.site) return context.links.at(record.file, end.site);
     return end.tag ? context.links.path(end.tag.split('.'), raw.get(record.key), record.file) : null;
   };
   const { flows: traced, resolution } = traceFlows(records, linkOf);
-  return { functions: records, traced, resolution, ports, portCalls: calls, ignoredData };
+  return { functions: records, traced, resolution, ports, portCalls: calls, ignoredData, dataRecords };
 }
 
 module.exports = { buildFlows };

@@ -16,27 +16,29 @@ const DEFAULTS = {
 /**
  * The consistency check of a codebase: its traced flows compared in groups of the same kind, the findings that gate
  * and those only for review, and the inconsistency percent. Eligible flows are the resolved flows of the groups large
- * and spread enough to be judged; a deviating flow is an eligible one with at least one gated finding, counted once.
- * The percent is rounded to two decimals the way duplication is, so a limit is checked against the number shown. The
- * resolved share is the share of flows that start where data enters and pass only linked calls. Findings an ignore
- * comment suppresses are listed apart, with its reason, and never count.
- * @param {{flows: {traced: object[], functions: object[], ignoredData?: Map<string, string|null>}, options?: object}}
- *   input flows is what buildFlows returns; options override the thresholds (minGroup, minFunctions, minFiles,
- *   usualShare, orderShare, rareShare, heuristicMinGroup), rule levels (rules), steps done out of view per source kind
- *   (assume) and crossLanguage; a key set to undefined keeps its default
+ * and spread enough to be judged, and those drifted copies are compared on; a deviating flow is an eligible one with
+ * at least one gated finding, counted once. The percent is rounded to two decimals the way duplication is, so a limit
+ * is checked against the number shown. The resolved share is the share of flows that start where data enters and pass
+ * only linked calls. Findings an ignore comment suppresses are listed apart, with its reason, and never count. Given
+ * the duplication groups as the report numbers them, the tags tie both reports together, as crossLinks tells.
+ * @param {{flows: ReturnType<import('./flow/flows').buildFlows>, matches?: object[], duplicationGroups?: object[],
+ *   options?: object}} input flows is what buildFlows returns; matches are the matches of analyze(), for drifted
+ *   copies; duplicationGroups are the groups of analyze() in the order the report lists them; options override the
+ *   thresholds (minGroup, minFunctions, minFiles, usualShare, orderShare, rareShare, heuristicMinGroup), rule levels
+ *   (rules), steps done out of view per source kind (assume) and crossLanguage; a key set to undefined keeps its default
  * @returns {{groups: object[], findings: object[], review: object[], suppressed: object[], eligible: number,
  *   deviating: number, inconsistency: number, resolvedShare: number, judgedGroups: number,
- *   compared: {key: string, ops: string}[]}} compared holds each grouped flow that counts, by its key with no line
- *   numbers, with its operations in order, so two versions of the code can be compared
+ *   compared: {key: string, ops: string}[], tags: object[]}} compared holds each grouped flow that counts, by its key
+ *   with no line numbers, with its operations in order, so two versions of the code can be compared
  */
-function analyzeConsistency({ flows, options = {} }) {
+function analyzeConsistency({ flows, matches = [], duplicationGroups = [], options = {} }) {
   const given = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
   const settings = { ...DEFAULTS, ...given };
-  const result = compareFlows(flows.traced, flows.functions, settings, flows.ignoredData);
+  const result = compareFlows(flows, settings, matches);
   const counted = result.findings.filter((finding) => !finding.suppressed);
   const findings = counted.filter((finding) => finding.level === 'gate');
   const review = counted.filter((finding) => finding.level === 'review');
-  const eligible = new Set(result.judged.flatMap((group) => group.items));
+  const eligible = new Set([...result.judged.flatMap((group) => group.items), ...result.paired]);
   const gated = new Set(findings.map((finding) => flowId(finding.flow)));
   const deviating = [...eligible].filter((item) => gated.has(flowId(item.flow))).length;
   return {
@@ -50,7 +52,73 @@ function analyzeConsistency({ flows, options = {} }) {
     resolvedShare: result.candidates ? Math.round((result.resolved / result.candidates) * 10000) / 10000 : 1,
     judgedGroups: result.judged.length,
     compared: result.compared,
+    tags: crossLinks(duplicationGroups, counted, result.handling),
   };
+}
+
+/**
+ * Where a function is, as one text, from a duplication unit or from a place a finding names, so the two checks can be
+ * joined: its file, first line and qualified name.
+ * @param {{file: string, startLine?: number, line?: number, name?: string, function?: string}} place
+ * @returns {string}
+ */
+function placeText(place) {
+  return `${place.file}\n${place.startLine === undefined ? place.line : place.startLine}\n${place.name === undefined ? place.function : place.name}`;
+}
+
+/**
+ * The last plain name of a qualified function name, like ValidateAsync for CustomerValidator.ValidateAsync.
+ * @param {string} name
+ * @returns {string}
+ */
+function lastName(name) {
+  return name.split(' > ').pop().split(/::|\./).pop();
+}
+
+/**
+ * The tags that tie a duplication group of functions to the consistency check, each with the group's number in the
+ * report: a drifted copy, when a drifted-copy finding is about two of its members, which also gets the group's number
+ * and a line that names it; any other finding with two or more examples of the usual handling done in its members, or
+ * by them, gets the group's number and a line that says the usual handling is copied; consistent but copied, when at
+ * least half of the functions, two or more, that do a usual operation of a judged group are near-copies in it; and
+ * matches the usual handling, when every member is a function the flows of one judged group with a usual way are
+ * compared at, and none of them has a finding there. A name is a member's when it is the member's qualified name, or,
+ * written with no qualifier, its last plain name.
+ * @param {object[]} groups the duplication groups in the order the report lists them
+ * @param {object[]} findings the consistency findings that count, gated and review
+ * @param {object[]} handling the usual handling of each judged group
+ * @returns {{duplicationGroup: number, tag: string, consistencyGroup: string, language: string, text: string}[]}
+ */
+function crossLinks(groups, findings, handling) {
+  const tags = [];
+  groups.forEach((group, index) => {
+    if (group.block) return;
+    const number = index + 1;
+    const places = group.members.map((member) => placeText(member.unit));
+    const qualified = new Set(group.members.map((member) => member.unit.name));
+    const plain = new Set(group.members.map((member) => lastName(member.unit.name)));
+    const isMember = (name) => qualified.has(name) || (lastName(name) === name && plain.has(name));
+    const tag = (kind, usual, text) => tags.push({ duplicationGroup: number, tag: kind, consistencyGroup: usual.key || usual.group, language: usual.language, text });
+    for (const finding of findings.filter((item) => item.rule === 'drifted-copy' && item.related.duplication.functions.every((place) => places.includes(placeText(place))))) {
+      finding.related.duplicationGroup = number;
+      finding.text.push(`The two functions are duplication group ${number}: share the code once and keep the step in it.`);
+      tag('drifted copy', finding, `drifted copy: ${finding.function} ${[...finding.missing.map((op) => `leaves out ${op}`), ...finding.extra.map((op) => `does ${op}`)].join(', ')} where the other copy does not (${finding.file}:${finding.line}, ${finding.group}).`);
+    }
+    for (const finding of findings.filter((item) => item.flow && item.rule !== 'drifted-copy' && item.usual && !(item.related && item.related.duplicationGroup))) {
+      const copied = finding.usual.examples.filter((example) => [example.by, example.function].some((name) => name && isMember(name)));
+      if (copied.length < 2) continue;
+      finding.related = { ...(finding.related || {}), duplicationGroup: number };
+      finding.text.push(`The usual handling is copied in ${group.members.length} places (duplication group ${number}): extract it and call it here.`);
+    }
+    for (const usual of handling) {
+      for (const [op, doers] of Object.entries(usual.doers)) {
+        const copied = doers.filter(isMember);
+        if (copied.length >= 2 && copied.length * 2 >= doers.length) tag('consistent but copied', usual, `consistent but copied: ${op}, part of the usual way of ${usual.key}, is done by near-copies ${copied.join(', ')}; extract the shared handling.`);
+      }
+      if (usual.usual.length && places.every((place) => usual.functions.includes(place) && !usual.flagged.includes(place))) tag('matches the usual handling', usual, `matches the usual handling of ${usual.key}${usual.language ? ` (${usual.language})` : ''}: ${usual.usual.join(' > ')}.`);
+    }
+  });
+  return tags;
 }
 
 /**
