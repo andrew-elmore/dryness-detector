@@ -1055,7 +1055,6 @@ function componentProp(node) {
 function siteOf(node) {
   if (ts.isObjectLiteralExpression(node)) return { kind: 'object', start: node.pos, end: node.end };
   if (ts.isSpreadAssignment(node) || (ts.isSpreadElement(node) && ts.isArrayLiteralExpression(node.parent))) return { kind: 'spread', start: node.expression.pos, end: node.expression.end };
-  if (ts.isNonNullExpression(node)) return { kind: 'crash', start: node.expression.pos, end: node.expression.end };
   if ((ts.isJsxExpression(node) && node.expression) || ts.isJsxSpreadAttribute(node)) return { kind: 'ui', start: node.pos, end: node.end, ...componentProp(node) };
   if (ts.isThrowStatement(node) && node.expression) return { kind: 'throw', start: node.expression.pos, end: node.expression.end };
   if (isAssignment(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
@@ -1315,7 +1314,7 @@ module.exports = {
   name: 'JavaScript/TypeScript',
   pattern: /\.(m|c)?[jt]sx?$/,
   skipped: /(^|\/)(node_modules|dist|build|coverage|\.next|out|vendor|bin|obj)\/|(^|\/)wwwroot\/(lib|libs|plugins|vendor|assets)\/|\.d\.[cm]?ts$|\.(min|bundle|slim)\.js$|(-vsdoc|\.intellisense)\.js$|[-.]\d+\.\d+(\.\d+)?\.js$/,
-  tests: /(^|\/)(__tests__|__mocks__|tests?|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/,
+  tests: /(^|\/)(__tests__|__mocks__|tests?|testing|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/,
   parse: (file, text) => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, SCRIPT_KINDS[path.extname(file)] || ts.ScriptKind.JS),
   all,
   tree: all,

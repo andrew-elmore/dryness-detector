@@ -42,12 +42,12 @@ const PARITY = [
     findings: [
       {
         lifecycle: 'mixed: GET /api/orders is loaded through the store by OrdersPage, OrdersSummary and OrdersWidget, and directly by OrderHistory',
-        general: ['gate layer-skip OrderHistory > (callback to useEffect)'],
+        general: ['review layer-skip OrderHistory > (callback to useEffect)'],
         smaller: ['review same-data-different-route OrderHistory > (callback to useEffect)', 'review data-owner OrderHistory > (callback to useEffect)'],
       },
       {
         lifecycle: 'minority: loads of lists are done through the store for 6 of 7 endpoints; GET /api/reports is loaded directly by ReportsPage',
-        general: ['gate layer-skip ReportsPage > (callback to useEffect)'],
+        general: ['review layer-skip ReportsPage > (callback to useEffect)'],
         smaller: [],
       },
       {
@@ -273,7 +273,7 @@ module.exports = {
   async 'parity: with the recognizers off the store pages and the direct pages are still told apart, under the raw holder names'() {
     const off = await check(reduxSample(), { minGroup: 4, usualShare: 0.75 }, OFF);
     const texts = findingTexts(off);
-    for (const expected of ['gate layer-skip OrderHistory > (callback to useEffect)', 'gate layer-skip ReportsPage > (callback to useEffect)', 'review data-owner OrderHistory > (callback to useEffect)']) assert.ok(texts.includes(expected), `${expected}: ${texts.join(' | ')}`);
+    for (const expected of ['review layer-skip OrderHistory > (callback to useEffect)', 'review layer-skip ReportsPage > (callback to useEffect)', 'review data-owner OrderHistory > (callback to useEffect)']) assert.ok(texts.includes(expected), `${expected}: ${texts.join(' | ')}`);
     assert.ok(!texts.some((text) => text.includes('field-vocabulary')), 'slice records come from the react-redux recognizer only');
     const data = off.review.find((finding) => finding.rule === 'data-owner');
     assert.ok(data.text.some((line) => line.includes('keep it in holder useDispatch;') && line.endsWith('keeps it in holder useState.')), data.text.join('\n'));
@@ -289,7 +289,7 @@ module.exports = {
     const hook = await flowsOf([{ file: 'src/useOrders.js', text: "import { useEffect, useState } from 'react';\n\nexport function useOrders() {\n  const [orders, setOrders] = useState([]);\n  useEffect(() => {\n    fetch('/api/orders').then((response) => response.json()).then((body) => setOrders(body));\n  }, []);\n  return orders;\n}\n" }]);
     assert.ok(hook.functions.length === 4 && hook.functions.every((fn) => fn.label === 'hook'), hook.functions.map((fn) => `${fn.name} ${fn.label}`).join(' | '));
     const sample = await check(reduxSample());
-    const skip = sample.findings.find((finding) => finding.rule === 'layer-skip' && finding.function.startsWith('OrderHistory'));
+    const skip = sample.review.find((finding) => finding.rule === 'layer-skip' && finding.function.startsWith('OrderHistory'));
     assert.ok(skip.text.some((line) => line.startsWith('This flow: component OrderHistory > (callback to useEffect) (src/pages/OrderHistory.jsx:')), skip.text.join('\n'));
   },
 

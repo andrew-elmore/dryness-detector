@@ -204,11 +204,11 @@ module.exports = {
     const shown = (site) => `${site.kind}${site.target ? ` ${site.target}` : ''}${site.filter !== undefined ? ` filter=${site.filter} map=${site.map}` : ''}`;
     const cases = [
       [javascript, 's.ts', 'class S {\n  f(order, rows) {\n    const a = { ...order, id: order.id };\n    const b = rows.slice(0, 10);\n    const c = order!.total;\n    this.cache = a;\n    const d = this.items;\n    throw new Error(String(c));\n  }\n}\n', 'S.f',
-        ['object', 'spread', 'crash', 'write this.cache', 'member this.items', 'throw']],
+        ['object', 'spread', 'write this.cache', 'member this.items', 'throw']],
       [python, 's.py', 'class S:\n    def f(self, rows, order):\n        page = rows[0:10]\n        merged = {**order, "id": 1}\n        kept = [r for r in rows if r]\n        names = [r.name for r in rows]\n        self.cache = page\n        x = self.items\n        raise ValueError(x)\n', 'S.f',
         ['slice', 'object', 'spread', 'comprehension filter=true map=false', 'comprehension filter=false map=true', 'write self.cache', 'member self.items', 'throw']],
       [csharp, 'S.cs', 'class S { object F(Order order, int[] rows) { var a = order with { Id = 1 }; var b = rows[1..3]; var c = order!.Total; this.Cache = a; var d = this.Items; var e = new { order.Id }; throw new Exception(); } }', 'S.F',
-        ['spread', 'slice', 'crash', 'write this.Cache', 'member this.Items', 'object', 'throw']],
+        ['spread', 'slice', 'write this.Cache', 'member this.Items', 'object', 'throw']],
       [rust, 's.rs', 'impl S {\n    fn f(&mut self, rows: Vec<i32>, order: Order) -> Result<(), E> {\n        let a = &rows[0..2];\n        let b = Order { id: 1, ..order };\n        self.cache = b;\n        let c = self.items;\n        let _ = save(a);\n        let d = load()?;\n        Ok(())\n    }\n}\n', 'S::f',
         ['slice', 'object', 'spread', 'write self.cache', 'member self.items', 'swallow', 'propagate']],
     ];
@@ -234,8 +234,8 @@ module.exports = {
     const orders = 'js/server/routes/orders.js';
     holdsAll(flowsAt(result, orders, 'POST /api/orders'), [
       'external.body -> VALIDATE? > HANDLE -> call validateOrder#0',
-      'callee insertOrder -> MAP > HANDLE -> call toOrderView#0',
-      'callee toOrderView -> - -> response',
+      'callee insertOrder -> HANDLE > MAP > HANDLE -> call toOrderView#0',
+      'callee toOrderView -> HANDLE -> response',
     ], 'POST /api/orders');
     assert.deepStrictEqual(flowsAt(result, orders, 'DELETE /api/orders/:p'), ['external.route -> PARSE > SWALLOW -> call deleteOrder#0'], 'the delete handler swallows the error of the call it makes');
     holdsAll(flowsAt(result, 'js/server/routes/invoices.js', 'GET /api/invoices'), ['store.read (many) -> HANDLE > PAGINATE > FILTER -> response'], 'GET /api/invoices');

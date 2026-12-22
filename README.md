@@ -1,6 +1,14 @@
 # dry-check
 
-Finds functions and blocks of code that closely copy other code in the same repo, and scores how much duplicated code there is. It reads JavaScript, TypeScript (including JSX), Python and C#, so a .NET solution with a React front end is checked as one codebase. It can compare your branch with the branch it will merge into, or check the whole codebase on its own.
+Good code is DRY and consistent. dry-check runs two checks that pull against each other. **Duplication** asks "is
+this written more than once?" and scores how much of the code is near-copies of other code. **Consistency** asks "is
+data of the same kind handled the same way every time?": it follows each piece of data from where it enters to where
+it leaves, compares flows of the same kind, and lists the ones that are handled differently from the usual way. Each
+check blocks the cheap way to pass the other, so the only way to pass both is one shared path, used every time.
+
+It reads JavaScript, TypeScript (including JSX), Python, C# and Rust, so a .NET or Python API with a React front end is
+checked as one codebase. It can compare your branch with the branch it will merge into, or check the whole codebase
+on its own.
 
 ## Install
 
@@ -14,48 +22,286 @@ Or add it to a project's dev dependencies and run it with `npx dry-check`:
 npm install --save-dev dry-detector
 ```
 
-JavaScript and TypeScript need Node 14.17 or newer. C#, Python and Rust need Node 18 or newer; on an older Node, a repo with C#, Python or Rust files stops with a message saying so.
+JavaScript and TypeScript need Node 14.17 or newer. C#, Python and Rust need Node 18 or newer; on an older Node, a repo
+with C#, Python or Rust files stops with a message saying so.
 
 ## Run it
 
 From anywhere inside a git repo:
 
 ```
-dry-check                 # compare this branch with develop
-dry-check main            # compare with another branch
-dry-check --all           # check the whole codebase, no comparison
-dry-check --json          # machine-readable output
-dry-check --only duplication   # run one check only: duplication or consistency
+dry-check                        # compare this branch with develop, both checks
+dry-check main                   # compare with another branch
+dry-check --all                  # check the whole codebase, no comparison
+dry-check --only duplication     # run one check only: duplication or consistency
+dry-check --json                 # machine-readable output
+dry-check --flows                # list every data flow, group and usual way (for checking how flows are read)
 ```
 
-Each run does two checks and prints their numbers side by side: the duplication, the percent of code lines that are near-copies, and the inconsistency, the percent of compared data flows that are handled differently from the usual way of flows of the same kind:
+Each run prints both numbers side by side, never blended:
 
 ```
 Duplication:   3.12% of 41220 code lines   limit: 5% (passed)
-Inconsistency: 2.40% of 625 compared data flows (88% of flows resolved)   limit: 3% (passed)
+Inconsistency: 0.40% of 625 compared data flows (88% of flows resolved)   limit: 3% (passed)
 ```
 
-The consistency check follows each piece of data from where it enters (a request, a store read, the result of an outgoing call) through what is done to it (validation, null checks, mapping, filtering, paging, error handling) to where it leaves (a store write, a response, an outgoing call), puts flows of the same kind in groups, and lists each flow that leaves out a step most of its group does, adds a rare one, does two steps in the other order, or makes the port call itself where the others go through a shared function. Each finding names the group, the flow with the functions it passes through, how many flows of its group do it the usual way, and examples that name the function they use, so the fix is to reuse it. Findings that only a name suggests, and groups with no usual way, are listed for review and do not count. In a branch comparison the consistency check covers the branch side.
+The duplication is the percent of code lines that are near-copies. The inconsistency is the percent of compared data
+flows that differ from the usual way of their group in a way that counts. The resolved share says how many flows could
+be followed all the way, so a clean result is not trusted more than it should be. When no group is large enough to
+judge, the line says so.
 
-`--all` scores the codebase as it is checked out now and lists every group of near-duplicate functions, biggest savings first. Each group shows the function to keep (the longest one not already counted), how alike the others are to it, and roughly how many lines sharing them would save. Run it on develop to find the places most worth drying up.
+`--all` lists every group of near-duplicate functions, biggest savings first, then every consistency finding. Run it on
+develop to find the places most worth fixing.
 
-Options:
+## Two checks that keep each other honest
+
+- **Copying to look consistent fails duplication.** Three handlers skip validation, so a team pastes the 12-line check
+  from `CustomersController` into each one. The consistency findings go away, but duplication finds three new
+  near-copies, and in a branch comparison the duplication got worse. Every consistency finding names the function the
+  usual flows use for the step, like "usually CustomerValidator.ValidateAsync", so the fix it points to is to call
+  that function, which passes both checks.
+- **Merging to look DRY fails consistency.** A team folds five save handlers into `saveEntity(table, body, validate)`.
+  Duplication drops. The consistency check follows data through the shared function, so the five flows now carry
+  exactly the steps it does. If it validates only when `validate` is true and some callers pass `false`, those
+  callers get a `conditional-step` finding.
+- **Copies that drift are where the checks meet.** Two near-copies where one lost a step, like `createCreditNote`
+  that no longer validates while `createInvoice` does, are a `drifted-copy` finding, listed in both reports and tied to
+  the duplication group: share the code once and keep the step in it.
+- **Consistent but copied.** When the usual step of a group is done by several hand-written near-copies, both reports
+  say "consistent but copied: extract the shared handling".
+- **Alike by design.** Duplication groups whose members all follow the usual way of a consistency group are tagged
+  "matches the usual handling", so look-alike thin handlers are easy to tell from real copies.
+
+## Duplication
+
+### What it looks at
+
+Every function, method, arrow function, lambda and callback gets three fingerprints. None of them depend on names,
+string values, formatting or types, so a TypeScript copy of a JavaScript function with every variable renamed still
+matches, and so does a C# method copied into another service with its types changed.
+
+- **Structure:** the shape of the syntax tree with names, literal values and type annotations removed.
+- **Data flow:** for each local variable, where its value came from (a parameter, an awaited call, a `.filter()`, an
+  object literal...) and what is done with it afterwards (read a field, passed to `.map()`, returned...).
+- **Step order:** the sequence of operations the function performs, like `filter → map → reduce → build object →
+  return`.
+
+Well-known operations keep their names in the fingerprints, because they describe what is done to the data: `map`,
+`filter`, `Object.keys` and React hooks in JavaScript; `len`, `sorted`, `json.loads` and dict and list methods in
+Python; LINQ (`Where`, `Select`, `FirstOrDefaultAsync`...), Entity Framework, `string.Join` and the like in C#;
+iterator adapters, `Option` and `Result` methods and `serde_json` in Rust. Comprehensions in Python count as their own
+kind of step. Everything else is treated as interchangeable. JSX tag and prop names are kept too, so
+`<TextField label=...>` and `<Select options=...>` don't count as the same markup, while their values are ignored.
+
+### How it compares
+
+The three fingerprints are blended into one similarity from 0% to 100%. Functions at or above `--threshold` match.
+
+Copies often aren't whole functions: a pasted table inside two different components, or the same ten lines in the
+middle of two handlers. So every row of things is also compared: the statements of a block or file, the clauses of a
+switch, the members of a class or object literal (a dict in Python, an object or collection initializer in C#), and
+the props and children of a JSX element. Each item is normalized the same way, and two
+rows are lined up item by item, allowing some items to differ or be missing on one side. A stretch is a copied block
+when it is at least `--min-lines` long and at least `--threshold` of its lines line up. A block inside a bigger match
+isn't reported again.
+
+Some code looks alike by design and can't be shared, so it isn't compared:
+
+- constructors that only store what they're given, like the dependency-injection constructors of C# services, Python
+  `__init__` methods that only set attributes, and Rust functions that only forward to another
+- members that only declare data, like C# auto-properties (`{ get; set; }`) and fields with no starting value or a
+  literal one
+- module- and class-level constants in Python, like `CATEGORY = "Billing"` or a list of column names
+
+In C#, Python and Rust a line counts as code only when it holds something besides a string or comment, so a long SQL
+query or docstring doesn't make a function look bigger; Rust lines are counted the way rustfmt would lay them out.
+JavaScript and TypeScript count every line that isn't blank or a comment.
+
+### What gets reported
+
+`--all` lists every group of near-duplicate functions and copied blocks. Each group shows the function to keep (the
+longest one not already counted), how alike the others are to it, the steps they share, and roughly how many lines
+sharing them would save.
+
+### The score
+
+In each group the longest function is kept, unless it is already counted as part of a bigger copy, and every other
+member adds its code lines, multiplied by how alike it is, to the score. Copied blocks are grouped the same way.
+Bigger groups are counted first, and each code line counts only once: a line already counted adds only how much more
+alike its new copy is. Copies inside the kept place are part of the original. So the score is roughly "lines of code
+that are near-copies of other code" and can never be more than the code lines read. Lower is drier.
+
+The duplication is the score as a percent of the code lines read, to two decimals. Skipped files, ignored code and, in
+Rust, test modules are left out. `--max-duplication` compares with this number.
+
+## Consistency
+
+The core of the consistency check knows no framework. It works from the parse tree, from how data moves inside and
+between functions, and from evidence in the code: awaited calls, URL and SQL text, type arguments, functions bound to
+route strings. Framework names live only in optional recognizers (see below), which add confidence or names and never
+add a rule.
+
+### How data moves
+
+A flow is one value followed from where it enters, through what is done to it, to where it leaves:
+
+| Part | Kinds |
+| --- | --- |
+| Where it enters (source) | outside input of an entry function: `external.body`, `external.query`, `external.route`, `external.header`, `external.form`, `external.cli`; a store read (`store.read`); the result of an outgoing call (`net.in`); a file, cache, queue or process read; config (`process.env`, `os.environ`, `Environment.GetEnvironmentVariable`, `std::env::var`); a value the code holds (`held`: a field, a module-level value, component state) |
+| What is done to it (operations) | `VALIDATE`, `NULL_GUARD`, `TYPE_CHECK` (counts as validation), `AUTHORIZE`, `PARSE`, `SERIALIZE`, `MAP`, `FILTER`, `SORT`, `PAGINATE`, `AGGREGATE`, `MERGE`, `LOG`, `TRANSACTION`, and the error policy around the call: `HANDLE`, `PROPAGATE`, `CONVERT`, `SWALLOW`, `CRASH` |
+| Where it leaves (sink) | a store write (`store.write.create`, `.update`, `.delete`), an outgoing call (`net.out`), a response from an entry function, markup (`ui`), held state, a log, an error, a cache, file or queue write, or a return to the caller |
+
+Operations come from structure first and names last. A guard whose test reads the value and whose branch throws,
+raises or returns an error is a validation (a null test is a `NULL_GUARD`). A field read put into an object, dict,
+struct or initializer of another shape is a `MAP`. `filter`/`Where`/comprehension `if`/`.filter()`, `sort`/`OrderBy`,
+`slice`/`Skip`/`Take`/`LIMIT` and the like come from tables each language already has. A step only a name suggests,
+like a call named `validateOrder`, is marked as a guess and never makes a finding that counts.
+
+### How data is identified
+
+What a piece of data is comes from strong evidence: its declared type (unwrapping `Promise`, `Task`, `Option`,
+`Result` and the like; a list type means many records), the table a SQL text names, the record type handed to a store
+call (`Set<Order>()`, `session.query(Order)`, `query_as::<_, Order>`), the URL of an endpoint (`/orders/{id}`,
+`/orders/<int:id>` and `/orders/:id` all read as `/orders/:p`), and the fields a record declares. A literal object
+with the same fields as a declared record joins it. A name stem (`OrderDto`, `OrderEntity`, `orders` → `order`) only
+joins a flow to data that already has a strong key.
+
+### Where data crosses the edge
+
+A port is an object or function whose calls do not go to code in the codebase. It is I/O when any call on it, in files
+of the same language, is awaited, carries a URL or SQL text, is handed a record type of the codebase, is on the
+language's standard-library I/O list (`fetch`, `fs`; `open`, `pathlib`, `urllib`, `subprocess`; `File`, `HttpClient`,
+`Process`; `std::fs`, `std::net`, `std::process`), or is named in the config `ports`. The class of a port (store, http,
+file, process, cache, queue) comes from the strongest evidence most of its calls show. Wrapping a value (`Some(x)`,
+`Ok(x)`) and parsing or serializing in memory (`JSON.parse`, `serde_json::from_str`) are never port calls. A port
+known only by a name like `repo` or `client` is a guess and never makes a finding that counts. Which way the data goes,
+and whether it is one record or many, comes from how the data and the result are used.
+
+### Following data across functions and files
+
+Calls are linked to the function they reach through imports and modules (JavaScript and TypeScript modules with `@/`
+and `~/` aliases, Python imports, C# fields and constructor parameters typed by an interface with one implementer,
+`using` directives, Rust `use` and `mod`), through the type a value evidently has, and, when nothing else tells, by
+name and number of arguments (a weak link). Each function's effect on its parameters and its returned value is worked
+out once and composed, up to 8 functions deep. A flow that passes a call whose function cannot be told is unresolved:
+it is left out of the comparison, not counted as deviating, and lowers the resolved share. A flow linked only by name
+never makes a finding that counts.
+
+### Groups and the usual way
+
+Flows with the same source kind, sink kind and number of records form a group, per language. A group is judged when it
+has at least `minGroup` (6) resolved flows from at least `minFunctions` (3) functions in at least `minFiles` (2)
+files. An operation that at least `usualShare` (80%) of the group's flows do is part of the usual way; an order of two
+usual operations that at least `orderShare` (90%) of the flows doing both follow is the usual order; an error policy
+at most `rareShare` (10%) of the flows use is rare. A flow differs only when at most the larger of 2 and 20% of its
+group differ. When two ways each take between 20% and 80% of a group, the group has no usual way: it is listed once as
+a split, and no flow is flagged.
+
+A step is not missing when it is done out of view: every resolved caller does it before the call, the type or route
+declares it (through a recognizer), the config `assume` covers it for that kind of source, or the flow passes code an
+ignore comment leaves out.
+
+### The rules
+
+Each rule, and `missing-step` for each step, has a level: `gate` findings count toward the inconsistency and the exit
+code, `review` findings are listed but never count, `off` turns the rule off. The defaults come from a calibration on
+13 public repos in all four languages, set so that fewer than 1 in 10 findings that count were judged wrong.
+
+| Rule | Default level | What it finds | Example |
+| --- | --- | --- | --- |
+| `missing-step` | gate for `VALIDATE` of outside input and for `TRANSACTION`; review for every other step | a flow leaves out a step the usual way of its group does | `POST /api/invoices` writes the body with no validation; 14 of 15 other create flows validate first, usually through `CustomerValidator.ValidateAsync` |
+| `extra-step` | gate for `CRASH` and `SWALLOW`; review for SQL text | a flow crashes or swallows errors where its group handles or passes them on; reaches the store with SQL text where the group does not | an empty `catch` in one handler where 9 of 10 call `next(error)` |
+| `step-order` | gate | two usual steps done in the other order | pages before filtering, where 11 of 12 others filter first |
+| `conditional-step` | gate | a shared function does a usual step only under a flag, and a caller passes the literal that turns it off | `saveOrder(req.body, false)` skips the validation `saveOrder` does when its flag is true |
+| `drifted-copy` | gate | two near-copies handle the same kind of data, and one does a step the other does not | `createCreditNote` never validates, which its 91% near-copy `createInvoice` does |
+| `layer-skip` | review | an entry or component makes the port call itself where most flows of its kind go through another function | a handler runs `session.query(Order)` where 18 of 20 go through `OrderRepository.save` |
+| `edge-handling` | review | calls on one port treat what comes back differently: error policy, awaited or not, null check, field read like `.data`, reshaping, failure recorded | one HTTP client call swallows errors where 9 of 10 on the same client log and rethrow |
+| `same-data-different-route` | review | one table, type or endpoint is read or written by more than one route | `orders` is read through `OrderRepository` in 7 places and with raw SQL in one |
+| `data-owner` | review | read results of one data identity kept in a different owner than usual | 6 screens keep `GET /orders` in the Redux store, one in component state |
+| `shape-drift` | review | the same data leaves with fields no other flow of it sends, or without fields all others send | a user response that adds `passwordHash` |
+| `field-vocabulary` | review | records of one role name the same idea differently | 12 entities use `CreatedAt`, one uses `DateCreated` |
+| `missing-authorization` | review | an entry that writes, or reads one record by id, shows no authorization where its group does | a `DELETE` action with no `[Authorize]` where 23 of 24 write endpoints have it |
+| `split-convention` | review | a group with no usual way, reported once with the tally | 9 bodies validated by a validator class, 7 by inline guards |
+
+With the default level, a finding counts only when its flow starts at outside input, a store, an outgoing call, a
+file, a cache, a queue, a process or config (not at a held value or a port whose kind no call shows) and does not end
+only in an error or a log; such flows mix unrelated data. A level you set in the config file applies to every flow, so
+`"rules": { "layer-skip": "gate" }` makes every layer-skip finding count.
+
+Every finding names its group, the data and the boundary it enters by (like `POST /api/orders` or table `orders`),
+the flow as the functions it passes through with the steps done in each, how many flows of its group do it the usual
+way, the steps that differ, and up to three examples that do the step, with the function that does it, so the fix is
+to reuse that function.
+
+### The inconsistency percent
+
+Eligible flows are the resolved flows of judged groups and the flows of compared near-copy pairs. A deviating flow is
+an eligible flow with at least one finding that counts, counted once however many steps it misses. The inconsistency
+is deviating ÷ eligible × 100, rounded to two decimals, so the limit is checked against the number shown.
+`--max-inconsistency` compares with it.
+
+## Branch comparison
+
+In a branch comparison, the branch side is your working tree, including uncommitted and untracked files. The base side
+is the commit where your branch left the base branch (the merge base), so work merged into develop after you branched
+doesn't count against you. Both checks read both sides from the same parse.
+
+Duplication lists a function or block when the branch added or changed it and it either matches another function it
+didn't match on the base branch, or already matched there and the branch made the pair bigger or more alike. Each
+finding shows both places, the similarity and its three parts, and the steps both share.
+
+Consistency works out the usual way of each side on its own. A finding is matched across the two sides by a key
+without line numbers (rule, group, data, the function's name or route, step), so moving code does not make it new.
+
+- **New:** a finding of the branch that the base does not have and whose flow passes code the branch added or changed.
+- **Fixed:** a finding of the base that is gone on the branch.
+- **Usual way shifted:** a group whose usual way differs between the two sides is listed for review. A finding that
+  comes only from such a shift is marked so and never counts as new.
+- A finding an ignore comment suppresses is never new.
+
+## Limits, CI and exit codes
+
+| Setting | Check | Fails when |
+| --- | --- | --- |
+| `--max-duplication <percent>` / `maxDuplication` | duplication | the duplication is above it; in a branch comparison also when the branch scores worse than the base |
+| `--max-inconsistency <percent>` / `maxInconsistency` | consistency | the inconsistency is above it; in a branch comparison also when the branch adds a new finding that counts in code it added or changed |
+
+Consistency changes the exit code only when a limit is set; with no limit its findings are reported and never fail the
+run. Duplication keeps its branch rule (a branch that scores worse fails) with or without a limit. With `--only`, only
+that check decides.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | every check that runs passed |
+| 1 | a check failed, as above |
+| 2 | the check could not run: a bad option or option value, a bad config file, or a base branch that can't be found |
+
+So it can gate a commit hook or a CI step like a linter:
+
+```yaml
+- run: npx dry-check --all --max-duplication 5 --max-inconsistency 3
+- run: npx dry-check develop --max-inconsistency 3
+```
+
+## Options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `[base-branch]` | `develop` | The branch to compare with |
 | `--all` | off | Check the whole codebase instead of comparing with a branch |
-| `--threshold <0-1>` | `0.8` | How alike two functions must be to count as copies |
-| `--min-lines <n>` | `6` | Functions shorter than this are ignored |
-| `--include-tests` | off | Also check test files (see Skipped files) |
-| `--no-include-tests` | | Skip test files, even when the config file includes them |
 | `--only <check>` | both | Run one check only: `duplication` or `consistency` |
+| `--flows` | off | List every local data flow, every flow followed across functions, the requests joined to routes the codebase serves, every group with its usual way, and the suppressed findings, with `--json` as JSON |
+| `--threshold <0-1>` | `0.8` | How alike two functions must be to count as copies |
+| `--min-lines <n>` | `6` | Functions shorter than this many code lines are ignored |
 | `--min-group <n>` | `6` | The fewest data flows a group must have to be judged |
 | `--usual <0-1>` | `0.8` | The share of a group's flows that makes a step the usual way |
+| `--include-tests` | off | Also check test files (see Skipped files) |
+| `--no-include-tests` | | Skip test files, even when the config file includes them |
 | `--max-duplication <percent>` | none | Fail when more than this percent of the code is near-copies |
 | `--max-inconsistency <percent>` | none | Fail when more than this percent of the compared data flows differ from the usual way of their group |
 | `--config <file>` | `.drycheckrc.json` | Read options from this file instead of the one at the repo root |
-
-The exit code is 1 when the duplication is above `--max-duplication` or the inconsistency is above `--max-inconsistency`. When comparing, it is also 1 if the branch scores worse than the base branch. Otherwise it is 0. The consistency check changes the exit code only when a limit is set. With `--only`, only that check decides. It is 2 when the check cannot run: a bad option or option value, a bad config file, or a base branch that can't be found. So it can gate a commit hook or CI step like a linter.
+| `--json` | off | Print the result as JSON |
+| `-h`, `--help` | | Show the help |
 
 ## Config file
 
@@ -72,9 +318,9 @@ Put a `.drycheckrc.json` at the repo root to keep the options with the code:
   "consistency": {
     "minGroup": 6, "minFunctions": 3, "minFiles": 2, "heuristicMinGroup": 10,
     "usualShare": 0.8, "orderShare": 0.9, "rareShare": 0.1,
-    "rules": { "missing-step": "gate", "missing-step:PAGINATE": "review", "layer-skip": "off" },
-    "assume": { "VALIDATE": ["external"] },
-    "ports": ["requests", "Npgsql.NpgsqlConnection"],
+    "rules": { "missing-step:MAP": "gate", "layer-skip": "gate", "shape-drift": "off" },
+    "assume": { "VALIDATE": ["external"], "AUTHORIZE": ["external"] },
+    "ports": ["requests", "Npgsql.NpgsqlConnection", "sqlx::PgPool"],
     "boundaries": { "store.read": ["MyDb.Fetch*"], "store.write": ["MyDb.Store*"], "entry": ["@Endpoint"] },
     "ops": { "VALIDATE": ["assertValidOrder", "Guard.Against*"] },
     "crossLanguage": false,
@@ -83,28 +329,31 @@ Put a `.drycheckrc.json` at the repo root to keep the options with the code:
 }
 ```
 
-Every key is optional. Options given on the command line override the file. `maxDuplication` and `maxInconsistency` are percents from 0 to 100; the check fails when its number is above its limit. An unknown key or a value of the wrong type stops the check with a message, inside `consistency` too.
+Every key is optional. Options given on the command line override the file. An unknown key or a value of the wrong
+type stops the check with exit code 2, inside `consistency` too.
 
-In `consistency`: `minGroup`, `minFunctions` and `minFiles` are how many flows, functions and files a group needs to be judged, and `heuristicMinGroup` how many flows a group needs before a step only a name suggests is listed; `usualShare` is the share of flows that makes a step the usual way, `orderShare` the share that makes an order of two steps usual, and `rareShare` the share at or below which a step is rare. `rules` sets a rule, or a rule for one step like `missing-step:PAGINATE`, to `gate`, `review` or `off`. `assume` names steps done out of view for a kind of source, like validation done by middleware for every request. When `assume` is set, it replaces the steps the `http-server` recognizer finds in startup code, so `"assume": { "AUTHORIZE": [] }` or `"assume": {}` takes back a global step it assumed by mistake while the rest of the recognizer stays on; left out, the recognized steps are used. `ports` names modules or types that are I/O, as written in the code or with their namespace, crate or module path, like `Npgsql.NpgsqlConnection`, `sqlx::PgPool`, `acme.kv` or `psycopg` (which also covers a connection made by `psycopg.connect(...)`); a C# type reached through a `using` directive is matched by its full name, not by the namespace alone. `boundaries` names calls that read or write the store and functions that are entries, as globs of a name or receiver and name (`*` matches anything; an entry written as `@Name` matches a decorator or attribute). `ops` names calls that do a step, like an in-house validator. Config matches count as certain. `crossLanguage` compares flows of different languages in one group. `recognizers` names the optional recognizers to turn on; left out, each one is on when the code shows its signals, like its imports, and an empty list turns them all off.
+| Key | Meaning |
+| --- | --- |
+| `maxDuplication`, `maxInconsistency` | limits, as percents from 0 to 100 |
+| `threshold`, `minLines`, `includeTests`, `base` | as the options of the same name |
+| `consistency.minGroup`, `minFunctions`, `minFiles` | how many flows, functions and files a group needs to be judged |
+| `consistency.heuristicMinGroup` | how many flows a group needs before a step only a name suggests is listed for review |
+| `consistency.usualShare`, `orderShare`, `rareShare` | the share that makes a step usual, an order usual, and an error policy rare |
+| `consistency.rules` | a level (`gate`, `review`, `off`) for a rule, or for a rule and a step, like `missing-step:PAGINATE`, `edge-handling:SWALLOW`, `extra-step:SQL` or `step-order:FILTER>PAGINATE` |
+| `consistency.assume` | steps done out of view for a kind of source, like validation by middleware for every request (`external`). When set, it replaces the steps the `http-server` recognizer finds in startup code, so `{}` takes back a global step it assumed by mistake |
+| `consistency.ports` | modules or types that are I/O, as written or with their namespace, crate or module path, like `Npgsql.NpgsqlConnection`, `sqlx::PgPool`, `acme.kv` or `psycopg` (which also covers a connection made by `psycopg.connect(...)`); a C# type reached through a `using` directive is matched by its full name |
+| `consistency.boundaries` | calls that read (`store.read`) or write (`store.write`) the store, and functions that are entries (`entry`), as globs of a name or receiver and name (`*` matches anything); an entry written as `@Name` matches a decorator or attribute |
+| `consistency.ops` | calls that do a step, like an in-house validator |
+| `consistency.crossLanguage` | compare flows of different languages in one group |
+| `consistency.recognizers` | the optional recognizers to turn on; left out, each turns on when the code shows its signals; `[]` turns them all off |
 
-The core of the consistency check knows no framework. Four optional recognizers know a few by name. They only add confidence or name things; they never add a rule, and with them off the same flows are compared under plain names:
-
-| Recognizer | What it adds |
-|---|---|
-| `react-redux` | Names holders `component state` (useState, useReducer) and `redux store <slice>` (what useSelector reads and dispatch is handed, so reading and writing a slice is one holder); reads the initial state of each slice as a record of role slice for field-vocabulary, with `status` and the like as loading flags; words functions as components and hooks |
-| `http-server` | Reads the request part of an entry parameter from binding names (`[FromQuery]`, `[FromServices]`, `@Body()`, `Query<T>`, `State<T>`, `ValidatedJson<T>`, `Query(20)`, `Depends(...)`), a module-level Flask `request` as request data, ASP.NET `[controller]` and `[action]` tokens, and startup code that authorizes or validates every request (an `AuthorizeFilter`, `RequireAuthorization()` on `MapControllers()`, `UseAuthorization()` with a fallback policy that requires something (`FallbackPolicy = ...RequireAuthenticatedUser()...` or `SetFallbackPolicy(...)`), `useGlobalGuards`, a global `ValidationPipe`, FluentValidation's automatic validation, `FastAPI(dependencies=...)`, an Express `use()` of an auth middleware, an axum auth `layer()`), assumed like `assume` unless the config sets `assume`, which then replaces them |
-| `data-access` | Makes calls of Django managers, SQLAlchemy sessions, Prisma, TypeORM, knex, Firebase, Dapper, Entity Framework Core, sqlx and diesel certain store calls with their tables, records and directions; a TypeORM `create(dto)`, a Firebase `ref(...)` or a diesel column only build something and are no store call |
-| `schemas` | Counts a body the framework checks against the rules its record declares as validated (a pydantic model in FastAPI, data annotations in an `[ApiController]`, class-validator with a `ValidationPipe`, `#[derive(Validate)]` through a validating extractor); leaves fields marked `[JsonIgnore]`, `#[serde(skip)]` or `@Exclude()` out of a response, which counts as mapped, and so does a FastAPI `response_model` |
-
-In CI, run `dry-check --all` to fail the build when the whole codebase is above the limit, or `dry-check develop` to also fail when a branch makes things worse:
-
-```yaml
-- run: npx dry-check --all
-```
+Matches made through `ports`, `boundaries` and `ops` count as certain.
 
 ## Ignoring code
 
-Put a `dry-check-ignore` comment on the line above a function to leave it out of the check. The function and everything inside it are not compared, not scored and not counted. Decorators, attributes and doc comments can sit between the comment and the function:
+Put a `dry-check-ignore` comment on the line above a function to leave it out. The function and everything inside it
+are not compared, not scored and not counted. Decorators, attributes and doc comments can sit between the comment and
+the function:
 
 ```js
 // dry-check-ignore
@@ -112,73 +361,86 @@ function generatedLookingButNeeded() { ... }
 ```
 
 ```python
-# dry-check-ignore
-@app.route("/legacy")
-def legacy_handler():
+# dry-check-ignore type-ahead search reads the index directly
+@app.route("/search")
+def search():
     ...
 ```
 
-The comment covers the declaration directly below it: a function, a method, a statement that holds a callback, or a class with all its methods. Only blank lines, other comments, decorators and attributes can come between. If other code comes first, or the declaration holds no function, the comment does nothing. A comment at the end of a function's first line, like `function f() { // dry-check-ignore`, covers that function. Ignored code inside another function is left out of that function too, so the outer function is compared without it.
+The comment covers the declaration directly below it: a function, a method, a statement that holds a callback, or a
+class with all its methods. Only blank lines, other comments, decorators and attributes can come between. A comment at
+the end of a function's first line, like `function f() { // dry-check-ignore`, covers that function. Ignored code
+inside another function is left out of that function too. Put `dry-check-ignore-file` anywhere in a file to leave out
+the whole file.
 
-Put a `dry-check-ignore-file` comment anywhere in a file to leave out the whole file.
+The comment must start with the marker, as with ESLint directives: `// dry-check-ignore`, `/* dry-check-ignore */`,
+`/** dry-check-ignore */` and `# dry-check-ignore` work. Text after the marker is the reason. A comment that only
+mentions the marker later in its text, and text in a string, do nothing.
 
-The comment must start with the marker, as with ESLint directives: `// dry-check-ignore`, `/* dry-check-ignore */`, `/** dry-check-ignore */` and `# dry-check-ignore` work, and text after the marker, like a reason, is fine. A comment that only mentions the marker later in its text, and text in a string, do nothing.
+| Marker | Covers |
+| --- | --- |
+| `dry-check-ignore`, `dry-check-ignore-file` | both checks |
+| `dry-check-ignore-duplication`, `dry-check-ignore-file-duplication` | duplication only |
+| `dry-check-ignore-consistency`, `dry-check-ignore-file-consistency` | consistency only |
 
-`dry-check-ignore` and `dry-check-ignore-file` cover both checks. To cover one check only, use `dry-check-ignore-duplication` or `dry-check-ignore-consistency`, and `dry-check-ignore-file-duplication` or `dry-check-ignore-file-consistency` for a whole file.
+For the consistency check, ignored code is still followed, so data that passes through an ignored helper is traced as
+before. An ignored function is never reported and never counts toward the usual way of its group, and a flow whose
+entry or port call is in an ignored function is left out. A comment that covers the consistency check can also sit
+above a record declaration (a class, interface, record, struct or enum), which leaves flows of that type out, above a
+statement that registers a route, like `app.get('/search', search)`, or in front of one route call in a chain, like
+`.route("/search", get(search))`, which leaves out that entry. The reason is shown with each finding the comment
+suppresses, under `suppressed` in `--json` and in `--flows`. Suppressed findings never count.
 
-For the consistency check, ignored code is still followed, so data that passes through an ignored helper is traced as before. An ignored function is never reported and never counts toward the usual way of its group, and a flow whose entry or port call is in an ignored function is left out. A comment that covers the consistency check can also sit above a record declaration (a class, interface, record, struct or enum), which leaves flows of that type out, or above a statement that registers a route, like `app.get('/search', search)`, or in front of one route call in a chain, like `.route("/search", get(search))`, which leaves out that entry. The text after the marker is the reason. It is shown with each finding the comment suppresses, under `suppressed` in `--json` and in `--flows`. Suppressed findings never count.
+## Languages
 
-## What it compares
+| Language | Entries | Sources | Operations | Sinks | Identities |
+| --- | --- | --- | --- | --- | --- |
+| JavaScript, TypeScript | functions handed to a call with a route string (`app.get('/x', h)`, `router.post(...)`), decorators with a route string, mount prefixes (`app.use('/api', r)`) | entry parameters and their `body`, `query`, `params`, `headers` reads; awaited calls; `fetch`; `process.env`; component state | guards, `?? throw`, `try`/`catch`, `.catch()`, `filter`/`map`/`slice`/`sort`, spreads, `JSON.parse` | `res.json(...)`, store and HTTP calls, JSX, state setters | declared types, interfaces, object literal keys, URL templates |
+| Python | decorators with a route string (`@app.get("/x")`, `@bp.route`), `path(...)`, router prefixes | typed entry parameters, awaited calls, `requests`, `open`, `os.environ` | `if ... raise`, `assert`, `isinstance`, `try`/`except`, comprehensions with `if`, slices, `with ... transaction` | returns of entries, store and HTTP calls, `raise` | annotations, class fields, dict keys and keyword arguments, `session.query(Model)`, SQL text |
+| C# | `[Http*]`/`[Route]` attributes, `MapGet("/x", ...)` and other `Map*` calls | action parameters, `[FromBody]`-style binding, awaited calls, `HttpClient`, `File` | `if ... throw`/`return BadRequest`, `?? throw`, `ThrowIfNull`, `try`/`catch`, LINQ chains, `using` transactions | `return Ok(...)`, `DbSet` writes, `SaveChangesAsync`, `HttpClient` calls | declared types, `var` initializers, `DbSet<T>`, records, anonymous objects |
+| Rust | `#[get("/x")]`-style attributes, `.route("/x", get(h))`, `.nest`/`web::scope` prefixes | extractors (`Json<T>`, `Query<T>`, `Path<T>`), awaited calls, `std::fs`, `std::env::var` | `if`/`match`/`let else` returning `Err`, `?`, `map_err`, `ok_or`, `unwrap`/`expect`/`panic!`, `.ok()`/`let _ =`, iterator adapters, slices | returns of entries, sqlx/diesel calls, `Err(...)` | declared types, structs and enums, struct literals, turbofish and `query_as::<_, T>`, SQL in `query!` |
 
-In a branch comparison, the branch side is your working tree, including uncommitted and untracked files. The base side is the commit where your branch left the base branch (the merge base), so work merged into develop after you branched doesn't count against you.
+## Optional recognizers
 
-Every function, method, arrow function, lambda and callback gets three fingerprints. None of them depend on names, string values, formatting or types, so a TypeScript copy of a JavaScript function with every variable renamed still matches, and so does a C# method copied into another service with its types changed.
+Four optional recognizers know a few frameworks and libraries by name. They only add confidence or names; they never
+add a rule, and with them off the same flows are compared under plain names. Each turns on when the code shows its
+signals, like its imports; `"recognizers": []` turns them all off, and a list turns on only the named ones.
 
-- **Structure:** the shape of the syntax tree with names, literal values and type annotations removed.
-- **Data flow:** for each local variable, where its value came from (a parameter, an awaited call, a `.filter()`, an object literal...) and what is done with it afterwards (read a field, passed to `.map()`, returned...).
-- **Step order:** the sequence of operations the function performs, like `filter → map → reduce → build object → return`.
-
-The three are blended into one similarity from 0% to 100%. Well-known operations keep their names in the fingerprints, because they describe what is done to the data: `map`, `filter`, `Object.keys` and React hooks in JavaScript; `len`, `sorted`, `json.loads` and dict and list methods in Python; LINQ (`Where`, `Select`, `FirstOrDefaultAsync`...), Entity Framework, `string.Join` and the like in C#. Comprehensions in Python count as their own kind of step. Everything else is treated as interchangeable. JSX tag and prop names are kept too, so `<TextField label=...>` and `<Select options=...>` don't count as the same markup, while their values are ignored.
-
-## Copied blocks
-
-Copies often aren't whole functions: a pasted table inside two different components, or the same ten lines in the middle of two handlers. So every row of things is also compared: the statements of a block or file, the clauses of a switch, the members of a class or object literal (a dict in Python, an object or collection initializer in C#), and the props and children of a JSX element. Each item in a row is normalized the same way as above, and two rows are lined up item by item, allowing some items to differ or be missing on one side. A stretch is reported as a copied block when it is at least `--min-lines` long and at least `--threshold` of its lines line up. One row can hold more than one copied block.
-
-A block that sits inside a bigger match, a whole function or a longer block, isn't reported again.
-
-Some code looks alike by design and can't be shared, so it isn't compared:
-
-- constructors that only store what they're given, like the dependency-injection constructors of C# services, and Python `__init__` methods that only set attributes from their arguments or to plain starting values
-- members that only declare data, like C# auto-properties (`{ get; set; }`) and fields with no starting value or a literal one
-- module- and class-level constants in Python, like `CATEGORY = "Billing"` or a list of column names
-
-In C# and Python a line counts as code only when it holds something besides a string or comment, so a long SQL query or docstring inside a function doesn't make it look bigger. JavaScript and TypeScript count every line that isn't blank or a comment.
-
-## The score
-
-Functions at or above the threshold are grouped. In each group the longest function is treated as the one to keep, unless it is already counted as part of a bigger copy, and every other member adds its code lines, multiplied by how alike it is, to the score. Copied blocks are grouped the same way: places that are copies of each other form one group, the longest is kept, and every other place adds its lines times how alike it is. Bigger groups are counted first, and each code line counts only once: a line that is already counted, as part of a copied function or block, adds only how much more alike its new copy is. Copies that sit inside the kept place are part of the original and don't count. A place already counted isn't the one kept either, so its copies still count. Groups that add almost nothing are not listed. So the score can never be more than the number of code lines read. So the score is roughly "lines of code that are near-copies of other code". Lower is drier, and long copies cost more than short ones.
-
-The duplication is the score as a percent of the code lines read, to two decimals. Code lines are counted the same way as above, and skipped files, ignored code and, in Rust, test modules are left out. `--max-duplication` compares with this number. In a branch comparison it uses the branch side.
-
-## What gets flagged in a branch comparison
-
-A function or block is listed when the branch added or changed it and it either:
-
-- matches another function that it didn't match on the base branch, or
-- already matched on the base branch, and the branch made the pair bigger or more alike, for example by adding the same new lines to both copies.
-
-Each finding shows both locations, the overall similarity and its three parts, and the steps both functions share, ordered by how much duplicated code is involved.
+| Recognizer | What it adds |
+| --- | --- |
+| `react-redux` | Names holders `component state` (useState, useReducer) and `redux store <slice>` (what useSelector reads and dispatch is handed, so reading and writing a slice is one holder); reads the initial state of each slice as a record of role slice for field-vocabulary; words functions as components and hooks |
+| `http-server` | Reads the request part of an entry parameter from binding names (`[FromQuery]`, `[FromServices]`, `@Body()`, `Query<T>`, `State<T>`, `ValidatedJson<T>`, `Query(20)`, `Depends(...)`, also `Annotated[T, Depends(...)]`), a module-level Flask `request` as request data, ASP.NET `[controller]` and `[action]` tokens, route prefixes given as keywords or options, and startup code that authorizes or validates every request (an `AuthorizeFilter`, `RequireAuthorization()` on `MapControllers()`, `UseAuthorization()` with a fallback policy that requires something, a NestJS `useGlobalGuards` whose guard checks the caller, a global `ValidationPipe`, FluentValidation's automatic validation, `FastAPI(dependencies=...)`, an Express `use()` of an auth middleware on the app, an axum auth `layer()`), assumed like `assume` unless the config sets `assume` |
+| `data-access` | Makes calls of Django managers, SQLAlchemy sessions, Prisma, TypeORM, knex, Firebase, Dapper, Entity Framework Core, sqlx and diesel certain store calls with their tables, records and directions; a TypeORM `create(dto)`, a Firebase `ref(...)` or a diesel column only build something and are no store call |
+| `schemas` | Counts a body the framework checks against its record as validated (a pydantic model in FastAPI, data annotations in an `[ApiController]`, class-validator with a `ValidationPipe`, `#[derive(Validate)]` through a validating extractor); leaves fields marked `[JsonIgnore]`, `#[serde(skip)]` or `@Exclude()` out of a response, which counts as mapped, and so does a FastAPI `response_model` |
 
 ## Skipped files
 
 Anything git ignores, plus generated and third-party code:
 
-- **JavaScript/TypeScript:** `node_modules`, `dist`, `build`, `coverage`, `.next`, `out`, `vendor`, `bin`, `obj`, `*.d.ts`, `*.min.js`, `*.bundle.js`, `*.slim.js`, version-numbered library files like `jquery-3.0.0.js`, Visual Studio IntelliSense files, and `wwwroot/lib`, `wwwroot/plugins`, `wwwroot/vendor` and `wwwroot/assets`. A script with a minified copy beside it (`x.js` next to `x.min.js`) is a library someone checked in, so it is skipped too. That covers the jQuery, Bootstrap and plugin files .NET projects often commit under `Scripts/` or `wwwroot/`.
-- **C#:** `bin`, `obj`, `packages`, `Migrations`, `TestResults`, and generated files: `*.Designer.cs`, `*.g.cs`, `*.g.i.cs`, `*.generated.cs`, `AssemblyInfo.cs` and `GlobalUsings.cs`.
-- **Python:** `venv`, `.venv`, `site-packages`, `__pycache__`, `.tox`, `.eggs`, `build`, `dist`, `migrations` and `*.pyi` stubs.
+- **JavaScript/TypeScript:** `node_modules`, `dist`, `build`, `coverage`, `.next`, `out`, `vendor`, `bin`, `obj`,
+  `*.d.ts`, `*.min.js`, `*.bundle.js`, `*.slim.js`, version-numbered library files like `jquery-3.0.0.js`, Visual
+  Studio IntelliSense files, and `wwwroot/lib`, `wwwroot/plugins`, `wwwroot/vendor` and `wwwroot/assets`. A script with
+  a minified copy beside it (`x.js` next to `x.min.js`) is a library someone checked in, so it is skipped too.
+- **C#:** `bin`, `obj`, `packages`, `Migrations`, `TestResults`, and generated files: `*.Designer.cs`, `*.g.cs`,
+  `*.g.i.cs`, `*.generated.cs`, `AssemblyInfo.cs` and `GlobalUsings.cs`.
+- **Python:** `venv`, `.venv`, `site-packages`, `__pycache__`, `.tox`, `.eggs`, `build`, `dist`, `migrations` and
+  `*.pyi` stubs.
+- **Rust:** `target`.
 
-Test files are skipped unless `--include-tests` is given or the config file sets `includeTests`: `*.test.*`, `*.spec.*`, `__tests__/` and `tests/` in JavaScript; `test_*.py`, `*_test.py`, `conftest.py` and `tests/` in Python; and in C#, test projects (`*.Tests/`, `*.UnitTests/`, `*.IntegrationTests/`), `Tests/` folders and files ending in `Tests.cs` or `Test.cs`.
+Test files and test-support code are skipped unless `--include-tests` is given or the config file sets
+`includeTests`:
+
+- **JavaScript/TypeScript:** `*.test.*`, `*.spec.*`, and `__tests__/`, `__mocks__/`, `test/`, `tests/`, `testing/`
+  and `e2e/` folders.
+- **Python:** `test_*.py`, `*_test.py`, `*_tests.py`, `conftest.py`, and `test/`, `tests/` and `testing/` folders.
+- **C#:** test projects (`*.Tests/`, `*.Test/`, `*.UnitTests/`, `*.IntegrationTests/`, `*.Specs/`), `Tests/` folders
+  and files ending in `Tests.cs`, `Test.cs`, `Specs.cs` or `Spec.cs`.
+- **Rust:** items under `#[cfg(test)]` or `#[test]`, files marked `#![cfg(test)]`, `test/`, `tests/`, `benches/` and
+  `testing/` folders, crates and folders whose name has a `_test` or `-testing` part (like `app_test_utils/`),
+  `test.rs`, `tests.rs`, `testing.rs`, `*_test.rs`, and `test_helpers.rs`-style support files.
 
 ## Parsers
 
-JavaScript and TypeScript are read with the TypeScript compiler. C# and Python are read with tree-sitter through `web-tree-sitter`; the two grammar files in `grammars/` come from the `tree-sitter-c-sharp` 0.24.0 and `tree-sitter-python` 0.25.0 npm packages (MIT licensed, see `grammars/LICENSES`).
+JavaScript and TypeScript are read with the TypeScript compiler. C#, Python and Rust are read with tree-sitter through
+`web-tree-sitter`; the grammar files in `grammars/` come from the `tree-sitter-c-sharp` 0.24.0, `tree-sitter-python`
+0.25.0 and `tree-sitter-rust` 0.24.0 npm packages (MIT licensed, see `grammars/LICENSES`).

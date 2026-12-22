@@ -152,7 +152,7 @@ module.exports = {
     const traced = result.traced.map(tracedText);
     holdsAll(traced, [
       'external.body js/server/routes/orders.js:41 -> VALIDATE > HANDLE > TYPE_CHECK > HANDLE > TRANSACTION -> store.write.create js/server/repos/orderRepo.js:27 via (callback to router.post) > validateOrder > (callback to router.post) > insertOrder',
-      'store.read js/server/repos/orderRepo.js:8 -> PAGINATE > FILTER > MAP -> response js/server/routes/orders.js:20 via listOrders > (callback to router.get)',
+      'store.read js/server/repos/orderRepo.js:8 -> PAGINATE > FILTER > HANDLE > MAP -> response js/server/routes/orders.js:20 via listOrders > (callback to router.get)',
       'external.route js/server/routes/orders.js:64 -> PARSE > SWALLOW -> store.write.delete js/server/repos/orderRepo.js:50 via (callback to router.delete) > deleteOrder',
       'net.in js/client/src/api/client.js:10 -> NULL_GUARD > VALIDATE > PARSE -> held js/client/src/pages/OrdersPage.jsx:13 via request > list > loadOrders > OrdersPage > (callback to useEffect)',
     ], 'js fixture');

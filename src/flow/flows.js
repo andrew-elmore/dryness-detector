@@ -314,14 +314,14 @@ function callContainer(fact, index) {
 
 /**
  * The operations the sites between a value and the place it goes to do to it, innermost first: a spread, slice,
- * comprehension, assertion or ? around the value, and MAP when a field read from it is put into a literal object. Of
- * two sites around the same span, the one whose operation is written first is done first, so the comprehension in
+ * comprehension or ? around the value, and MAP when a field read from it is put into a literal object. Of two sites
+ * around the same span, the one whose operation is written first is done first, so the comprehension in
  * `[row for row in rows if ok][:10]` filters before the slice pages. A site around the call a value is the receiver
  * of belongs to that call's result, not to the value.
  * @param {object} scope
  * @param {number} start where the value starts: a variable's position, or where the call whose result it is starts
  * @param {number} end where the value ends: just past a variable's position, or where the call ends, so a site must
- *   wrap the call itself, like ? around map_err(...), and not only start where it starts, like order! in order!.save()
+ *   wrap the call itself, like ? around map_err(...), and not only start where it starts
  * @param {object} container
  * @param {boolean} fieldRead whether the value is a field read from a variable
  * @returns {import('./taxonomy').Op[]}
@@ -425,13 +425,17 @@ function holderOf(scope, fact) {
 
 /**
  * Whether a call sends a response: the function is an entry and the call's chain is made on a parameter that carries
- * no request data, like res in res.status(201).json(view).
+ * no request data, like res in res.status(201).json(view). A call that is also handed a function, written in place or
+ * named as one of the codebase by a name the function does not bind itself, hands work on to be done later, like
+ * background_tasks.add_task(send_report, report), and sends nothing.
  * @param {object} scope
  * @param {import('../core').CallFact} fact
  * @returns {boolean}
  */
 function responds(scope, fact) {
   if (!scope.entry) return false;
+  const local = (ref) => (scope.fn.events.get(ref.split(/::|\./)[0]) || []).some((event) => event.kind === 'def');
+  if (fact.args.some((arg) => arg.kind === 'function' || (arg.ref && !local(arg.ref) && scope.env.functionNames.has(simpleName(arg.ref))))) return false;
   const [first] = chainTo(scope, fact);
   return first.call.path.length > 1 && scope.handles.has(first.call.path[0]);
 }
@@ -956,7 +960,9 @@ function ownPlace(scope, pos) {
 /**
  * The port reads and calls to code of the codebase the function makes itself, as sources: the result of a port call
  * that reads, followed from the first call of its chain so the chain's own calls, like Where or OrderBy, count; and
- * the result of a call to code of the codebase, marked awaited when it is awaited there. A read whose SQL returns one
+ * the result of a call to code of the codebase, marked awaited when it is awaited there. Either one made inside a try
+ * starts with the error policy the try's handler shows, so a caller that catches what a shared reader throws handles
+ * the error for every flow through it. A read whose SQL returns one
  * page of rows, like one with LIMIT, is
  * paginated where it starts. A call that opens a transaction gives a handle rather than data, and
  * a request part read through a call, like await request.json(), is request data rather than a port read.
@@ -970,14 +976,14 @@ function callSources(scope) {
     if (env.owners.get(`${fn.file}#${placeKey(fact.call)}`) !== fn) continue;
     const port = env.ports.get(`${fn.file}#${placeKey(fact.call)}`);
     const chain = port ? chainTo(scope, fact) : [];
+    const handled = fn.facts.tries.filter((item) => inside(fact.call.pos, item)).sort((a, b) => b.start - a.start)[0];
     if (port && port.direction === 'read' && !chain.some((item) => scope.partReads.has(item) || TRANSACTION_CALL.test(item.call.name))) {
-      const handled = fn.facts.tries.filter((item) => inside(fact.call.pos, item)).sort((a, b) => b.start - a.start)[0];
       const first = callOp(chain[0].call, scope.vocab, scope.env.context.ops);
       const ops = [...(handled && tryOp(handled) ? [tryOp(handled)] : []), ...(first && first.op !== 'LOG' ? [first] : []), ...(port.paged ? [{ op: 'PAGINATE', confidence: 'certain', pos: chain[0].call.pos }] : [])];
       const identity = [...port.tables.map((table) => `store:${table}`), ...port.entities.map((name) => `type:${name}`), ...(port.endpoint ? [`endpoint:${port.endpoint}`] : [])];
       found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), ...awaitMark(port), certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops, end: fact } });
     } else if (!port && env.context.resolves(fact, fn)) {
-      found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, ...awaitedResult(scope, fact), certain: true }, cardinality: null, identity: [], start: { result: fact, end: fact } });
+      found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, ...awaitedResult(scope, fact), certain: true }, cardinality: null, identity: [], start: { result: fact, end: fact, ops: handled && tryOp(handled) ? [tryOp(handled)] : [] } });
     }
   }
   return found;

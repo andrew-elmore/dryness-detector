@@ -550,7 +550,7 @@ module.exports = {
     withRepo('cs', null, (dir) => {
       const json = JSON.parse(run(dir, ['--all', '--json', ...SMALL_ARGS]).stdout);
       assert.deepStrictEqual(json.consistency.tags.map((tag) => `${tag.duplicationGroup} ${tag.tag} ${tag.consistencyGroup}`), ['1 consistent but copied store.read -> response', '1 matches the usual handling store.read -> response']);
-      const missingMap = json.consistency.findings.find((finding) => finding.function === 'CustomersController.Get');
+      const missingMap = [...json.consistency.findings, ...json.consistency.review].find((finding) => finding.function === 'CustomersController.Get' && finding.rule === 'missing-step');
       assert.deepStrictEqual([missingMap.related, missingMap.text[missingMap.text.length - 1]], [{ duplicationGroup: 1 }, 'The usual handling is copied in 2 places (duplication group 1): extract it and call it here.']);
       const text = run(dir, ['--all', ...SMALL_ARGS]).stdout;
       assert.ok(text.includes('\n   consistency: consistent but copied: NULL_GUARD, part of the usual way of store.read -> response, is done by near-copies OrdersController.Get, SuppliersController.Get; extract the shared handling.\n'), text);

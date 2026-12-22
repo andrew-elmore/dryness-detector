@@ -20,22 +20,24 @@ const IDEAS = [
   ['deleted timestamp', (list) => timestamp(list, ['deleted', 'deletion'])],
   ['loading flag', (list) => list.some((word) => ['loading', 'fetching', 'pending', 'busy', 'saving', 'submitting'].includes(word))],
   ['error', (list) => list.some((word) => ['error', 'errors', 'failure', 'err'].includes(word))],
-  ['id', (list, stem) => (list.length === 1 && ['id', 'key', 'uuid', 'guid'].includes(list[0])) || (list.length === 2 && list[0] === stem && list[1] === 'id')],
+  ['id', (list, stem) => (list.length === 1 && ['id', 'uuid', 'guid'].includes(list[0])) || (list.length === 2 && list[0] === stem && list[1] === 'id')],
 ];
 const WRAPPING = new Set(['HANDLE', 'PROPAGATE', 'CONVERT', 'SWALLOW', 'CRASH', 'TRANSACTION']);
 const UNORDERED = new Set(['MAP|SORT', 'FILTER|MAP']);
 const STEPS = new Set(['VALIDATE', 'MAP', 'NULL_GUARD', 'PAGINATE', 'FILTER', 'TRANSACTION', 'HANDLE', 'PROPAGATE', 'CONVERT']);
 const LIST_STEPS = new Set(['PAGINATE', 'FILTER']);
-const GATED_MISSING = new Set(['VALIDATE', 'MAP', 'TRANSACTION', 'HANDLE', 'PROPAGATE', 'CONVERT']);
+const GATED_MISSING = new Set(['VALIDATE', 'TRANSACTION']);
+const REVIEWED_EXTRA = new Set(['SQL']);
 const OPEN_SOURCES = new Set(['callee', 'param']);
 const NO_SINKS = new Set(['call']);
 const QUIET_SINKS = new Set(['return', 'log']);
+const QUIET_ENDS = new Set(['error', 'log']);
 const LEVELS = {
   'missing-step': 'gate',
   'extra-step': 'gate',
   'step-order': 'gate',
-  'layer-skip': 'gate',
-  'edge-handling': 'gate',
+  'layer-skip': 'review',
+  'edge-handling': 'review',
   'conditional-step': 'gate',
   'drifted-copy': 'gate',
   'split-convention': 'review',
@@ -409,8 +411,8 @@ function minorityCap(n) {
 
 /**
  * The level a rule has, for one operation when given: the config's level for "rule:OP", then for the rule, then the
- * default. missing-step gates by default only for VALIDATE, MAP, TRANSACTION and error handling, and edge-handling
- * only for a crash or a swallowed error.
+ * default. missing-step gates by default only for VALIDATE and TRANSACTION, and extra-step for a crash or a swallowed
+ * error but not for SQL text.
  * @param {string} rule
  * @param {string|null} op
  * @param {object} options
@@ -421,7 +423,7 @@ function levelOf(rule, op, options) {
   if (op && rules[`${rule}:${op}`]) return rules[`${rule}:${op}`];
   if (rules[rule]) return rules[rule];
   if (rule === 'missing-step') return GATED_MISSING.has(op) ? 'gate' : 'review';
-  if (rule === 'edge-handling' && !FAILING.includes(op)) return 'review';
+  if (rule === 'extra-step' && REVIEWED_EXTRA.has(op)) return 'review';
   return LEVELS[rule];
 }
 
@@ -495,25 +497,42 @@ function flowKey(group, item) {
 }
 
 /**
+ * Whether a flow starts and ends at kinds of place the code shows for what they are, on the main path of the data:
+ * it starts neither at a value the code holds, like a field or a module-level value, nor at a port whose kind no call
+ * shows, like one known only because its calls are awaited, and it ends neither at such a port nor only in an error
+ * or a log. Flows of those kinds mix unrelated data, so what they differ in is listed for review only.
+ * @param {object} flow
+ * @returns {boolean}
+ */
+function settled(flow) {
+  return !/^(held|port\.)/.test(flow.source.kind) && !flow.sink.kind.startsWith('port.') && !QUIET_ENDS.has(flow.sink.kind);
+}
+
+/**
  * A finding with the facts every rule reports: the rule, its level and how certain it is, the group, where the flow is
  * compared, the data it carries and the boundary it enters by, the flow with its steps, what differs, the usual way
  * with its share and examples, whether an ignore comment suppresses it, with that comment's reason, and the
  * explanation as sentences. key tells the finding from others across two versions of the code: the rule, the flow's
- * key and the operation, with no line numbers; flowKey is the flow's key alone.
+ * key and the operation, with no line numbers; flowKey is the flow's key alone. A finding gates only when its rule's
+ * level is gate, what differs is certain and the flow is linked by more than names; with the default level it must
+ * also be a case the rule does not keep for review (reviewOnly) on a settled flow, as settled tells, while a level the
+ * config file sets for the rule or the rule and operation applies to every flow. Otherwise it is for review.
  * @param {string} rule
  * @param {object} item
  * @param {object} group
  * @param {object} stats
  * @param {{op?: string|null, certain: boolean, missing?: string[], extra?: string[], order?: string[], share: string,
- *   examples: object[], says: string[]}} detail
+ *   examples: object[], says: string[], reviewOnly?: boolean}} detail
  * @param {object} options
  * @returns {object|null} null when the rule is off
  */
 function findingOf(rule, item, group, stats, detail, options) {
   const configured = levelOf(rule, detail.op || null, options);
   if (configured === 'off') return null;
-  const level = configured === 'gate' && detail.certain && !item.flow.weak ? 'gate' : 'review';
   const { flow, anchor } = item;
+  const rules = options.rules || {};
+  const chosen = Boolean(rules[rule] || (detail.op && rules[`${rule}:${detail.op}`]));
+  const level = configured === 'gate' && detail.certain && !flow.weak && (chosen || (!detail.reviewOnly && settled(flow))) ? 'gate' : 'review';
   const boundary = anchor.entry ? `${anchor.entry.verb || 'ANY'} ${anchor.entry.path}` : null;
   const end = (point) => ({ kind: point.kind, function: point.function, file: point.file, line: point.line });
   const text = [
@@ -603,7 +622,8 @@ function missingSteps(group, stats, options) {
         continue;
       }
       const says = [`${doing.length} of ${stats.n} flows of this kind do ${op}; this one does not.`, ...missingText(item.ops, stats.sequence, item.flow.sink.kind).filter((line) => line.op === op).map((line) => line.text)];
-      found.push(findingOf('missing-step', item, group, stats, { op, certain, missing: [op], share, examples, says }, options));
+      const reviewOnly = op === 'VALIDATE' && !item.flow.source.kind.startsWith('external');
+      found.push(findingOf('missing-step', item, group, stats, { op, certain, missing: [op], share, examples, says, reviewOnly }, options));
     }
   }
   return found;
@@ -807,8 +827,10 @@ function edgeDiff(field, usual, value) {
 /**
  * The edge-handling findings of one port's group beyond crashing and swallowing: for each field edgeFields reads, the
  * functions whose value differs from the one at least usualShare of the functions on the port have, within the
- * minority cap: other error handling, or leaving out a step the others do. Each field is compared alone, so one
- * difference gives one finding. Left-out functions on the port that differ get the same findings, suppressed.
+ * minority cap: other error handling where the others handle errors, or leaving out a step the others do. A function
+ * that handles errors where the others show no handling does more than they do and is not listed. Each field is
+ * compared alone, so one difference gives one finding. Left-out functions on the port that differ get the same
+ * findings, suppressed.
  * @param {object} group a port group, with its left-out items
  * @param {object} options
  * @returns {object[]}
@@ -827,7 +849,7 @@ function edgeDifferences(group, options) {
     const others = valued.filter((member) => member.fields[field] !== usual);
     const differing = [...others, ...outside.filter((other) => field in other.fields && other.fields[field] !== usual)];
     if (!differing.length || doing.length / valued.length < options.usualShare || others.length > minorityCap(valued.length)) continue;
-    if (field !== 'error handling' && usual !== 'yes') continue;
+    if (field === 'error handling' ? usual === 'none' : usual !== 'yes') continue;
     const examples = examplesOf(doing.map((member) => member.items[0]), () => null);
     for (const member of differing) {
       const item = member.items[0];
@@ -1107,10 +1129,38 @@ function driftsOf(own, other) {
 }
 
 /**
+ * An item as one function of its flow sees it: only the operations done in that function and in the functions it
+ * calls on the way, never those of a caller the data comes from or goes back to. Each step after one the data leaves
+ * as its returned value is one call out and each other step one call in, so the function's part of the flow is the
+ * run of steps around it that are at its depth or deeper.
+ * @param {object} item
+ * @param {string} key the function's key of buildFlows
+ * @returns {object}
+ */
+function withinFunction(item, key) {
+  const { via } = item.flow;
+  const depths = [];
+  via.forEach((hop, index) => depths.push(index ? depths[index - 1] + (via[index - 1].returns ? -1 : 1) : 0));
+  const own = new Set();
+  via.forEach((hop, index) => {
+    if (hop.key !== key) return;
+    let start = index;
+    while (start > 0 && depths[start - 1] >= depths[index]) start -= 1;
+    let end = index;
+    while (end < via.length - 1 && depths[end + 1] >= depths[index]) end += 1;
+    for (const step of via.slice(start, end + 1)) for (const op of step.ops) own.add(canonical(op));
+  });
+  return { ...item, present: new Set([...item.present].filter((op) => own.has(op))) };
+}
+
+/**
  * The drifted-copy findings: two functions the duplication check matched as near-duplicates that handle data of the
- * same kind, where one does a step the other leaves out. Each pair is its own group and needs no minimum size; the
- * finding is placed at the copy that differs and names the near-duplicate pair, once per step, at the first kind of
- * flow it differs on. Every item compared this way counts as eligible. Block matches are left out.
+ * same kind, where one does a step the other leaves out. Only the steps each copy does itself, or through the
+ * functions it calls, are compared, so a step a caller of one copy does is never put down to the copy. Each pair is
+ * its own group and needs no minimum size; the finding is placed at the copy that differs and names the first
+ * near-duplicate it differs from, once per copy and step, at the first kind of flow it differs on, kinds of settled
+ * flows first, as settled tells, and says how many other near-copies it differs from in that step. Every item compared
+ * this way counts as eligible. Block matches are left out.
  * @param {object[]} all the items, those left out of the comparison included
  * @param {object[]} matches the matches of analyze()
  * @param {Map<string, object>} records the functions of buildFlows by key
@@ -1124,30 +1174,42 @@ function driftedCopies(all, matches, records, options) {
   const kindKey = (item) => `${item.language}\n${kindOf(item.flow)}`;
   const findings = [];
   const paired = new Set();
+  const reported = new Map();
   for (const match of matches.filter((each) => !each.block)) {
     const pair = [match.a, match.b].map((unit) => byPlace.get(`${unit.file}\n${unit.startLine}\n${unit.name}`));
     if (!pair[0] || !pair[1]) continue;
     const sides = pair.map((record) => through.get(record.key) || []);
     const shared = [...new Set(sides[0].map(kindKey))].filter((kind) => sides[1].some((item) => kindKey(item) === kind));
-    const reported = new Set();
+    const loose = (kind) => !sides.flat().some((item) => kindKey(item) === kind && settled(item.flow));
+    shared.sort((a, b) => Number(loose(a)) - Number(loose(b)));
     for (const kind of shared) {
       const [language, key] = kind.split('\n');
       const group = { key, language };
       const lists = sides.map((side) => side.filter((item) => kindKey(item) === kind).sort((a, b) => a.flow.via.length - b.flow.via.length));
       lists.flat().filter((item) => !item.left).forEach((item) => paired.add(item));
+      const owned = lists.map((list, side) => list.map((item) => withinFunction(item, pair[side].key)));
       for (const [mine, theirs] of [[0, 1], [1, 0]]) {
-        for (const drift of driftsOf({ items: lists[mine], marks: pair[mine].marks }, { items: lists[theirs], marks: pair[theirs].marks })) {
+        for (const drift of driftsOf({ items: owned[mine], marks: pair[mine].marks }, { items: owned[theirs], marks: pair[theirs].marks })) {
           const [copy, other] = [pair[mine], pair[theirs]];
-          if (reported.has(`${mine}|${drift.op}`)) continue;
-          reported.add(`${mine}|${drift.op}`);
+          const seen = `${copy.key}|${drift.op}`;
+          if (reported.has(seen)) {
+            reported.get(seen).add(other.key);
+            continue;
+          }
+          reported.set(seen, new Set([other.key]));
           const what = drift.missing ? `never does ${drift.missing.join(' or ')}, which ${other.name} does` : `does ${drift.extra.join(', ')}, which ${other.name} does not`;
           const says = [`${copy.name} (${copy.file}:${copy.line}) and ${other.name} (${other.file}:${other.line}) are near-copies, ${Math.round(match.score * 100)}% alike, and both handle data of this kind, but ${copy.name} ${what}.`];
           const examples = examplesOf(lists[theirs], (item) => item.by.get(drift.op) || null);
           const finding = findingOf('drifted-copy', lists[mine][0], group, { n: lists[0].length + lists[1].length }, { ...drift, share: '1/2', examples, says }, options);
-          if (finding) findings.push({ ...finding, key: ['drifted-copy', language, key, copy.id, other.id, drift.op].join(' | '), ...recordPlace(copy), related: { duplication: { similarity: match.score, functions: [recordPlace(copy), recordPlace(other)] } } });
+          if (finding) findings.push({ ...finding, seen, key: ['drifted-copy', language, key, copy.id, drift.op].join(' | '), ...recordPlace(copy), related: { duplication: { similarity: match.score, functions: [recordPlace(copy), recordPlace(other)] } } });
         }
       }
     }
+  }
+  for (const finding of findings) {
+    const others = reported.get(finding.seen).size - 1;
+    if (others) finding.text.push(`${others} other near-cop${others === 1 ? 'y' : 'ies'} of ${finding.function} also differ${others === 1 ? 's' : ''} from it in this step; this finding stands for all of them.`);
+    delete finding.seen;
   }
   return { findings, paired: [...paired] };
 }

@@ -27,7 +27,7 @@ const ERROR_RESULTS = new Set(['Err']);
 const VALIDATE_WORDS = new Set(['validate', 'check', 'ensure', 'assert', 'verify']);
 const VALIDATE_NAMES = new Set(['safeParse', 'is_valid', 'IsValid', 'ValidateAsync', 'validate']);
 const AUTHORIZE_NAMES = new Set(['hasPermission', 'has_permission', 'HasPermission', 'authorize', 'Authorize', 'AuthorizeAsync']);
-const SITE_OPS = { spread: 'MERGE', slice: 'PAGINATE', crash: 'CRASH', propagate: 'PROPAGATE', swallow: 'SWALLOW' };
+const SITE_OPS = { spread: 'MERGE', slice: 'PAGINATE', propagate: 'PROPAGATE', swallow: 'SWALLOW' };
 
 /**
  * One operation done to a value. certain ops come from the syntax, the standard library or a well-known API; heuristic
@@ -164,8 +164,8 @@ function guardOp(guard) {
 }
 
 /**
- * The operations a site does to the value written there: MERGE for a spread, PAGINATE for a slice, CRASH for a value
- * asserted to be present, PROPAGATE for an error handed on with ?, SWALLOW for a result dropped on purpose, and FILTER
+ * The operations a site does to the value written there: MERGE for a spread, PAGINATE for a slice, PROPAGATE for an
+ * error handed on with ?, SWALLOW for a result dropped on purpose, and FILTER
  * and MAP for a comprehension with an if clause or one that yields more than its loop variable. Each is placed where
  * the site's operation is written, which for a slice is after the value.
  * @param {import('../core').FlowSite} site

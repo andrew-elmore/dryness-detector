@@ -11,7 +11,8 @@ const { commonSteps } = require('../src/sequence');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 const CLI = path.join(__dirname, '..', 'bin', 'dry-check.js');
-const SMALL = { minGroup: 3, usualShare: 0.6, rareShare: 0.34 };
+const PLAN_GATES = { 'layer-skip': 'gate', 'edge-handling:CRASH': 'gate', 'edge-handling:SWALLOW': 'gate', 'missing-step:VALIDATE': 'gate', 'missing-step:MAP': 'gate', 'missing-step:HANDLE': 'gate', 'missing-step:PROPAGATE': 'gate', 'missing-step:CONVERT': 'gate', 'extra-step': 'gate' };
+const SMALL = { minGroup: 3, usualShare: 0.6, rareShare: 0.34, rules: PLAN_GATES };
 const builtFlows = new Map();
 
 /**
@@ -195,13 +196,14 @@ module.exports = {
     assert.deepStrictEqual(crash.usual.examples.map((item) => item.by), ['create_customer', 'create_order'], 'the examples name where errors are handled');
   },
 
-  async 'with the default thresholds only the C# port that one action swallows errors on is large enough to gate'() {
-    const expected = { js: [], py: [], cs: ['gate edge-handling SWALLOW OrdersController.Delete cs/Shop.Api/Controllers/OrdersController.cs'], rs: [] };
-    for (const [folder, findings] of Object.entries(expected)) {
+  async 'with the default thresholds and levels no fixture flow gates, and the C# swallowed error is listed for review'() {
+    for (const folder of ['js', 'py', 'cs', 'rs']) {
       const result = analyzeConsistency({ flows: await fixtureFlows(folder) });
-      assert.deepStrictEqual(result.findings.map(findingText), findings, folder);
+      assert.deepStrictEqual(result.findings.map(findingText), [], folder);
       assert.ok(result.groups.length > 0, `${folder} still lists its groups`);
     }
+    const cs = analyzeConsistency({ flows: await fixtureFlows('cs') });
+    assert.ok(cs.review.map(findingText).includes('review edge-handling SWALLOW OrdersController.Delete cs/Shop.Api/Controllers/OrdersController.cs'), cs.review.map(findingText).join('\n'));
     const py = analyzeConsistency({ flows: await fixtureFlows('py') });
     assert.deepStrictEqual([py.judgedGroups, py.eligible, py.inconsistency], [0, 0, 0], 'no group is large enough, so nothing is eligible');
   },
@@ -227,7 +229,7 @@ module.exports = {
 
   async 'flows with no entry are compared at the job that calls the shared helpers, not at the helpers'() {
     for (const shared of [false, true]) {
-      const result = analyzeConsistency({ flows: await sourceFlows(jobFiles(shared)) });
+      const result = analyzeConsistency({ flows: await sourceFlows(jobFiles(shared)), options: { rules: PLAN_GATES } });
       const group = result.groups.find((item) => item.key.startsWith('store.read -> net.out'));
       assert.deepStrictEqual([group.size, group.functions, group.files, group.judged, group.usual.route], [9, 9, 3, true, { through: 8, flows: 9, by: 'sendOrders' }], `shared reader: ${shared}`);
       assert.deepStrictEqual(result.findings.map(findingText), ['gate layer-skip port call in place sync4 jobs/sync_b.js'], `shared reader: ${shared}`);
@@ -240,7 +242,7 @@ module.exports = {
     const result = analyzeConsistency({ flows: await sourceFlows(sources) });
     const texts = result.findings.map(findingText);
     assert.ok(texts.includes('gate extra-step SWALLOW (callback to router.post) server/routes/b.js'), texts.join('\n'));
-    assert.ok(texts.includes('gate edge-handling SWALLOW (callback to router.post) server/routes/b.js'), texts.join('\n'));
+    assert.ok(result.review.map(findingText).includes('review edge-handling SWALLOW (callback to router.post) server/routes/b.js'), 'edge-handling is for review by default');
     assert.strictEqual(result.deviating, 1);
     assert.strictEqual(result.inconsistency, Math.round((1 / result.eligible) * 10000) / 100);
   },
@@ -259,14 +261,14 @@ module.exports = {
       ? "  await pool.query('INSERT INTO orders (total) VALUES ($1)', [req.body.total]);\n  res.status(201).end();"
       : "  if (typeof req.body.total !== 'number') throw new Error('total');\n  await repo.saveOrder(req.body);\n  res.status(201).end();")), repo];
     const result = analyzeConsistency({ flows: await sourceFlows(sources) });
-    assert.deepStrictEqual(result.findings.map(findingText).sort(), [
-      'gate layer-skip port call in place (callback to router.post) server/routes/c.js',
-      'gate missing-step VALIDATE (callback to router.post) server/routes/c.js',
-    ]);
-    const skip = result.findings.find((finding) => finding.rule === 'layer-skip');
+    assert.deepStrictEqual(result.findings.map(findingText), ['gate missing-step VALIDATE (callback to router.post) server/routes/c.js']);
+    assert.deepStrictEqual(result.review.map(findingText), ['review layer-skip port call in place (callback to router.post) server/routes/c.js'], 'layer-skip is for review by default');
+    const skip = result.review.find((finding) => finding.rule === 'layer-skip');
     assert.ok(skip.text.some((line) => line.includes('8 of 9 flows of this kind reach the port through another function, usually saveOrder')), skip.text.join('\n'));
+    const gated = analyzeConsistency({ flows: await sourceFlows(sources), options: { rules: { 'layer-skip': 'gate' } } });
+    assert.deepStrictEqual(gated.findings.map(findingText).sort(), ['gate layer-skip port call in place (callback to router.post) server/routes/c.js', 'gate missing-step VALIDATE (callback to router.post) server/routes/c.js'], 'the config file can make layer-skip gate');
     const assumed = analyzeConsistency({ flows: await sourceFlows(sources), options: { assume: { VALIDATE: ['external'] } } });
-    assert.deepStrictEqual(assumed.findings.map(findingText), ['gate layer-skip port call in place (callback to router.post) server/routes/c.js'], 'assume covers a step for a source kind');
+    assert.deepStrictEqual(assumed.findings.map(findingText), [], 'assume covers a step for a source kind');
     const off = analyzeConsistency({ flows: await sourceFlows(sources), options: { rules: { 'layer-skip': 'off', 'missing-step:VALIDATE': 'review' } } });
     assert.deepStrictEqual([off.findings.length, off.review.map(findingText)], [0, ['review missing-step VALIDATE (callback to router.post) server/routes/c.js']], 'rule levels come from the options');
   },

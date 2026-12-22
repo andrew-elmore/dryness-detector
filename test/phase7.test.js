@@ -10,7 +10,8 @@ const { analyzeConsistency } = require('../src/consistency');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 const CLI = path.join(__dirname, '..', 'bin', 'dry-check.js');
-const SMALL = { minGroup: 3, usualShare: 0.6, rareShare: 0.34 };
+const PLAN_GATES = { 'layer-skip': 'gate', 'edge-handling:CRASH': 'gate', 'edge-handling:SWALLOW': 'gate', 'missing-step:VALIDATE': 'gate', 'missing-step:MAP': 'gate', 'missing-step:HANDLE': 'gate', 'missing-step:PROPAGATE': 'gate', 'missing-step:CONVERT': 'gate', 'extra-step': 'gate' };
+const SMALL = { minGroup: 3, usualShare: 0.6, rareShare: 0.34, rules: PLAN_GATES };
 const DUPLICATION_KEYS = ['mode', 'branch', 'score', 'codeLines', 'duplication', 'maxDuplication', 'counts', 'groups'];
 
 /**

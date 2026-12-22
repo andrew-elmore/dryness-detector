@@ -43,7 +43,7 @@ const VOCAB = {
   collections: new Set(['Vec', 'VecDeque', 'HashSet', 'BTreeSet', 'LinkedList', 'BinaryHeap']),
   primitives: new Set(['i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'f32', 'f64', 'bool', 'char', 'str', 'String', '()', 'Self']),
   stdlibPorts: new Map([['std::fs', 'file'], ['fs', 'file'], ['File', 'file'], ['std::net', 'net'], ['TcpStream', 'net'], ['TcpListener', 'net'], ['UdpSocket', 'net'], ['std::process', 'process'], ['Command', 'process'], ['tokio::fs', 'file'], ['tokio::net', 'net'], ['tokio::process', 'process']]),
-  textCalls: new Set(['format', 'format_args', 'concat', 'print', 'println', 'eprint', 'eprintln', 'write', 'writeln', 'panic', 'Path', 'PathBuf', 'std::path']),
+  textCalls: new Set(['format', 'format_args', 'concat', 'print', 'println', 'eprint', 'eprintln', 'write', 'writeln', 'panic', 'Path', 'PathBuf', 'std::path', 'Url', 'url']),
   asyncCalls: new Set([
     'tokio::time', 'tokio::spawn', 'tokio::task', 'tokio::join', 'tokio::try_join', 'tokio::select', 'tokio::sync', 'futures::future',
     'futures::join', 'futures::try_join', 'futures::select', 'futures::stream', 'futures::executor', 'std::thread', 'async_std::task',
@@ -56,8 +56,7 @@ const VOCAB = {
     ['fold', 'AGGREGATE'], ['min', 'AGGREGATE'], ['max', 'AGGREGATE'], ['serde_json::from_str', 'PARSE'], ['serde_json::from_value', 'PARSE'],
     ['serde_json::from_slice', 'PARSE'], ['parse', 'PARSE'], ['serde_json::to_string', 'SERIALIZE'], ['serde_json::to_value', 'SERIALIZE'],
     ['serde_json::to_vec', 'SERIALIZE'], ['serde_json::to_string_pretty', 'SERIALIZE'], ['unwrap', 'CRASH'], ['expect', 'CRASH'],
-    ['map_err', 'CONVERT'], ['ok', 'SWALLOW'], ['unwrap_or_default', 'SWALLOW'], ['unwrap_or', 'SWALLOW'], ['unwrap_or_else', 'SWALLOW'],
-    ['ok_or', 'NULL_GUARD'], ['ok_or_else', 'NULL_GUARD'],
+    ['map_err', 'CONVERT'], ['ok', 'SWALLOW'], ['ok_or', 'NULL_GUARD'], ['ok_or_else', 'NULL_GUARD'],
   ]),
   builtinMethods: new Set([
     'clone', 'to_string', 'to_owned', 'into', 'iter', 'iter_mut', 'into_iter', 'len', 'is_empty', 'push', 'push_str', 'pop', 'get', 'get_mut',
@@ -1283,7 +1282,7 @@ const rust = adapter({
   name: 'Rust',
   pattern: /\.rs$/,
   skipped: /(^|\/)target\//,
-  tests: /(^|\/)(tests?|benches)\/|(^|\/)tests?\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
+  tests: /(^|\/)(tests?|benches|testing)\/|(^|\/)[^/]*[_-](tests?|testing)([_-][^/]*)?\/|(^|\/)(tests?|testing)\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
   grammar: 'tree-sitter-rust.wasm',
   known: KNOWN,
   identifiers: LABEL_IDENTIFIERS,

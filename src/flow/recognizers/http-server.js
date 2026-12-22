@@ -1,5 +1,5 @@
 const { languageName } = require('../../extract');
-const { readType, simpleName, saysAuth } = require('../identity');
+const { readType, simpleName, saysAuth, words } = require('../identity');
 const { attachmentCalls } = require('../boundaries');
 const { fromPackage, codebaseUses, callsOf, argumentCalls } = require('./codebase');
 
@@ -10,6 +10,7 @@ const EXTRACTORS = { Json: 'body', Form: 'form', Query: 'query', Path: 'route', 
 const DEFAULTS = { Query: 'query', Path: 'route', Body: 'body', Header: 'header', Cookie: 'header', Form: 'form', File: 'form', Depends: false, Security: false };
 const REQUEST_FIELDS = { json: 'body', get_json: 'body', data: 'body', get_data: 'body', form: 'form', files: 'form', args: 'query', values: 'query', headers: 'header', cookies: 'header', view_args: 'route' };
 const PREFIX_KEYWORDS = ['prefix', 'url_prefix'];
+const ROUTE_WORDS = ['route', 'routes', 'router', 'routers'];
 const RUST = 'Rust';
 
 /**
@@ -44,7 +45,7 @@ function extractorPart(type) {
  * The request part an entry's parameter is bound from, as the framework's binding names say: an ASP.NET attribute
  * like [FromQuery] or [FromServices], a NestJS decorator like @Body() or @Param(), an axum or actix extractor type
  * like Query<T>, Path<T>, State<T> or a validating one like ValidatedJson<T>, or a FastAPI default like Query(20),
- * Header(None) or Depends(get_db). false for a
+ * Header(None) or Depends(get_db), also written in the type as Annotated[User, Depends(get_user)]. false for a
  * parameter that carries no request data, like an injected service; null when the names say nothing.
  * @param {{name: string, type: string|null, attrs: string[], default: string|null}} param
  * @param {{file: string}} fn
@@ -57,6 +58,8 @@ function classifyParam(param, fn) {
   }
   const extractor = languageName(fn.file) === RUST && param.type ? extractorPart(readType(param.type)) : undefined;
   if (extractor !== undefined) return extractor;
+  const annotated = param.type && /^Annotated\s*\[/.test(param.type) ? [...param.type.matchAll(/([\w.]+)\s*\(/g)].map((made) => DEFAULTS[simpleName(made[1])]).find((part) => part !== undefined) : undefined;
+  if (annotated !== undefined) return annotated;
   const made = param.default ? param.default.match(/^([\w.]+)\s*\(/) : null;
   const given = made ? DEFAULTS[simpleName(made[1])] : undefined;
   return given === undefined ? null : given;
@@ -118,6 +121,28 @@ function handsAuth(calls, fact) {
 }
 
 /**
+ * Whether a NestJS global guard checks who may call, by the name of the guard it is handed with Guard taken off, like
+ * JwtAuthGuard or RolesGuard, and not ThrottlerGuard.
+ * @param {import('../../core').CallFact[]} calls
+ * @param {import('../../core').CallFact} fact
+ * @returns {boolean}
+ */
+function checksCaller(calls, fact) {
+  const named = (name) => saysAuth(simpleName(name).replace(/Guards?$/, ''));
+  return fact.args.some((arg) => arg.ref && named(arg.ref)) || argumentCalls(calls, fact).some((item) => named(item.call.name));
+}
+
+/**
+ * Whether a use() call mounts a router of routes rather than a middleware, by the name it is handed, like authRoutes or
+ * authRouter.
+ * @param {import('../../core').CallFact} fact
+ * @returns {boolean}
+ */
+function mountsRoutes(fact) {
+  return fact.args.some((arg) => arg.ref && words(simpleName(arg.ref)).some((word) => ROUTE_WORDS.includes(word)));
+}
+
+/**
  * Whether a file sets the ASP.NET fallback authorization policy to one that requires something of the caller, like
  * `o.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build()` inside AddAuthorization,
  * or SetFallbackPolicy(...) handed such a policy.
@@ -135,8 +160,9 @@ function setsFallbackPolicy(part, calls) {
  * The steps the startup code of a web framework does for every request, so a flow that leaves them out does them out
  * of view: AUTHORIZE for an ASP.NET AuthorizeFilter, RequireAuthorization() on MapControllers(), or UseAuthorization()
  * with a fallback policy that requires something of the caller, a NestJS
- * useGlobalGuards, a FastAPI app given dependencies that check the user, an Express or Koa use() with no route given a
- * middleware that checks the user, or an axum layer() that does; VALIDATE for FluentValidation's automatic validation
+ * useGlobalGuards handed a guard that checks the caller, as checksCaller tells, a FastAPI app given dependencies that
+ * check the user, an Express or Koa use() on an app or router with no route given a middleware that checks the user
+ * and no router of routes, as mountsRoutes tells, or an axum layer() that does; VALIDATE for FluentValidation's automatic validation
  * or a NestJS global ValidationPipe. Each is assumed for every source of outside input.
  * @param {import('./codebase').Codebase} codebase
  * @returns {Object<string, string[]>}
@@ -153,10 +179,10 @@ function assumed(codebase) {
       const name = simpleName(fact.call.name);
       const inner = argumentCalls(calls, fact);
       if ((fact.call.construct && name === 'AuthorizeFilter') || (name === 'RequireAuthorization' && /\bMapControllers\b/.test(fact.call.receiver || ''))) found.add('AUTHORIZE');
-      if (name === 'useGlobalGuards') found.add('AUTHORIZE');
+      if (name === 'useGlobalGuards' && checksCaller(calls, fact)) found.add('AUTHORIZE');
       if (['AddFluentValidationAutoValidation', 'AddFluentValidation'].includes(name)) found.add('VALIDATE');
       if (name === 'useGlobalPipes' && inner.some((item) => simpleName(item.call.name) === 'ValidationPipe')) found.add('VALIDATE');
-      if (name === 'use' && !fact.call.literals.some((item) => item.kind === 'string') && handsAuth(calls, fact)) found.add('AUTHORIZE');
+      if (name === 'use' && fact.call.path.length > 1 && !fact.call.literals.some((item) => item.kind === 'string') && !mountsRoutes(fact) && handsAuth(calls, fact)) found.add('AUTHORIZE');
       if (['layer', 'route_layer'].includes(name) && languageName(part.file) === RUST && handsAuth(calls, fact)) found.add('AUTHORIZE');
       const dependencies = name === 'FastAPI' ? fact.args.find((arg) => arg.keyword === 'dependencies' && arg.span) : null;
       if (dependencies && calls.some((item) => ['Depends', 'Security'].includes(simpleName(item.call.name)) && item.call.pos >= dependencies.span[0] && item.call.end <= dependencies.span[1] && item.args.some((arg) => arg.ref && saysAuth(arg.ref)))) found.add('AUTHORIZE');

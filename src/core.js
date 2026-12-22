@@ -316,7 +316,6 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * - member: a read of a member through this or self, like this.orders or self.pending; target is the read as written
  * - field: a field read from the result of a call, awaited or not, like .data in (await http.get(url)).data; target is
  *   the field's name
- * - crash: a value asserted to be present, like order! in TypeScript or C#
  * - propagate: a value whose error is handed to the caller, like the call before ? in Rust
  * - swallow: a value whose result is dropped on purpose, like the value of `let _ = ...` in Rust
  * @typedef {{kind: string, start: number, end: number, at?: number, target?: string, filter?: boolean, map?: boolean,

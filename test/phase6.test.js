@@ -14,6 +14,7 @@ const ROOT = path.join(__dirname, '..');
 const FIXTURES = path.join(__dirname, 'fixtures');
 const CLI = path.join(ROOT, 'bin', 'dry-check.js');
 const SMALL_ARGS = ['--min-group', '3', '--usual', '0.6'];
+const PLAN_RULES = { 'missing-step:MAP': 'gate', 'edge-handling:SWALLOW': 'gate' };
 const DUPLICATION_KEYS = ['mode', 'branch', 'score', 'codeLines', 'duplication', 'maxDuplication', 'counts', 'groups'];
 
 /**
@@ -178,7 +179,7 @@ module.exports = {
   },
 
   'the whole-codebase report puts the duplication and inconsistency percents side by side and lists the findings'() {
-    withRepo('cs', undefined, (dir) => {
+    withRepo('cs', { consistency: { rules: PLAN_RULES } }, (dir) => {
       const result = run(dir, ['--all', ...SMALL_ARGS]);
       assert.strictEqual(result.status, 0, result.stderr);
       const lines = result.stdout.split('\n');
@@ -201,7 +202,7 @@ module.exports = {
   },
 
   'JSON gains a consistency key and the duplication keys stay as they were'() {
-    withRepo('cs', undefined, (dir) => {
+    withRepo('cs', { consistency: { rules: PLAN_RULES } }, (dir) => {
       const both = runJson(dir, ['--all', ...SMALL_ARGS]).json;
       const { consistency } = both;
       assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed', 'tags']);
@@ -222,7 +223,7 @@ module.exports = {
   },
 
   'consistency changes the exit code only when a limit is set, and --only leaves the other check out'() {
-    withRepo('cs', undefined, (dir) => {
+    withRepo('cs', { consistency: { rules: PLAN_RULES } }, (dir) => {
       const cases = [
         [[], 0, true, true],
         [['--max-inconsistency', '20'], 1, false, false],
@@ -238,7 +239,7 @@ module.exports = {
         assert.deepStrictEqual([status, json.passed, json.consistency ? json.consistency.passed : null], [code, passed, consistencyPassed], args.join(' '));
       }
     });
-    withRepo('cs', { maxInconsistency: 20, consistency: { minGroup: 3, usualShare: 0.6 } }, (dir) => {
+    withRepo('cs', { maxInconsistency: 20, consistency: { minGroup: 3, usualShare: 0.6, rules: PLAN_RULES } }, (dir) => {
       assert.strictEqual(run(dir, ['--all']).status, 1, 'the limit and thresholds come from the config file');
       assert.strictEqual(run(dir, ['--all', '--max-inconsistency', '25']).status, 0, 'the command line overrides the config limit');
       const json = runJson(dir, ['--all', '--min-group', '50']).json;
@@ -256,7 +257,7 @@ module.exports = {
   },
 
   'a branch comparison shows the inconsistency of the branch next to the duplication and fails only over the limit'() {
-    withRepo('cs', undefined, (dir) => {
+    withRepo('cs', { consistency: { rules: PLAN_RULES } }, (dir) => {
       const text = run(dir, ['fixture', ...SMALL_ARGS]);
       assert.strictEqual(text.status, 0, text.stderr);
       const lines = text.stdout.split('\n');

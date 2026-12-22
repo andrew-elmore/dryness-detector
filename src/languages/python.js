@@ -662,9 +662,10 @@ function bindings(root, file, unwrap) {
       return;
     }
     if (node.type === 'lambda' || COMPREHENSIONS.has(node.type)) return;
-    const parts = node.type === 'assignment' && node.get('left').type === 'identifier' ? stringParts(node, unwrap) : null;
-    const type = !parts && node.type === 'assignment' && node.get('left').type === 'identifier' ? typeOf(node, unwrap) : null;
-    const from = !parts && !type && node.type === 'assignment' && node.get('left').type === 'identifier' ? callRoot(node.get('right'), unwrap) : null;
+    const valued = node.type === 'assignment' && node.get('left').type === 'identifier' && Boolean(node.get('right'));
+    const parts = valued ? stringParts(node, unwrap) : null;
+    const type = !parts && valued ? typeOf(node, unwrap) : null;
+    const from = !parts && !type && valued ? callRoot(node.get('right'), unwrap) : null;
     const at = type || from ? [node.get('right').start, node.get('right').end] : null;
     if (parts) found.push({ name: node.get('left').text, module: null, member: null, parts });
     else if (type) found.push({ name: node.get('left').text, module: null, member: null, type, at });

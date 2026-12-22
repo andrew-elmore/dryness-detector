@@ -1,10 +1,12 @@
 const { verbOf, sqlOf, locatorOf, routeLiteral } = require('./boundaries');
 const { words, typeName, readType } = require('./identity');
 const { tailNames, globMatch } = require('./taxonomy');
+const { languageName } = require('../extract');
 
 const PORT_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'store', context: 'store', session: 'store', store: 'store', client: 'http', api: 'http', cache: 'cache', queue: 'queue' };
 const CALLED_NOUNS = { ...PORT_NOUNS, fetch: 'http', request: 'http', ajax: 'http' };
 const CERTAIN = new Set(['awaited', 'sql', 'url', 'entity', 'stdlib', 'config', 'known']);
+const IN_MEMORY = new Set(['PARSE', 'SERIALIZE']);
 const MAX_IMPORT_HOPS = 8;
 const MAX_READ_THROUGH = 3;
 const CLASS_ORDER = ['custom', 'store', 'http', 'file', 'process', 'net', 'cache', 'queue', 'unknown'];
@@ -1464,7 +1466,9 @@ function knownCall(found, known) {
 
 /**
  * A chain worth looking at as a possible port call: its root, the root's type and the evidence it shows, or null for
- * a chain that does not start on plain names, calls a parameter, calls a declared record or goes to code in the
+ * a chain that does not start on plain names, calls a parameter, calls a declared record, starts by wrapping a value
+ * the way the language does, like Some(x) or Ok(x) in Rust, starts with a qualified call the language's operation
+ * table names as parsing or serializing in memory, like JSON.parse or serde_json::from_str, or goes to code in the
  * codebase. A call with a SQL text is a port call whatever it goes to, and so is one linked to code in the codebase
  * only by its name that shows a URL, standard-library I/O or a configured port, and so is one the configuration names
  * as a store boundary, whatever its root is. A port is known by the root's type, else the standard-library name it
@@ -1486,6 +1490,9 @@ function knownCall(found, known) {
 function candidateOf(chain, fn, binders, context, modules) {
   const root = rootOf(chain);
   if (!root) return null;
+  const vocab = context.vocabOf(fn.file);
+  if (root.path.length === 1 && vocab.wrapperCalls.has(root.root)) return null;
+  if (tailNames(chain[0].call).some((name) => /[.:]/.test(name) && IN_MEMORY.has(vocab.opNames.get(name)))) return null;
   const head = root.root.split('.').pop();
   const named = boundaryOf(chain, null, context);
   const member = root.root.includes('.');
@@ -1498,7 +1505,6 @@ function candidateOf(chain, fn, binders, context, modules) {
   const known = context.recognized ? context.recognized.classifyCall(chain, root, fn) : null;
   if (known && known.skip) return null;
   if (!named && !known && ((root.path.length === 1 && fn.params.some((param) => param.name === root.root)) || context.declarations.has(head))) return null;
-  const vocab = context.vocabOf(fn.file);
   const type = typeName(root.type, vocab);
   const typed = type && type.name;
   const own = member ? `${fn.file}#${root.root}` : binder && `${binder.key}#${root.root}`;
@@ -1639,8 +1645,9 @@ function heldData(own, fn) {
 
 /**
  * Finds the ports of a codebase and every call on them. A port is a root object or function whose calls do not go
- * to code in the codebase; it is I/O when any call on it anywhere shows certain evidence (awaited, SQL, URL, declared
- * record, standard library, configuration), so every call on it counts. A port with only a repository-like or
+ * to code in the codebase; it is I/O when any call on it anywhere in files of the same language shows certain evidence
+ * (awaited, SQL, URL, declared record, standard library, configuration), so every call on it counts there. Roots of
+ * the same name in two languages, like Path in Python and in Rust, are two ports. A port with only a repository-like or
  * client-like name is kept as a heuristic port. Its class comes from the strongest evidence most of its calls show,
  * as portClass tells. The making of a handle is no port call, as withoutMaking tells, and neither is a call that only
  * schedules, waits for or combines work, like Promise.all, asyncio.sleep, Task.WhenAll or tokio::spawn, though what it
@@ -1663,30 +1670,30 @@ function findPorts(functions, context) {
   })).filter((candidate) => !candidate.found.waits), functions);
   const byFunction = functions.map(() => []);
   candidates.forEach((candidate) => byFunction[candidate.index].push(candidate));
-  const ports = new Map();
-  for (const { id, found } of candidates) {
-    const port = ports.get(id) || { id, votes: [], nouns: new Set(), evidence: new Set() };
-    found.kinds.forEach((kind) => port.evidence.add(kind));
-    const vote = chainClass(found);
+  const keyOf = (candidate) => `${languageName(functions[candidate.index].file)}\n${candidate.id}`;
+  const gathered = new Map();
+  for (const candidate of candidates) {
+    const port = gathered.get(keyOf(candidate)) || { id: candidate.id, votes: [], nouns: new Set(), evidence: new Set() };
+    candidate.found.kinds.forEach((kind) => port.evidence.add(kind));
+    const vote = chainClass(candidate.found);
     if (vote) port.votes.push(vote);
-    if (found.noun) port.nouns.add(found.noun);
-    ports.set(id, port);
+    if (candidate.found.noun) port.nouns.add(candidate.found.noun);
+    gathered.set(keyOf(candidate), port);
   }
-  for (const [id, port] of ports) {
+  const kept = new Map();
+  for (const [key, port] of gathered) {
     const certain = [...port.evidence].some((kind) => CERTAIN.has(kind));
-    if (!certain && !port.nouns.size) {
-      ports.delete(id);
-      continue;
-    }
-    ports.set(id, { id, class: portClass(port.votes, port.nouns), certain, evidence: [...port.evidence].sort() });
+    if (certain || port.nouns.size) kept.set(key, { id: port.id, class: portClass(port.votes, port.nouns), certain, evidence: [...port.evidence].sort() });
   }
+  const ports = new Map([...kept.values()].map((port) => [port.id, port]));
   const calls = [];
   functions.forEach((fn, index) => {
-    const own = byFunction[index].filter((candidate) => ports.has(candidate.id));
+    const own = byFunction[index].filter((candidate) => kept.has(keyOf(candidate)));
     const vocab = context.vocabOf(fn.file);
     const held = heldData(own, fn);
-    for (const { chain, id, found } of own) {
-      const port = ports.get(id);
+    for (const candidate of own) {
+      const { chain, id, found } = candidate;
+      const port = kept.get(keyOf(candidate));
       const end = chain[chain.length - 1];
       calls.push({
         key: fn.key,

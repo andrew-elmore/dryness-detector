@@ -13,6 +13,7 @@ const FIXTURES = path.join(__dirname, 'fixtures');
 const CLI = path.join(ROOT, 'bin', 'dry-check.js');
 const SCRATCH = process.env.DRY_CHECK_SCRATCH || os.tmpdir();
 const SMALL_ARGS = ['--min-group', '3', '--usual', '0.6'];
+const PLAN_GATES = { 'layer-skip': 'gate', 'edge-handling:CRASH': 'gate', 'edge-handling:SWALLOW': 'gate', 'missing-step:VALIDATE': 'gate', 'missing-step:MAP': 'gate', 'missing-step:HANDLE': 'gate', 'missing-step:PROPAGATE': 'gate', 'missing-step:CONVERT': 'gate', 'extra-step': 'gate' };
 const CONTROLLERS = 'Shop.Api/Controllers';
 
 /**
@@ -37,8 +38,9 @@ function git(dir, args) {
 }
 
 /**
- * A git repo in a scratch folder holding a fixture committed on branch "fixture", then branch "feature" checked out
- * with the given files written over it, committed when asked.
+ * A git repo in a scratch folder holding a fixture committed on branch "fixture", with a config file that gates the
+ * rules the tests compare, then branch "feature" checked out with the given files written over it, committed when
+ * asked.
  * @param {{[file: string]: string|((text: string) => string)}} changes repo-relative path to new text, or to a
  *   function that makes the new text from the old
  * @param {boolean} commit whether to commit the changes on feature
@@ -49,6 +51,7 @@ function branchRepo(changes, commit, fixture) {
   fs.mkdirSync(SCRATCH, { recursive: true });
   const dir = fs.mkdtempSync(path.join(SCRATCH, 'dry-check-phase8-'));
   fs.cpSync(path.join(FIXTURES, fixture), dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.drycheckrc.json'), JSON.stringify({ consistency: { rules: PLAN_GATES } }));
   git(dir, ['init', '-q', '-b', 'fixture']);
   git(dir, ['add', '-A']);
   git(dir, ['commit', '-q', '-m', 'fixture']);
