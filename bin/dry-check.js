@@ -5,6 +5,7 @@ const { repoInfo, resolveRefs, workingFiles, treeFiles, readBlobs, changedLines 
 const { sourceFiles, prepare, extractUnits } = require('../src/extract');
 const { analyze } = require('../src/analyze');
 const { analyzeLifecycles } = require('../src/lifecycle');
+const { buildFlows } = require('../src/flow/flows');
 const javascript = require('../src/languages/javascript');
 
 const MIN_GROWTH = 1;
@@ -15,6 +16,7 @@ const CONFIG_TYPES = { base: 'string', threshold: 'number', minLines: 'number', 
 const USAGE = `Usage: dry-check [base-branch] [options]
        dry-check --all [options]
        dry-check --lifecycle [--json] [--include-tests]
+       dry-check --flows [--json] [--include-tests]
 
 Scores how much near-duplicate code the current branch has compared with
 base-branch (default: develop), and lists the functions the branch added or
@@ -28,6 +30,10 @@ Options:
   --all               check the whole codebase instead of comparing with a branch
   --lifecycle         check how JavaScript and TypeScript load, keep and show server
                       data, and list the places that do it differently from the rest
+  --flows             list every data flow inside each function of the whole codebase:
+                      where the data enters, what is done to it, where it leaves,
+                      how many records it holds, and the file and line (for checking
+                      how flows are read; calls between functions are not followed yet)
   --threshold <0-1>   how alike two functions must be to count (default 0.8)
   --min-lines <n>     ignore functions shorter than this many code lines (default 6)
   --include-tests     also check test files
@@ -50,10 +56,10 @@ cannot run, like for a bad option, a bad config file or a missing branch.`;
 /**
  * Reads the command line. Only the options it gives are set, so they can override the config file.
  * @param {string[]} argv
- * @returns {{all: boolean, lifecycle: boolean, json: boolean, help: boolean, config: string|null, given: object}}
+ * @returns {{all: boolean, lifecycle: boolean, flows: boolean, json: boolean, help: boolean, config: string|null, given: object}}
  */
 function parseArgs(argv) {
-  const options = { all: false, lifecycle: false, json: false, help: false, config: null, given: {} };
+  const options = { all: false, lifecycle: false, flows: false, json: false, help: false, config: null, given: {} };
   const { given } = options;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -70,6 +76,7 @@ function parseArgs(argv) {
     else if (arg === '--json') options.json = true;
     else if (arg === '--all') options.all = true;
     else if (arg === '--lifecycle') options.lifecycle = true;
+    else if (arg === '--flows') options.flows = true;
     else if (arg === '--include-tests') given.includeTests = true;
     else if (arg === '--no-include-tests') given.includeTests = false;
     else if (arg === '--threshold') given.threshold = number();
@@ -109,10 +116,10 @@ function readConfig(root, file) {
  * The options to run with: the defaults, then the config file, then the command line.
  * @param {object} args from parseArgs
  * @param {string} root
- * @returns {{base: string, all: boolean, lifecycle: boolean, threshold: number, minLines: number, includeTests: boolean, maxDuplication: number|null, json: boolean}}
+ * @returns {{base: string, all: boolean, lifecycle: boolean, flows: boolean, threshold: number, minLines: number, includeTests: boolean, maxDuplication: number|null, json: boolean}}
  */
 function resolveOptions(args, root) {
-  const options = { ...DEFAULTS, ...readConfig(root, args.config), ...args.given, all: args.all, lifecycle: args.lifecycle, json: args.json };
+  const options = { ...DEFAULTS, ...readConfig(root, args.config), ...args.given, all: args.all, lifecycle: args.lifecycle, flows: args.flows, json: args.json };
   if (!(options.threshold > 0 && options.threshold <= 1)) throw new Error('threshold must be between 0 and 1');
   if (!(options.minLines >= 1)) throw new Error('minLines must be 1 or more');
   if (options.maxDuplication !== null && !(options.maxDuplication >= 0 && options.maxDuplication <= 100)) throw new Error('maxDuplication must be a percent from 0 to 100');
@@ -565,6 +572,53 @@ function runLifecycle(options, info) {
 }
 
 /**
+ * A flow's source or sink in words: its kind, the function it calls or comes from, the holder it is kept in, and ? when
+ * only a name says it is a port.
+ * @param {{kind: string, callee?: string, argIndex?: number, holder?: string, certain: boolean}} end
+ * @returns {string}
+ */
+function flowEnd(end) {
+  const callee = end.callee ? ` ${end.callee}${end.argIndex === undefined ? '' : `#${end.argIndex}`}` : '';
+  return `${end.kind}${end.certain ? '' : '?'}${callee}${end.holder ? ` (${end.holder})` : ''}`;
+}
+
+/**
+ * The --flows listing: per function, each local flow with its place, source and cardinality, operations and sink. ?
+ * marks an operation only a name says, and [if param i] one done only under a test of parameter i.
+ * @param {ReturnType<typeof buildFlows>} result
+ * @returns {string}
+ */
+function formatFlows(result) {
+  const shown = result.functions.filter((fn) => fn.flows.length);
+  const count = shown.reduce((sum, fn) => sum + fn.flows.length, 0);
+  const out = [`Data flows: ${count} in ${shown.length} functions. Calls between functions are not followed yet: a flow ends at a call to code of this codebase (call) and another starts at its result (callee).`];
+  out.push('Each flow: file:line  source (records) -> operations -> sink (line). ? marks a guess from a name.');
+  for (const fn of shown) {
+    out.push('', `${fn.file}:${fn.line}  ${fn.name}${fn.entry ? `  ${fn.entry.verb || 'ANY'} ${fn.entry.path}` : ''}${fn.summary.role ? `  [${fn.summary.role}]` : ''}`);
+    for (const flow of fn.flows) {
+      const ops = flow.ops.map((item) => `${item.op}${item.confidence === 'certain' ? '' : '?'}${item.conditionalOnParam === undefined ? '' : ` [if param ${item.conditionalOnParam}]`}`).join(' > ') || '(nothing)';
+      out.push(`   ${flow.file}:${flow.source.line}  ${flowEnd(flow.source)}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${ops} -> ${flowEnd(flow.sink)} (line ${flow.sink.line})`);
+    }
+  }
+  return out.join('\n');
+}
+
+/**
+ * Lists every local data flow of the whole codebase, for checking how flows are read.
+ * @param {object} options
+ * @param {{root: string, branch: string}} info
+ * @returns {Promise<number>} exit code
+ */
+async function runFlows(options, info) {
+  const files = sourceFiles(workingFiles(info.root), options.includeTests);
+  await prepare(files);
+  const intern = new Map();
+  const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow));
+  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions }, null, 2) : formatFlows(result)}\n`);
+  return 0;
+}
+
+/**
  * @returns {Promise<number>} exit code
  */
 async function main() {
@@ -576,6 +630,7 @@ async function main() {
   const info = repoInfo(process.cwd());
   const options = resolveOptions(args, info.root);
   if (options.lifecycle) return runLifecycle(options, info);
+  if (options.flows) return runFlows(options, info);
   if (options.all) return runWhole(options, info);
   const refs = resolveRefs(process.cwd(), options.base);
   const intern = new Map();

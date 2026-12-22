@@ -42,7 +42,16 @@ const VOCAB = {
   ]),
   wrapperCalls: new Set(),
   classValues: true,
+  opNames: new Map([
+    ['json.loads', 'PARSE'], ['json.load', 'PARSE'], ['int', 'PARSE'], ['float', 'PARSE'], ['json.dumps', 'SERIALIZE'], ['json.dump', 'SERIALIZE'],
+    ['map', 'MAP'], ['filter', 'FILTER'], ['sorted', 'SORT'], ['sort', 'SORT'], ['limit', 'PAGINATE'], ['offset', 'PAGINATE'], ['skip', 'PAGINATE'],
+    ['take', 'PAGINATE'],
+    ['sum', 'AGGREGATE'], ['len', 'AGGREGATE'], ['min', 'AGGREGATE'], ['max', 'AGGREGATE'],
+  ]),
+  bareFields: false,
 };
+const TESTS = { type: /\bisinstance\s*\(|\bissubclass\s*\(|\btype\s*\(/, null: /\bis\s+(not\s+)?None\b|[!=]=\s*None\b/, joins: ['or', 'and'] };
+const RECEIVERS = new Set(['self', 'cls']);
 
 /**
  * @param {object} node
@@ -678,7 +687,56 @@ function callFactOf(node, unwrap, reader = null) {
 }
 
 /**
- * The guards, error handlers, transaction scopes, returns, parameters and decorators of a function.
+ * Whether a comprehension yields more than its loop variable, like to_view(row) or row["id"] rather than row.
+ * @param {object} node a comprehension
+ * @returns {boolean}
+ */
+function comprehensionMaps(node) {
+  const body = node.get('body');
+  if (!body || body.type !== 'identifier') return true;
+  return !node.namedNodes.filter((child) => child.type === 'for_in_clause').some((clause) => targets(clause.get('left')).some((id) => id.text === body.text));
+}
+
+/**
+ * The site a node is, if the syntax alone shows what is done to a value there.
+ * @param {object} node
+ * @returns {import('../core').FlowSite|null}
+ */
+function siteOf(node) {
+  const { parent, child } = holder(node, WRAPPERS);
+  switch (node.type) {
+    case 'dictionary': return { kind: 'object', start: node.start, end: node.end };
+    case 'dictionary_splat': case 'list_splat': {
+      const value = node.namedNodes[0];
+      return value && parent && ['dictionary', 'list', 'set', 'tuple'].includes(parent.type) ? { kind: 'spread', start: value.start, end: value.end } : null;
+    }
+    case 'subscript': {
+      const value = node.get('value');
+      return value && node.namedNodes.some((item) => item.field === 'subscript' && item.type === 'slice') ? { kind: 'slice', start: value.start, end: value.end } : null;
+    }
+    case 'raise_statement': {
+      const value = node.namedNodes.find((item) => !/comment$/.test(item.type));
+      return value ? { kind: 'throw', start: value.start, end: value.end } : null;
+    }
+    case 'assignment': {
+      const left = node.get('left');
+      const right = node.get('right');
+      return right && left && ['attribute', 'subscript'].includes(left.type) ? { kind: 'write', target: left.text, start: right.start, end: right.end } : null;
+    }
+    case 'attribute': {
+      const object = node.get('object');
+      const called = parent && parent.type === 'call' && child.field === 'function';
+      const assigned = parent && ['assignment', 'augmented_assignment'].includes(parent.type) && child.field === 'left';
+      return object && object.type === 'identifier' && RECEIVERS.has(object.text) && !called && !assigned ? { kind: 'member', target: node.text, start: node.start, end: node.end } : null;
+    }
+    default:
+      if (COMPREHENSIONS.has(node.type)) return { kind: 'comprehension', start: node.start, end: node.end, filter: node.namedNodes.some((item) => item.type === 'if_clause'), map: comprehensionMaps(node) };
+      return null;
+  }
+}
+
+/**
+ * The guards, error handlers, transaction scopes, returns, sites, parameters and decorators of a function.
  * @param {object} fn
  * @param {Function} unwrap
  * @returns {import('../core').FlowFacts}
@@ -713,6 +771,8 @@ function flowFacts(fn, unwrap) {
       return node.type === 'assert_statement' ? { test: node.namedNodes[0], exits: 'throw', runsWhen: false } : null;
     },
     subject: (test) => paramTest(test, unwrap),
+    tests: TESTS,
+    siteOf,
     tryOf: (node) => {
       if (node.type !== 'try_statement') return null;
       const handlers = node.namedNodes.filter((child) => child.type === 'except_clause' || child.type === 'except_group_clause').map((handler) => {

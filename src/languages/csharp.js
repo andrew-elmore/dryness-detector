@@ -1,4 +1,4 @@
-const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf, mergeParts, joinParts, holeOf, callFact, resultNode, typeArgumentTexts, unquote } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, choiceExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder, pathOf, mergeParts, joinParts, holeOf, callFact, resultNode, typeArgumentTexts, unquote } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
@@ -55,6 +55,20 @@ const VOCAB = {
   asyncCalls: new Set(['Task', 'ValueTask', 'Parallel', 'Thread', 'SemaphoreSlim', 'TaskCompletionSource', 'PeriodicTimer']),
   wrapperCalls: new Set(),
   classValues: false,
+  opNames: new Map([
+    ['Where', 'FILTER'], ['Select', 'MAP'], ['SelectMany', 'MAP'], ['OrderBy', 'SORT'], ['OrderByDescending', 'SORT'],
+    ['ThenBy', 'SORT'], ['ThenByDescending', 'SORT'], ['Skip', 'PAGINATE'], ['Take', 'PAGINATE'], ['Sum', 'AGGREGATE'], ['Count', 'AGGREGATE'],
+    ['LongCount', 'AGGREGATE'], ['Min', 'AGGREGATE'], ['Max', 'AGGREGATE'], ['Average', 'AGGREGATE'], ['Aggregate', 'AGGREGATE'],
+    ['CountAsync', 'AGGREGATE'], ['SumAsync', 'AGGREGATE'], ['JsonSerializer.Deserialize', 'PARSE'], ['JsonConvert.DeserializeObject', 'PARSE'],
+    ['Parse', 'PARSE'], ['TryParse', 'PARSE'], ['JsonSerializer.Serialize', 'SERIALIZE'], ['JsonConvert.SerializeObject', 'SERIALIZE'],
+    ['ThrowIfNull', 'NULL_GUARD'], ['ThrowIfNullOrEmpty', 'NULL_GUARD'],
+  ]),
+  bareFields: true,
+};
+const TESTS = {
+  type: /\bis\s+(?!(not\s+)?null\b)(not\s+)?[A-Za-z_]\w*|\btypeof\s*\(|\.GetType\s*\(/,
+  null: /[!=]=\s*null\b|\bnull\s*[!=]=|\bis\s+(not\s+)?null\b|\bIsNullOrEmpty\s*\(|\bIsNullOrWhiteSpace\s*\(/,
+  joins: ['||', '&&'],
 };
 
 /**
@@ -749,7 +763,45 @@ function callFactOf(node, unwrap, reader = null) {
 }
 
 /**
- * The guards, error handlers, transaction scopes, returns, parameters and attributes of a function.
+ * The site a node is, if the syntax alone shows what is done to a value there.
+ * @param {object} node
+ * @param {Function} unwrap
+ * @returns {import('../core').FlowSite|null}
+ */
+function siteOf(node, unwrap) {
+  const { parent, child } = holder(node, WRAPPERS);
+  const first = node.namedNodes.find((item) => item.type !== 'comment');
+  switch (node.type) {
+    case 'anonymous_object_creation_expression': return { kind: 'object', start: node.start, end: node.end };
+    case 'initializer_expression': return parent && parent.type === 'object_creation_expression' ? { kind: 'object', start: node.start, end: node.end } : null;
+    case 'with_expression': return first ? { kind: 'spread', start: first.start, end: first.end } : null;
+    case 'element_access_expression': {
+      const value = node.get('expression');
+      const ranged = node.namedNodes.some((item) => item.type === 'bracketed_argument_list' && item.namedNodes.some((arg) => arg.namedNodes.some((inner) => inner.type === 'range_expression')));
+      return value && ranged ? { kind: 'slice', start: value.start, end: value.end } : null;
+    }
+    case 'postfix_unary_expression': return first && node.nodes.some((token) => !token.named && token.type === '!') ? { kind: 'crash', start: first.start, end: first.end } : null;
+    case 'throw_statement': case 'throw_expression': return first ? { kind: 'throw', start: first.start, end: first.end } : null;
+    case 'assignment_expression': {
+      const left = unwrap(node.get('left'));
+      const right = node.get('right');
+      const member = left && ['member_access_expression', 'element_access_expression'].includes(left.type);
+      return member && right && !(parent && parent.type === 'initializer_expression') ? { kind: 'write', target: left.text, start: right.start, end: right.end } : null;
+    }
+    case 'member_access_expression': {
+      const object = node.get('expression');
+      const called = parent && parent.type === 'invocation_expression' && child.field === 'function';
+      const assigned = parent && parent.type === 'assignment_expression' && child.field === 'left';
+      return object && object.type === 'this' && !called && !assigned ? { kind: 'member', target: node.text, start: node.start, end: node.end } : null;
+    }
+    default: return null;
+  }
+}
+
+/**
+ * The guards, error handlers, transaction scopes, returns, sites, parameters and attributes of a function. A returned
+ * choice, like `return user is null ? NotFound() : Ok(user);`, is a guard when only one branch reads what its test
+ * reads: the other branch is the way out.
  * @param {object} fn
  * @param {Function} unwrap
  * @returns {import('../core').FlowFacts}
@@ -771,10 +823,18 @@ function flowFacts(fn, unwrap) {
     registration: () => argumentCall((call) => describeCall(call, unwrap), argumentOf(fn)),
     guardOf: (node) => {
       if (node.type === 'if_statement') return { test: node.get('condition'), exits: branchExit(node.get('consequence'), exitOf), runsWhen: true };
+      if (node.type === 'conditional_expression') {
+        const { parent } = holder(node, WRAPPERS);
+        const returned = parent && ['return_statement', 'arrow_expression_clause'].includes(parent.type);
+        const runsWhen = returned ? choiceExit(node.get('condition'), node.get('consequence'), node.get('alternative'), IDENTIFIERS) : null;
+        return runsWhen === null ? null : { test: node.get('condition'), exits: 'return', runsWhen };
+      }
       const right = node.type === 'binary_expression' ? unwrap(node.get('right')) : null;
-      return right && right.type === 'throw_expression' && (node.get('operator') || {}).type === '??' ? { test: node.get('left'), exits: 'throw', runsWhen: false } : null;
+      return right && right.type === 'throw_expression' && (node.get('operator') || {}).type === '??' ? { test: node.get('left'), exits: 'throw', runsWhen: false, kind: 'null', binds: true } : null;
     },
     subject: (test) => paramTest(test, unwrap),
+    tests: TESTS,
+    siteOf: (node) => siteOf(node, unwrap),
     tryOf: (node) => {
       if (node.type !== 'try_statement') return null;
       const handlers = node.namedNodes.filter((child) => child.type === 'catch_clause').map((handler) => {

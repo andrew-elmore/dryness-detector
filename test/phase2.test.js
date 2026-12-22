@@ -239,10 +239,10 @@ module.exports = {
     assert.deepStrictEqual(locatorOf(request('urlopen', ['urllib', 'request', 'urlopen'], [{ text: 'https://x.io/a' }]), []).path, 'https://x.io/a');
     assert.strictEqual(locatorOf(request('get', ['client', 'get'], [{ text: '/orders failed for' }]), []), null, 'a URL has no spaces');
     assert.strictEqual(locatorOf(request('get', ['client', 'get'], [{ text: 'orders' }]), []), null, 'a URL starts with a slash or a scheme');
-    assert.deepStrictEqual(sqlOf('SELECT o.id FROM public.orders o JOIN "order_lines" l ON l.order_id = o.id'), { verb: 'select', tables: ['orders', 'order_lines'] });
-    assert.deepStrictEqual(sqlOf('INSERT INTO orders (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET a = 1'), { verb: 'insert', tables: ['orders'] });
-    assert.deepStrictEqual(sqlOf('WITH recent AS (SELECT * FROM orders), old (id) AS (SELECT id FROM recent) DELETE FROM archive WHERE id IN (SELECT id FROM old)'), { verb: 'delete', tables: ['orders', 'archive'] });
-    assert.deepStrictEqual(sqlOf('UPDATE [dbo].[Orders] SET Status = @s'), { verb: 'update', tables: ['orders'] });
+    assert.deepStrictEqual(sqlOf('SELECT o.id FROM public.orders o JOIN "order_lines" l ON l.order_id = o.id'), { verb: 'select', tables: ['orders', 'order_lines'], paged: false });
+    assert.deepStrictEqual(sqlOf('INSERT INTO orders (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET a = 1'), { verb: 'insert', tables: ['orders'], paged: false });
+    assert.deepStrictEqual(sqlOf('WITH recent AS (SELECT * FROM orders), old (id) AS (SELECT id FROM recent) DELETE FROM archive WHERE id IN (SELECT id FROM old)'), { verb: 'delete', tables: ['orders', 'archive'], paged: false });
+    assert.deepStrictEqual(sqlOf('UPDATE [dbo].[Orders] SET Status = @s'), { verb: 'update', tables: ['orders'], paged: false });
     assert.strictEqual(sqlOf('update the order when it changes'), null);
     assert.strictEqual(sqlOf('select a plan'), null);
     assert.deepStrictEqual(attachmentCalls('[HttpGet("{id}"), Authorize(Roles = "Admin")]'), [{ name: 'HttpGet', literal: '{id}', named: false }, { name: 'Authorize', literal: 'Admin', named: true }]);

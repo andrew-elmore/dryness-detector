@@ -3,6 +3,9 @@ const path = require('path');
 const MIN_NODE = 18;
 const EQUALITY = new Map([['==', true], ['is', true], ['!=', false], ['is not', false]]);
 const LITERAL_TRUTH = new Map([['true', true], ['True', true], ['false', false], ['False', false], ['null', false], ['None', false]]);
+const VALUE_PATH = '[A-Za-z_]\\w*(\\??\\.[A-Za-z_]\\w*|\\??\\[[^\\]]*\\])*';
+const PRESENCE = new RegExp(`^((!|not\\s)\\s*)*${VALUE_PATH}$`);
+const VALUE = new RegExp(`^${VALUE_PATH}$`);
 let runtime = null;
 
 /**
@@ -461,6 +464,31 @@ function branchExit(branch, exitOf) {
 }
 
 /**
+ * Which branch of a returned choice, like `user is null ? NotFound() : Ok(user)`, is the way out: the one branch that
+ * reads none of the names its test reads, while the other carries the tested value on.
+ * @param {Node} test
+ * @param {Node} consequence the branch taken when the test holds
+ * @param {Node} alternative
+ * @param {Set<string>} identifiers the language's identifier node types
+ * @returns {boolean|null} true when the way out is the branch taken when the test holds, false when it is the other,
+ *   null when both branches or neither read the tested names
+ */
+function choiceExit(test, consequence, alternative, identifiers) {
+  const read = (node) => {
+    const found = new Set();
+    const visit = (current) => {
+      if (identifiers.has(current.type)) found.add(current.text);
+      current.nodes.forEach(visit);
+    };
+    visit(node);
+    return found;
+  };
+  const tested = read(test);
+  const [first, second] = [consequence, alternative].map((branch) => [...read(branch)].some((name) => tested.has(name)));
+  return first === second ? null : !first;
+}
+
+/**
  * What an error handler does: 'empty' when it has no statements, 'rethrow' or 'return' when it ends by leaving that
  * way, and 'other' otherwise.
  * @param {Node} handler
@@ -516,8 +544,113 @@ function paramTest(test, unwrap) {
 }
 
 /**
+ * The parts of a condition written between its top-level logical operators, like `!name` and `!email` in
+ * `!name || !email`; the whole condition when it has none. Operators inside brackets and strings do not count.
+ * @param {string} text
+ * @param {string[]} joins the language's logical operators, like || and &&, or or and and
+ * @returns {string[]}
+ */
+function splitJoins(text, joins) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let from = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+    } else if ('"\'`'.includes(ch)) quote = ch;
+    else if ('([{'.includes(ch)) depth += 1;
+    else if (')]}'.includes(ch)) depth -= 1;
+    else if (depth === 0) {
+      const join = joins.find((word) => text.startsWith(word, i) && !(/\w/.test(word) && (/\w/.test(text[i - 1] || '') || /\w/.test(text[i + word.length] || ''))));
+      if (join) {
+        parts.push(text.slice(from, i));
+        from = i + join.length;
+        i = from - 1;
+      }
+    }
+  }
+  parts.push(text.slice(from));
+  return parts;
+}
+
+/**
+ * Whether a text is one bracketed group, like (a || b), and not two, like (a) || (b).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function enclosed(text) {
+  if (!text.startsWith('(') || !text.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < text.length - 1; i += 1) {
+    if (text[i] === '(') depth += 1;
+    else if (text[i] === ')') depth -= 1;
+    if (depth === 0) return false;
+  }
+  return true;
+}
+
+/**
+ * The single tests a condition is made of, joined by the language's logical operators, with brackets and the
+ * negation of a bracketed group taken off, like `!name` and `!email` for `!(!name || !email)`.
+ * @param {string} written
+ * @param {string[]} joins
+ * @returns {string[]}
+ */
+function singleTests(written, joins) {
+  const text = written.trim();
+  const parts = splitJoins(text, joins);
+  if (parts.length > 1) return parts.flatMap((part) => singleTests(part, joins));
+  const negated = /^(!(?!=)|not\b)\s*/.exec(text);
+  const rest = negated ? text.slice(negated[0].length) : text;
+  return enclosed(rest) ? singleTests(rest.slice(1, -1), joins) : [text];
+}
+
+/**
+ * The parts of a condition that are each one value read whole, like body.email in a match on it, or body.name and
+ * body.email in a let-else on the tuple (body.name, body.email): the whole condition, or each element of a bracketed
+ * tuple, when it is a name followed only by field reads and index reads. Each part runs from where it is written,
+ * leading blanks included, so the first read in it is the value's root.
+ * @param {string} written the condition as written
+ * @param {number} start where the condition starts
+ * @returns {[number, number][]}
+ */
+function valueRanges(written, start) {
+  const outer = written.trim();
+  const text = enclosed(outer) ? outer.slice(1, -1) : outer;
+  let at = start + written.indexOf(outer) + (text === outer ? 0 : 1);
+  const ranges = [];
+  for (const part of splitJoins(text, [','])) {
+    if (VALUE.test(part.trim())) ranges.push([at, at + part.length]);
+    at += part.length + 1;
+  }
+  return ranges;
+}
+
+/**
+ * What a condition tests, from each single test it is made of: 'null' when every one is a presence check, that is one
+ * name, field read or index read alone or negated, like !email, !user.email, !rows[0] or not payload.email, or the
+ * language's null test, like x is None, x == null or string.IsNullOrEmpty(x); 'type' when every one is a presence
+ * check or the language's type test, like isinstance(x, T) or x is Order, and one is a type test; 'value' otherwise.
+ * So `!name || !email` and `name == null || email == null` are both null tests.
+ * @param {string} written the condition as written
+ * @param {{type: RegExp, null: RegExp, joins: string[]}} patterns
+ * @returns {'null'|'type'|'value'}
+ */
+function testKind(written, patterns) {
+  const kinds = new Set(singleTests(written, patterns.joins).map((text) => {
+    if (patterns.type.test(text)) return 'type';
+    return PRESENCE.test(text) || patterns.null.test(text) ? 'null' : 'value';
+  }));
+  if (kinds.has('value')) return 'value';
+  return kinds.has('type') ? 'type' : 'null';
+}
+
+/**
  * The facts of one function, walked with a language's rules. Returns are only those of the function itself, not of
- * functions inside it; guards, handlers and scopes inside nested functions count, like their events do.
+ * functions inside it; guards, handlers, scopes and sites inside nested functions count, like their events do.
  * @param {Node} fn
  * @param {object} rules
  * @param {Set<string>} rules.identifiers
@@ -527,10 +660,15 @@ function paramTest(test, unwrap) {
  *   receiver kept apart from them
  * @param {(fn: Node) => string[]} rules.attachments
  * @param {(fn: Node) => object|null} rules.registration
- * @param {(node: Node) => {test: Node, exits: string|null, runsWhen: boolean|null}|null} rules.guardOf the condition,
- *   how the guarded branch leaves, and whether that branch runs when the test holds (true, as in an if), when it fails
- *   (false, as in an assert or `?? throw`), or neither (null, as in a match on a value)
+ * @param {(node: Node) => {test: Node, exits: string|null, runsWhen: boolean|null, kind?: string, binds?: boolean}|null}
+ *   rules.guardOf the condition, how the guarded branch leaves, whether that branch runs when the test holds (true, as
+ *   in an if), when it fails (false, as in an assert or `?? throw`), or neither (null, as in a match on a value), what
+ *   the condition tests when the guard's form alone says it, like 'null' for `?? throw`, and whether the code goes on
+ *   with the tested value itself, as after a match, a let-else, an if let or `?? throw`
  * @param {(node: Node) => {name: string, truthy: boolean}|null} rules.subject the name a condition tests alone
+ * @param {{type: RegExp, null: RegExp, joins: string[]}} rules.tests the language's type and null tests and logical
+ *   operators, for testKind
+ * @param {(node: Node) => import('../core').FlowSite|null} rules.siteOf the site a node is, if any
  * @param {(node: Node) => object|null} rules.tryOf
  * @param {(node: Node) => object|null} rules.scopeOf
  * @param {(node: Node) => Node|null} rules.returnOf the returned value or statement
@@ -539,7 +677,7 @@ function paramTest(test, unwrap) {
  */
 function collectFacts(fn, rules) {
   const { params, receiver } = rules.params(fn);
-  const facts = { guards: [], tries: [], scopes: [], returns: [], calls: [], params, receiver, attachments: rules.attachments(fn), registration: rules.registration(fn) };
+  const facts = { guards: [], tries: [], scopes: [], returns: [], calls: [], sites: [], params, receiver, attachments: rules.attachments(fn), registration: rules.registration(fn) };
   const names = (node) => {
     const found = new Set();
     const visit = (current) => {
@@ -555,14 +693,17 @@ function collectFacts(fn, rules) {
       const subject = rules.subject(guard.test);
       const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
       const truthy = index === -1 || guard.runsWhen === null ? null : subject.truthy === guard.runsWhen;
-      facts.guards.push({ pos: node.start, end: node.end, tests: names(guard.test), exits: guard.exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: truthy, node });
+      const kind = guard.kind || testKind(guard.test.text, rules.tests);
+      facts.guards.push({ pos: node.start, end: node.end, test: [guard.test.start, guard.test.end], kind, tests: names(guard.test), values: valueRanges(guard.test.text, guard.test.start), binds: Boolean(guard.binds), exits: guard.exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: truthy, node });
     }
     const handled = rules.tryOf(node);
     if (handled) facts.tries.push(handled);
     const scope = rules.scopeOf(node);
     if (scope) facts.scopes.push(scope);
+    const site = rules.siteOf(node);
+    if (site) facts.sites.push(site);
     const returned = own ? rules.returnOf(node) : null;
-    if (returned) facts.returns.push({ pos: returned.start, node: returned });
+    if (returned) facts.returns.push({ pos: returned.start, end: returned.end, node: returned });
     const call = rules.callOf(node);
     if (call) facts.calls.push(call);
     for (const child of node.nodes) visit(child, own && !rules.callable(child));
@@ -612,6 +753,6 @@ function holder(node, wrappers) {
 }
 
 module.exports = {
-  load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, blockEnd, countCode, holder,
+  load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, choiceExit, catchKind, tryFact, paramTest, testKind, valueRanges, blockEnd, countCode, holder,
   mergeParts, joinParts, holeOf, callFact, resultNode, typeArgumentTexts, unquote,
 };

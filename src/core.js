@@ -191,25 +191,39 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   wrapper types' own names, like Ok and Some in Rust
  * @property {boolean} classValues whether a class name can be passed to a function as a value, like Order in
  *   session.query(Order)
+ * @property {Map<string, string>} opNames standard-library and well-known API names, by called name or by dotted or
+ *   scoped path, with the canonical operation a call of them does to the data it is given, like MAP for map or Select,
+ *   PARSE for JSON.parse or serde_json::from_str, or CRASH for unwrap
+ * @property {boolean} bareFields whether a method reads and writes the fields of its class by their bare names, like
+ *   _orders in C#, so a name it does not declare can be a field
  */
 
 /**
  * The control and shape facts of one function that its events do not hold. Positions match its events.
  * @typedef {object} FlowFacts
- * @property {{pos: number, end: number, tests: string[], exits: string|null, conditionalOnParam: number|null,
- *   paramTruthy: boolean|null, node: object}[]} guards conditions, the names they read, how the guarded branch leaves
+ * @property {{pos: number, end: number, test: [number, number], kind: 'null'|'type'|'value', tests: string[],
+ *   values: [number, number][], binds: boolean, exits: string|null, conditionalOnParam: number|null,
+ *   paramTruthy: boolean|null, node: object}[]} guards conditions, where the condition is written, what it tests
+ *   ('null' for a value alone, negated or compared with null, None or undefined, or a check like IsNullOrEmpty or
+ *   is_none; 'type' for typeof, instanceof, isinstance or a type pattern; 'value' for anything else), the names it
+ *   reads, the parts of it that are each one value read whole (the whole condition or each element of a tuple),
+ *   whether the code goes on with the tested value itself (a match, let-else, if let or `?? throw`) rather than only
+ *   reading it in a condition, how the guarded branch leaves
  *   ('throw', 'return', 'break', 'continue' or null), and, when the condition tests one parameter alone, negated, or
  *   compared with a true, false or null literal, the index of that parameter and whether the guarded branch runs when
- *   the parameter is truthy (true) or falsy (false); paramTruthy is null when the guard has no such direction, as in
- *   a Rust match or `if let` on the parameter
+ *   the parameter is truthy (true) or falsy (false); paramTruthy is null when the guard has no such direction, as in a
+ *   Rust match or `if let` on the parameter
  * @property {{start: number, end: number, handles: boolean, catchKind: string, handlers: {type: string|null,
  *   kind: string}[], node: object}[]} tries guarded code and what its handlers do, each one 'empty', 'rethrow',
  *   'return' or 'other' with the error type it catches as written; catchKind is 'none' without a handler, the kind all
  *   handlers share, or 'mixed' when they differ
  * @property {{start: number, end: number, kind: 'transaction', call: CallDescriptor}[]} scopes code run inside a
  *   transaction
- * @property {{pos: number, node: object}[]} returns values the function itself returns; in the consistency input each
- *   has the type, literal shape and string parts of the returned value in place of its node
+ * @property {{pos: number, end: number, node: object}[]} returns values the function itself returns, from where they
+ *   start to where they end; in the consistency input each has the type, literal shape and string parts of the
+ *   returned value in place of its node
+ * @property {FlowSite[]} sites the places in the function's code, those inside nested functions included, where the
+ *   syntax alone shows what is done to a value
  * @property {CallFact[]} calls every call in the function, those inside nested functions included
  * @property {{name: string, type: string|null, attrs: string[], default: string|null}[]} params the parameters a
  *   caller passes as arguments, so params[i] lines up with a call descriptor's argIndex i in a method call
@@ -219,6 +233,24 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {string[]} attachments the decorators or attributes on the function
  * @property {(CallDescriptor & {argIndex: number, keyword?: string})|null} registration the call the function is
  *   passed to as an argument
+ */
+
+/**
+ * A place where the syntax alone shows what is done to a value. start and end are where the value in question is
+ * written, in the language's own offsets:
+ * - object: a literal object, dictionary, struct expression or object initializer, the whole of it
+ * - spread: a value spread or merged into another, like ...order, **order, `order with { }` or ..base
+ * - slice: a value sliced, like rows in rows[a:b], rows[a..b] or &rows[a..b]
+ * - comprehension: a list, set, dictionary or generator comprehension, the whole of it; filter tells whether it has an
+ *   if clause, map whether what it yields is more than the loop variable
+ * - ui: an expression put into markup, like {order.id} in JSX
+ * - throw: the value thrown or raised
+ * - write: the value assigned to a field, member or element; target is the left side as written, like this.orders
+ * - member: a read of a member through this or self, like this.orders or self.pending; target is the read as written
+ * - crash: a value asserted to be present, like order! in TypeScript or C#
+ * - propagate: a value whose error is handed to the caller, like the call before ? in Rust
+ * - swallow: a value whose result is dropped on purpose, like the value of `let _ = ...` in Rust
+ * @typedef {{kind: string, start: number, end: number, target?: string, filter?: boolean, map?: boolean}} FlowSite
  */
 
 /**
@@ -383,6 +415,37 @@ function lineIndex(text) {
       else high = mid - 1;
     }
     return low + 1;
+  };
+}
+
+/**
+ * Turns positions of the consistency input into 1-based line numbers. A position that falls after the last code on
+ * its line, or on a line with no code, gives the next line that holds code, since JavaScript positions start before
+ * the blanks and comments in front of a token. Only arrays are kept, not the text.
+ * @param {string} text
+ * @param {Uint8Array} flags 1 for each line (1-based) that holds code
+ * @returns {(pos: number) => number}
+ */
+function lineFinder(text, flags) {
+  const starts = [0];
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+  const codeEnds = new Int32Array(starts.length);
+  starts.forEach((start, index) => {
+    const end = index + 1 < starts.length ? starts[index + 1] - 1 : text.length;
+    codeEnds[index] = flags[index + 1] ? start + text.slice(start, end).trimEnd().length : -1;
+  });
+  const lineStarts = Int32Array.from(starts);
+  return (pos) => {
+    let low = 0;
+    let high = lineStarts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (lineStarts[mid] <= pos) low = mid;
+      else high = mid - 1;
+    }
+    let line = low;
+    while (line < lineStarts.length - 1 && (codeEnds[line] === -1 || pos >= codeEnds[line])) line += 1;
+    return line + 1;
   };
 }
 
@@ -683,9 +746,10 @@ function fileDeclarations(lang, root, file, lineOf) {
  * @param {Map<string, number>} intern shared subtree ids
  * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean,
- *   flow: {file: string, declarations: object[], bindings: Binding[], calls: CallFact[], functions: object[]}|null}}
- *   counted holds 1 for each code line that is read, by line number; flow is null unless options.consistency is set,
- *   and its calls are those outside any function, like route registrations at the top level of a file
+ *   flow: {file: string, declarations: object[], bindings: Binding[], calls: CallFact[], functions: object[],
+ *   lineAt?: (pos: number) => number}|null}} counted holds 1 for each code line that is read, by line number; flow is
+ *   null unless options.consistency is set, its calls are those outside any function, like route registrations at the
+ *   top level of a file, and lineAt turns a position of its events and facts into a line number
  */
 function fingerprint(lang, file, text, intern, options = {}) {
   const consistency = Boolean(options.consistency);
@@ -777,7 +841,7 @@ function fingerprint(lang, file, text, intern, options = {}) {
   };
   visit(root, '(top level)', true);
   const counted = readLines(view, root, lineOf, skip.ranges, flags);
-  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf), bindings: lang.bindings(root, file), calls: topCalls, functions } : null;
+  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf), bindings: lang.bindings(root, file), calls: topCalls, functions, lineAt: lineFinder(text, flags) } : null;
   return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false, flow };
 }
 

@@ -50,7 +50,18 @@ const VOCAB = {
   ]),
   wrapperCalls: new Set(['Ok', 'Some']),
   classValues: false,
+  opNames: new Map([
+    ['filter', 'FILTER'], ['filter_map', 'FILTER'], ['retain', 'FILTER'], ['map', 'MAP'], ['flat_map', 'MAP'], ['sort', 'SORT'], ['sort_by', 'SORT'],
+    ['sort_by_key', 'SORT'], ['sort_unstable', 'SORT'], ['skip', 'PAGINATE'], ['take', 'PAGINATE'], ['sum', 'AGGREGATE'], ['count', 'AGGREGATE'],
+    ['fold', 'AGGREGATE'], ['min', 'AGGREGATE'], ['max', 'AGGREGATE'], ['serde_json::from_str', 'PARSE'], ['serde_json::from_value', 'PARSE'],
+    ['serde_json::from_slice', 'PARSE'], ['parse', 'PARSE'], ['serde_json::to_string', 'SERIALIZE'], ['serde_json::to_value', 'SERIALIZE'],
+    ['serde_json::to_vec', 'SERIALIZE'], ['serde_json::to_string_pretty', 'SERIALIZE'], ['unwrap', 'CRASH'], ['expect', 'CRASH'],
+    ['map_err', 'CONVERT'], ['ok', 'SWALLOW'], ['unwrap_or_default', 'SWALLOW'], ['unwrap_or', 'SWALLOW'], ['unwrap_or_else', 'SWALLOW'],
+    ['ok_or', 'NULL_GUARD'], ['ok_or_else', 'NULL_GUARD'],
+  ]),
+  bareFields: false,
 };
+const TESTS = { type: /(?!)/, null: /\.is_none\s*\(\s*\)|\.is_some\s*\(\s*\)|\bNone\b|\bSome\s*\(/, joins: ['||', '&&'] };
 
 /** Set by sourceFiles: whether #[cfg(test)] items are read. */
 const options = { includeTests: false };
@@ -836,6 +847,50 @@ function isErrPattern(pattern) {
 }
 
 /**
+ * How a guarded branch leaves: as branchExit tells, or 'return' when its value is an error built with Err(...), like
+ * None => Err(AppError::NotFound) in a match that is returned. A branch taken for an Err pattern that only builds
+ * another Err converts the error rather than guarding, so it does not count that way.
+ * @param {object|null} branch
+ * @param {boolean} onErr whether the branch is taken for an Err pattern
+ * @returns {string|null}
+ */
+function guardExit(branch, onErr) {
+  const exit = branchExit(branch, exitOf);
+  if (exit || onErr || !branch) return exit;
+  let last = branch;
+  while (last && ['block', 'expression_statement'].includes(last.type)) {
+    const inner = last.namedNodes.filter((child) => !child.type.endsWith('comment'));
+    last = inner[inner.length - 1];
+  }
+  const called = last && last.type === 'call_expression' ? last.get('function') : null;
+  return called && called.text === 'Err' ? 'return' : null;
+}
+
+/**
+ * The block an if expression's else runs, or null when it has none or goes on with another if.
+ * @param {object} node the if_expression
+ * @returns {object|null}
+ */
+function elseBranch(node) {
+  const clause = node.get('alternative');
+  const inner = clause ? clause.namedNodes.find((child) => !child.type.endsWith('comment')) : null;
+  return inner && inner.type === 'block' ? inner : null;
+}
+
+/**
+ * What a guard tests from the pattern its branch is taken for: {kind: 'null'} for None or Some(...), or a tuple of
+ * them like (Some(name), Some(email)), {kind: 'value'} for any other pattern but Err(...), whose test kind the
+ * condition decides.
+ * @param {object|null} pattern
+ * @returns {{kind?: string}}
+ */
+function patternKind(pattern) {
+  if (!pattern || isErrPattern(pattern)) return {};
+  const parts = pattern.type === 'tuple_pattern' ? pattern.namedNodes.filter((item) => !item.type.endsWith('comment')) : [pattern];
+  return { kind: parts.length && parts.every((part) => /^(None|Some\s*\()/.test(part.text)) ? 'null' : 'value' };
+}
+
+/**
  * @param {object} node
  * @returns {boolean}
  */
@@ -877,7 +932,43 @@ function callFactOf(node, unwrap, reader = null) {
 }
 
 /**
- * The guards, Err handlers, transaction scopes, returns, parameters and attributes of a function.
+ * The site a node is, if the syntax alone shows what is done to a value there.
+ * @param {object} node
+ * @returns {import('../core').FlowSite|null}
+ */
+function siteOf(node) {
+  const { parent, child } = holder(node, WRAPPERS);
+  const first = node.namedNodes.find((item) => !item.type.endsWith('comment'));
+  switch (node.type) {
+    case 'struct_expression': return { kind: 'object', start: node.start, end: node.end };
+    case 'base_field_initializer': return first ? { kind: 'spread', start: first.start, end: first.end } : null;
+    case 'index_expression': {
+      const [value, index] = node.namedNodes.filter((item) => !item.type.endsWith('comment'));
+      return value && index && index.type === 'range_expression' ? { kind: 'slice', start: value.start, end: value.end } : null;
+    }
+    case 'try_expression': return first ? { kind: 'propagate', start: first.start, end: first.end } : null;
+    case 'let_declaration': {
+      const pattern = node.get('pattern');
+      const value = node.get('value');
+      return pattern && value && pattern.text === '_' ? { kind: 'swallow', start: value.start, end: value.end } : null;
+    }
+    case 'assignment_expression': {
+      const left = node.get('left');
+      const right = node.get('right');
+      return left && right && left.type === 'field_expression' ? { kind: 'write', target: left.text, start: right.start, end: right.end } : null;
+    }
+    case 'field_expression': {
+      const value = node.get('value');
+      const called = Boolean(methodCallOf(node));
+      const assigned = parent && ['assignment_expression', 'compound_assignment_expr'].includes(parent.type) && child.field === 'left';
+      return value && value.type === 'self' && !called && !assigned ? { kind: 'member', target: node.text, start: node.start, end: node.end } : null;
+    }
+    default: return null;
+  }
+}
+
+/**
+ * The guards, Err handlers, transaction scopes, returns, sites, parameters and attributes of a function.
  * @param {object} fn
  * @param {Function} unwrap
  * @returns {import('../core').FlowFacts}
@@ -895,13 +986,24 @@ function flowFacts(fn, unwrap) {
       if (node.type === 'if_expression') {
         const condition = node.get('condition');
         const pattern = condition && condition.type === 'let_condition';
-        return { test: pattern ? condition.get('value') : condition, exits: branchExit(node.get('consequence'), exitOf), runsWhen: pattern ? null : true };
+        const onErr = pattern && isErrPattern(condition.get('pattern'));
+        const test = pattern ? condition.get('value') : condition;
+        const exits = guardExit(node.get('consequence'), onErr);
+        if (exits || onErr || (pattern && /^Ok\s*\(/.test(condition.get('pattern').text))) return { test, exits, runsWhen: pattern ? null : true, binds: pattern };
+        const otherwise = guardExit(elseBranch(node), false);
+        return otherwise ? { test, exits: otherwise, runsWhen: pattern ? null : false, binds: pattern, ...(pattern ? patternKind(condition.get('pattern')) : {}) } : { test, exits, runsWhen: pattern ? null : true, binds: pattern };
+      }
+      if (node.type === 'let_declaration' && node.get('alternative') && node.get('value')) {
+        return { test: node.get('value'), exits: guardExit(node.get('alternative'), false), runsWhen: null, binds: true, ...patternKind(node.get('pattern')) };
       }
       const match = node.type === 'match_arm' && node.parent && node.parent.parent;
-      const exits = match && match.type === 'match_expression' ? branchExit(node.get('value'), exitOf) : null;
-      return exits ? { test: match.get('value'), exits, runsWhen: null } : null;
+      const pattern = node.get('pattern');
+      const exits = match && match.type === 'match_expression' ? guardExit(node.get('value'), isErrPattern(pattern)) : null;
+      return exits ? { test: match.get('value'), exits, runsWhen: null, binds: true, ...patternKind(pattern) } : null;
     },
     subject: (test) => paramTest(test, unwrap),
+    tests: TESTS,
+    siteOf,
     tryOf: (node) => {
       if (node.type === 'match_expression') {
         const value = node.get('value');

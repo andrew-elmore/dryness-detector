@@ -1,7 +1,7 @@
 const path = require('path');
 const ts = require('typescript');
 const { KNOWN, GLOBAL_OBJECTS } = require('./javascript-known');
-const { pathOf, mergeParts, joinParts, callFact } = require('./treesitter');
+const { pathOf, mergeParts, joinParts, callFact, testKind, valueRanges } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const SCRIPT_KINDS = {
@@ -29,7 +29,14 @@ const VOCAB = {
   asyncCalls: new Set(['Promise', 'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask', 'requestAnimationFrame', 'timers', 'timers/promises', 'node:timers', 'node:timers/promises']),
   wrapperCalls: new Set(),
   classValues: true,
+  opNames: new Map([
+    ['JSON.parse', 'PARSE'], ['parseInt', 'PARSE'], ['parseFloat', 'PARSE'], ['Number', 'PARSE'], ['BigInt', 'PARSE'], ['json', 'PARSE'],
+    ['JSON.stringify', 'SERIALIZE'], ['map', 'MAP'], ['flatMap', 'MAP'], ['filter', 'FILTER'], ['sort', 'SORT'], ['toSorted', 'SORT'],
+    ['slice', 'PAGINATE'], ['limit', 'PAGINATE'], ['offset', 'PAGINATE'], ['skip', 'PAGINATE'], ['take', 'PAGINATE'], ['reduce', 'AGGREGATE'], ['reduceRight', 'AGGREGATE'], ['Object.assign', 'MERGE'], ['catch', 'HANDLE'],
+  ]),
+  bareFields: false,
 };
+const TESTS = { type: /\btypeof\b|\binstanceof\b|\bArray\.isArray\s*\(/, null: /[!=]==?\s*(null|undefined)\b|\b(null|undefined)\s*[!=]==?/, joins: ['||', '&&'] };
 
 /**
  * @param {ts.Node} node
@@ -719,7 +726,59 @@ function callFactOf(node) {
 }
 
 /**
- * The guards, error handlers, transaction scopes, returns, parameters and decorators of a function.
+ * Whether a node is the function a call calls, like this.load in this.load().
+ * @param {ts.Node} node
+ * @returns {boolean}
+ */
+function isCallee(node) {
+  const { parent, child } = outerOf(node);
+  return Boolean(parent) && ts.isCallExpression(parent) && parent.expression === child;
+}
+
+/**
+ * Whether a node is the left side of an assignment.
+ * @param {ts.Node} node
+ * @returns {boolean}
+ */
+function isAssigned(node) {
+  const { parent, child } = outerOf(node);
+  return Boolean(parent) && isAssignment(parent) && parent.left === child;
+}
+
+/**
+ * The site a node is, if the syntax alone shows what is done to a value there.
+ * @param {ts.Node} node
+ * @returns {import('../core').FlowSite|null}
+ */
+function siteOf(node) {
+  if (ts.isObjectLiteralExpression(node)) return { kind: 'object', start: node.pos, end: node.end };
+  if (ts.isSpreadAssignment(node) || (ts.isSpreadElement(node) && ts.isArrayLiteralExpression(node.parent))) return { kind: 'spread', start: node.expression.pos, end: node.expression.end };
+  if (ts.isNonNullExpression(node)) return { kind: 'crash', start: node.expression.pos, end: node.expression.end };
+  if ((ts.isJsxExpression(node) && node.expression) || ts.isJsxSpreadAttribute(node)) return { kind: 'ui', start: node.pos, end: node.end };
+  if (ts.isThrowStatement(node) && node.expression) return { kind: 'throw', start: node.expression.pos, end: node.expression.end };
+  if (isAssignment(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    const left = unwrap(node.left);
+    if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) return { kind: 'write', target: left.getText(), start: node.right.pos, end: node.right.end };
+  }
+  if (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword && !isCallee(node) && !isAssigned(node)) return { kind: 'member', target: node.getText(), start: node.pos, end: node.end };
+  return null;
+}
+
+/**
+ * Whether a node is the value a function returns: the expression of a return statement or the body of an arrow
+ * function.
+ * @param {ts.Node} node
+ * @returns {boolean}
+ */
+function isReturned(node) {
+  const { parent, child } = outerOf(node);
+  return Boolean(parent) && (ts.isReturnStatement(parent) || (ts.isArrowFunction(parent) && parent.body === child));
+}
+
+/**
+ * The guards, error handlers, transaction scopes, returns, sites, parameters and decorators of a function. A returned
+ * choice, like `return user ? res.json(user) : res.status(404).end()`, is a guard when only one branch reads what its
+ * test reads: the other branch is the way out.
  * @param {ts.Node} fn
  * @returns {import('../core').FlowFacts}
  */
@@ -733,7 +792,7 @@ function flowFacts(fn) {
   const self = all.length && all[0].name === 'this' ? all[0] : null;
   const params = self ? all.slice(1) : all;
   const found = argumentOf(fn);
-  const facts = { guards: [], tries: [], scopes: [], returns: [], calls: [], params, receiver: self && { name: self.name, type: self.type }, attachments: decoratorsOf(fn), registration: found ? { ...describeCall(found.call), argIndex: found.index } : null };
+  const facts = { guards: [], tries: [], scopes: [], returns: [], calls: [], sites: [], params, receiver: self && { name: self.name, type: self.type }, attachments: decoratorsOf(fn), registration: found ? { ...describeCall(found.call), argIndex: found.index } : null };
   const names = (expression) => {
     const seen = new Set();
     const visit = (node) => {
@@ -743,21 +802,30 @@ function flowFacts(fn) {
     visit(expression);
     return [...seen];
   };
-  if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, node: fn.body });
+  const guard = (node, test, exits, runsWhen) => {
+    const subject = paramTest(test);
+    const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
+    facts.guards.push({ pos: node.pos, end: node.end, test: [test.pos, test.end], kind: testKind(test.getText(), TESTS), tests: names(test), values: valueRanges(test.getFullText(), test.pos), binds: false, exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: index === -1 ? null : subject.truthy === runsWhen, node });
+  };
+  if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, end: fn.body.end, node: fn.body });
   const visit = (node, own) => {
     const call = callFactOf(node);
     if (call) facts.calls.push(call);
+    const site = siteOf(node);
+    if (site) facts.sites.push(site);
     if (ts.isIfStatement(node)) {
-      const subject = paramTest(node.expression);
-      const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
-      facts.guards.push({ pos: node.pos, end: node.end, tests: names(node.expression), exits: branchExit(node.thenStatement), conditionalOnParam: index === -1 ? null : index, paramTruthy: index === -1 ? null : subject.truthy, node });
+      guard(node, node.expression, branchExit(node.thenStatement), true);
+    } else if (ts.isConditionalExpression(node) && isReturned(node)) {
+      const tested = new Set(names(node.condition));
+      const [whenTrue, whenFalse] = [node.whenTrue, node.whenFalse].map((branch) => names(branch).some((name) => tested.has(name)));
+      if (whenTrue !== whenFalse) guard(node, node.condition, 'return', !whenTrue);
     } else if (ts.isTryStatement(node)) {
       const clause = node.catchClause;
       const declared = clause && clause.variableDeclaration && clause.variableDeclaration.type;
       const handlers = clause ? [{ type: declared ? declared.getText() : null, kind: catchKind(clause) }] : [];
       facts.tries.push({ start: node.tryBlock.pos, end: node.tryBlock.end, handles: handlers.length > 0, catchKind: handlers.length ? handlers[0].kind : 'none', handlers, node });
     } else if (ts.isReturnStatement(node) && own) {
-      facts.returns.push({ pos: (node.expression || node).pos, node: node.expression || node });
+      facts.returns.push({ pos: (node.expression || node).pos, end: (node.expression || node).end, node: node.expression || node });
     } else if (ts.isCallExpression(node) && TRANSACTION_CALL.test(calledName(node.expression))) {
       const scope = transactionScope(node);
       if (scope) facts.scopes.push({ ...scope, kind: 'transaction', call: describeCall(node) });

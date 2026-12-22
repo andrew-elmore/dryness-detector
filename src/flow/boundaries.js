@@ -8,6 +8,7 @@ const NOT_TABLES = new Set(['set', 'select', 'where', 'values', 'lateral', 'only
 const PLACEHOLDER = /\{[^{}]*\}|<[^<>]*>|:[A-Za-z_]\w*/g;
 const ATTACHMENT_CALL = /([A-Za-z_][\w.:]*)\s*(?:\(\s*(?:([A-Za-z_]\w*)\s*[:=]\s*)?[rRbBuUfF@$]*(["'`])((?:\\.|(?!\3)[^\\])*)\3)?/g;
 const CTE_NAME = /(?:\bwith\s+(?:recursive\s+)?|,\s*)(\w+)(?:\s*\([^)]*\))?\s+as\s*\(/gi;
+const SQL_PAGE = /\b(limit|offset)\s+[\w$:?@{(%]|\bfetch\s+(first|next)\b|\bselect\s+(distinct\s+)?top\b/i;
 
 /**
  * The HTTP verb a name says, from its first or last word, like GET for get, MapGet, HttpGet or GetAsync.
@@ -97,9 +98,10 @@ function locatorOf(fact, params) {
  * The statement verb and the tables of a SQL text, or null when the text is not SQL. A statement that starts with
  * WITH takes the verb of the first INSERT, UPDATE, DELETE or MERGE in it, or SELECT, and the names its WITH clause
  * defines are not tables. A name with a value put right after it, written ?, like orders_? for orders_${year}, is not a
- * table either, since the value is part of the name.
+ * table either, since the value is part of the name. paged says whether the statement returns one page of its rows,
+ * through LIMIT, OFFSET, FETCH FIRST or NEXT, or SELECT TOP.
  * @param {string|null} text
- * @returns {{verb: 'select'|'insert'|'update'|'delete'|'merge', tables: string[]}|null}
+ * @returns {{verb: 'select'|'insert'|'update'|'delete'|'merge', tables: string[], paged: boolean}|null}
  */
 function sqlOf(text) {
   if (typeof text !== 'string' || !SQL.test(text)) return null;
@@ -112,7 +114,7 @@ function sqlOf(text) {
     const table = match[2].split('.').pop().replace(/[`"[\]\s]/g, '').toLowerCase();
     if (!NOT_TABLES.has(table) && !defined.has(table) && !tables.includes(table)) tables.push(table);
   }
-  return { verb, tables };
+  return { verb, tables, paged: SQL_PAGE.test(text) };
 }
 
 /**

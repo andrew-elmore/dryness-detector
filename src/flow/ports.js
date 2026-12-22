@@ -65,6 +65,7 @@ const MANY_USES = new Set([
  *   file open mode, data going in or the result going on, or a name that says a write on its own
  * @property {'one'|'many'|null} cardinality
  * @property {string[]} tables the store tables or entity sets the chain names
+ * @property {boolean} paged whether a SQL text of the chain returns one page of rows, like one with LIMIT
  * @property {string[]} entities the declared records the chain names
  * @property {string|null} endpoint the normalized URL of an HTTP call
  * @property {string|null} template the URL of an HTTP call with {i} for parameters a caller fills in
@@ -699,16 +700,16 @@ function heldRecords(field, vocab, context) {
  * @param {Map<string, object>} binders the function that binds each name the function can see
  * @param {PortContext} context
  * @param {ModuleIndex} modules
- * @returns {{kinds: Set<string>, tables: string[], sqlVerb: string|null, entities: string[], endpoint: string|null,
- *   template: string|null, stdlib: string|null, stdlibName: string|null, noun: string|null, method: string|null,
- *   bare: boolean, lent: string[], waits: boolean}} stdlib is the kind of standard-library I/O and stdlibName the name
- *   it was matched by; method the HTTP method the chain names; bare whether the URL is the one argument of the chain's
+ * @returns {{kinds: Set<string>, tables: string[], sqlVerb: string|null, paged: boolean, entities: string[],
+ *   endpoint: string|null, template: string|null, stdlib: string|null, stdlibName: string|null, noun: string|null,
+ *   method: string|null, bare: boolean, lent: string[], waits: boolean}} paged is whether its SQL returns one page of
+ *   rows; stdlib is the kind of standard-library I/O and stdlibName the name it was matched by; method the HTTP method the chain names; bare whether the URL is the one argument of the chain's
  *   first call; lent the file and place keys of the constructor calls whose arguments were read; waits whether the
  *   chain only schedules, waits for or combines work, like Promise.all or Task.Delay, and so is no port call
  */
 function evidenceOf(chain, fn, root, typed, binders, context, modules) {
   const vocab = context.vocabOf(fn.file);
-  const found = { kinds: new Set(), tables: [], sqlVerb: null, entities: [], endpoint: null, template: null, stdlib: null, stdlibName: null, noun: null, method: null, bare: false, lent: [], waits: false };
+  const found = { kinds: new Set(), tables: [], sqlVerb: null, paged: false, entities: [], endpoint: null, template: null, stdlib: null, stdlibName: null, noun: null, method: null, bare: false, lent: [], waits: false };
   const addEntity = (name) => name && !found.entities.includes(name) && found.entities.push(name);
   const params = fn.params.map((param) => param.name);
   const names = rootNames(root, typed);
@@ -738,6 +739,7 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
       if (sql) {
         found.kinds.add('sql');
         found.sqlVerb = found.sqlVerb || sql.verb;
+        found.paged = found.paged || sql.paged;
         sql.tables.filter((table) => !found.tables.includes(table)).forEach((table) => found.tables.push(table));
       }
     }
@@ -1500,6 +1502,7 @@ function findPorts(functions, context) {
         ...directionOf(chain, fn, port, found, held, context, vocab),
         cardinality: cardinalityOf(chain, fn, found.entities, port.class === 'http' ? found.endpoint : null, context, vocab),
         tables: found.tables,
+        paged: found.paged,
         entities: found.entities,
         endpoint: port.class === 'http' ? found.endpoint : null,
         template: port.class === 'http' ? found.template : null,
@@ -1509,4 +1512,4 @@ function findPorts(functions, context) {
   return { ports, calls };
 }
 
-module.exports = { findPorts, dataHolder, bindersOf };
+module.exports = { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey };
