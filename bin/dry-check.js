@@ -4,34 +4,56 @@ const path = require('path');
 const { repoInfo, resolveRefs, workingFiles, treeFiles, readBlobs, changedLines } = require('../src/git');
 const { sourceFiles, prepare, extractUnits } = require('../src/extract');
 const { analyze } = require('../src/analyze');
-const { analyzeLifecycles } = require('../src/lifecycle');
 const { buildFlows } = require('../src/flow/flows');
+const { OPS } = require('../src/flow/taxonomy');
 const { commonSteps } = require('../src/sequence');
-const { analyzeConsistency } = require('../src/consistency');
-const javascript = require('../src/languages/javascript');
+const { analyzeConsistency, RULES } = require('../src/consistency');
 
 const MIN_GROWTH = 1;
 const CONFIG_FILE = '.drycheckrc.json';
-const DEFAULTS = { base: 'develop', threshold: 0.8, minLines: 6, includeTests: false, maxDuplication: null };
-const CONFIG_TYPES = { base: 'string', threshold: 'number', minLines: 'number', includeTests: 'boolean', maxDuplication: 'number' };
+const CHECKS = ['duplication', 'consistency'];
+const DEFAULTS = { base: 'develop', threshold: 0.8, minLines: 6, includeTests: false, maxDuplication: null, maxInconsistency: null, consistency: {} };
+const CONFIG_TYPES = { base: 'string', threshold: 'number', minLines: 'number', includeTests: 'boolean', maxDuplication: 'number', maxInconsistency: 'number', consistency: 'object' };
+const CONSISTENCY_TYPES = {
+  minGroup: 'count',
+  minFunctions: 'count',
+  minFiles: 'count',
+  heuristicMinGroup: 'count',
+  usualShare: 'share',
+  orderShare: 'share',
+  rareShare: 'share',
+  rules: 'levels',
+  assume: 'operation lists',
+  ports: 'list',
+  boundaries: 'boundary lists',
+  ops: 'operation lists',
+  crossLanguage: 'boolean',
+};
+const LEVEL_NAMES = ['gate', 'review', 'off'];
+const BOUNDARY_KINDS = ['store.read', 'store.write', 'entry'];
 
 const USAGE = `Usage: dry-check [base-branch] [options]
        dry-check --all [options]
-       dry-check --lifecycle [--json] [--include-tests]
        dry-check --flows [--json] [--include-tests]
 
-Scores how much near-duplicate code the current branch has compared with
-base-branch (default: develop), and lists the functions the branch added or
-changed that closely match other code in the repo, whole functions or copied blocks. Lower scores are drier.
+Runs two checks. Duplication scores how much near-duplicate code there is.
+Consistency follows each piece of data from where it enters to where it leaves,
+puts flows of the same kind in groups, and lists the flows that are handled
+differently from the usual way of their group. Good code passes both.
+
+With a base branch (default: develop), the duplication part compares the current
+branch with base-branch and lists the functions the branch added or changed that
+closely match other code in the repo, whole functions or copied blocks. Lower
+scores are drier. The consistency part checks the current branch.
 Reads JavaScript, TypeScript, Python, C# and Rust (C#, Python and Rust need Node 18+).
 
-With --all there is no comparison: it scores the whole codebase as it is now
-and lists every group of near-duplicate functions, biggest savings first.
+With --all there is no comparison: it checks the whole codebase as it is now
+and lists every group of near-duplicate functions, biggest savings first, and
+every data flow that differs from the usual way of its group.
 
 Options:
   --all               check the whole codebase instead of comparing with a branch
-  --lifecycle         check how JavaScript and TypeScript load, keep and show server
-                      data, and list the places that do it differently from the rest
+  --only <check>      run one check only: duplication or consistency
   --flows             list every data flow inside each function of the whole codebase:
                       where the data enters, what is done to it, where it leaves,
                       how many records it holds, and the file and line; then each flow
@@ -41,31 +63,46 @@ Options:
                       flows are read)
   --threshold <0-1>   how alike two functions must be to count (default 0.8)
   --min-lines <n>     ignore functions shorter than this many code lines (default 6)
+  --min-group <n>     the fewest data flows a group must have to be judged (default 6)
+  --usual <0-1>       the share of a group's flows that makes a step the usual way
+                      (default 0.8)
   --include-tests     also check test files
   --no-include-tests  skip test files, even when the config file includes them
   --max-duplication <percent>
                       fail when more than this percent of the code is near-copies
+  --max-inconsistency <percent>
+                      fail when more than this percent of the compared data flows
+                      differ from the usual way of their group
   --config <file>     read options from this file (default: ${CONFIG_FILE} at the repo root)
   --json              print the result as JSON
   -h, --help          show this help
 
-Options on the command line override the config file.
+Options on the command line override the config file. The config file can also
+hold a "consistency" object with the group sizes and shares (minGroup,
+minFunctions, minFiles, heuristicMinGroup, usualShare, orderShare, rareShare),
+rule levels (rules), steps done out of view (assume), ports, store boundaries and
+entries (boundaries), calls that do a step (ops) and crossLanguage.
 
 A "dry-check-ignore" comment leaves out the function below it, and a file with a
 "dry-check-ignore-file" comment is not read.
 
-Exit code is 1 when the branch scores worse than the base, or when the
-duplication is above --max-duplication; 0 otherwise. It is 2 when the check
-cannot run, like for a bad option, a bad config file or a missing branch.`;
+Exit code is 1 when the duplication is above --max-duplication, when the
+inconsistency is above --max-inconsistency, or when the branch scores worse
+than the base; 0 otherwise. Consistency changes the exit code only when
+--max-inconsistency (or maxInconsistency in the config file) is set. With
+--only, only that check decides. It is 2 when the check cannot run, like for a
+bad option, a bad config file or a missing branch.`;
 
 /**
  * Reads the command line. Only the options it gives are set, so they can override the config file.
  * @param {string[]} argv
- * @returns {{all: boolean, lifecycle: boolean, flows: boolean, json: boolean, help: boolean, config: string|null, given: object}}
+ * @returns {{all: boolean, flows: boolean, json: boolean, help: boolean, only: string|null, config: string|null,
+ *   given: object}}
  */
 function parseArgs(argv) {
-  const options = { all: false, lifecycle: false, flows: false, json: false, help: false, config: null, given: {} };
+  const options = { all: false, flows: false, json: false, help: false, only: null, config: null, given: {} };
   const { given } = options;
+  const consistency = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -80,18 +117,93 @@ function parseArgs(argv) {
     if (arg === '-h' || arg === '--help') options.help = true;
     else if (arg === '--json') options.json = true;
     else if (arg === '--all') options.all = true;
-    else if (arg === '--lifecycle') options.lifecycle = true;
     else if (arg === '--flows') options.flows = true;
+    else if (arg === '--only') options.only = value();
     else if (arg === '--include-tests') given.includeTests = true;
     else if (arg === '--no-include-tests') given.includeTests = false;
     else if (arg === '--threshold') given.threshold = number();
     else if (arg === '--min-lines') given.minLines = number();
     else if (arg === '--max-duplication') given.maxDuplication = number();
+    else if (arg === '--max-inconsistency') given.maxInconsistency = number();
+    else if (arg === '--min-group') consistency.minGroup = number();
+    else if (arg === '--usual') consistency.usualShare = number();
     else if (arg === '--config') options.config = value();
     else if (arg.startsWith('-')) throw new Error(`Unknown option ${arg}`);
     else given.base = arg;
   }
+  if (options.only !== null && !CHECKS.includes(options.only)) throw new Error(`--only must be ${CHECKS.join(' or ')}`);
+  if (Object.keys(consistency).length) given.consistency = consistency;
   return options;
+}
+
+/**
+ * Whether a value is a plain JSON object.
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Whether a value is a list of strings.
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isList(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+/**
+ * Whether a rule level key names a rule the consistency check has: a rule, or a rule and the operations it is about,
+ * like missing-step:PAGINATE, step-order:FILTER>PAGINATE or extra-step:SQL.
+ * @param {string} key
+ * @returns {boolean}
+ */
+function isRuleKey(key) {
+  const [rule, about, ...rest] = key.split(':');
+  if (!RULES.includes(rule) || rest.length) return false;
+  return about === undefined || about.split('>').every((op) => OPS.includes(op) || op === 'SQL');
+}
+
+/**
+ * Why one key of the consistency object of the config file is not valid, or null when it is: numbers must be
+ * numbers, rules must map known rule keys to gate, review or off, assume and ops must map operations to lists of
+ * strings, ports must be a list of strings, boundaries must map store.read, store.write and entry to lists of strings,
+ * and crossLanguage must be true or false.
+ * @param {string} type from CONSISTENCY_TYPES
+ * @param {*} value
+ * @returns {string|null}
+ */
+function consistencyError(type, value) {
+  if (type === 'count' || type === 'share') return typeof value === 'number' ? null : 'must be a number';
+  if (type === 'boolean') return typeof value === 'boolean' ? null : 'must be a boolean';
+  if (type === 'list') return isList(value) ? null : 'must be a list of strings';
+  if (!isObject(value)) return 'must be an object';
+  const entries = Object.entries(value);
+  if (type === 'levels') {
+    const key = entries.find(([name]) => !isRuleKey(name));
+    if (key) return `has an unknown rule "${key[0]}"`;
+    return entries.every(([, level]) => LEVEL_NAMES.includes(level)) ? null : `levels must be ${LEVEL_NAMES.join(', ')}`;
+  }
+  const names = type === 'boundary lists' ? BOUNDARY_KINDS : OPS;
+  const key = entries.find(([name]) => !names.includes(name));
+  if (key) return `has an unknown ${type === 'boundary lists' ? 'boundary' : 'operation'} "${key[0]}"`;
+  return entries.every(([, list]) => isList(list)) ? null : 'values must be lists of strings';
+}
+
+/**
+ * Checks the consistency object of the config file key by key, as strictly as the top-level keys: an unknown key or
+ * a value of the wrong type is an error.
+ * @param {string} where the config file
+ * @param {object} value
+ */
+function checkConsistencyConfig(where, value) {
+  for (const [key, item] of Object.entries(value)) {
+    if (!Object.prototype.hasOwnProperty.call(CONSISTENCY_TYPES, key)) throw new Error(`${where}: unknown option "consistency.${key}"`);
+    const error = consistencyError(CONSISTENCY_TYPES[key], item);
+    if (error) throw new Error(`${where}: "consistency.${key}" ${error}`);
+  }
 }
 
 /**
@@ -105,30 +217,63 @@ function readConfig(root, file) {
   if (!file && !fs.existsSync(where)) return {};
   let config;
   try {
-    config = JSON.parse(fs.readFileSync(where, 'utf8').replace(/^\uFEFF/, ''));
+    config = JSON.parse(fs.readFileSync(where, 'utf8').replace(/^﻿/, ''));
   } catch (error) {
     throw new Error(`Could not read ${where}: ${error.message}`);
   }
-  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${where} must hold a JSON object`);
+  if (!isObject(config)) throw new Error(`${where} must hold a JSON object`);
   for (const [key, value] of Object.entries(config)) {
     if (!Object.prototype.hasOwnProperty.call(CONFIG_TYPES, key)) throw new Error(`${where}: unknown option "${key}"`);
-    if (typeof value !== CONFIG_TYPES[key]) throw new Error(`${where}: "${key}" must be a ${CONFIG_TYPES[key]}`);
+    if (CONFIG_TYPES[key] === 'object' ? !isObject(value) : typeof value !== CONFIG_TYPES[key]) throw new Error(`${where}: "${key}" must be a${CONFIG_TYPES[key] === 'object' ? 'n' : ''} ${CONFIG_TYPES[key]}`);
   }
+  if (config.consistency) checkConsistencyConfig(where, config.consistency);
   return config;
 }
 
 /**
- * The options to run with: the defaults, then the config file, then the command line.
+ * Checks the ranges of the consistency settings: group sizes are whole numbers of 1 or more, usualShare and
+ * orderShare are above 0 and at most 1, and rareShare is at least 0 and below 1.
+ * @param {object} settings
+ */
+function checkConsistencyRanges(settings) {
+  for (const key of Object.keys(CONSISTENCY_TYPES).filter((name) => CONSISTENCY_TYPES[name] === 'count')) {
+    if (key in settings && !(Number.isInteger(settings[key]) && settings[key] >= 1)) throw new Error(`${key} must be a whole number, 1 or more`);
+  }
+  for (const key of ['usualShare', 'orderShare']) {
+    if (key in settings && !(settings[key] > 0 && settings[key] <= 1)) throw new Error(`${key} must be between 0 and 1`);
+  }
+  if ('rareShare' in settings && !(settings.rareShare >= 0 && settings.rareShare < 1)) throw new Error('rareShare must be from 0 to below 1');
+}
+
+/**
+ * The options to run with: the defaults, then the config file, then the command line. The consistency settings are
+ * merged the same way, key by key.
  * @param {object} args from parseArgs
  * @param {string} root
- * @returns {{base: string, all: boolean, lifecycle: boolean, flows: boolean, threshold: number, minLines: number, includeTests: boolean, maxDuplication: number|null, json: boolean}}
+ * @returns {{base: string, all: boolean, flows: boolean, only: string|null, threshold: number, minLines: number,
+ *   includeTests: boolean, maxDuplication: number|null, maxInconsistency: number|null, consistency: object,
+ *   json: boolean}}
  */
 function resolveOptions(args, root) {
-  const options = { ...DEFAULTS, ...readConfig(root, args.config), ...args.given, all: args.all, lifecycle: args.lifecycle, flows: args.flows, json: args.json };
+  const config = readConfig(root, args.config);
+  const consistency = { ...(config.consistency || {}), ...(args.given.consistency || {}) };
+  const options = { ...DEFAULTS, ...config, ...args.given, consistency, all: args.all, flows: args.flows, only: args.only, json: args.json };
   if (!(options.threshold > 0 && options.threshold <= 1)) throw new Error('threshold must be between 0 and 1');
   if (!(options.minLines >= 1)) throw new Error('minLines must be 1 or more');
   if (options.maxDuplication !== null && !(options.maxDuplication >= 0 && options.maxDuplication <= 100)) throw new Error('maxDuplication must be a percent from 0 to 100');
+  if (options.maxInconsistency !== null && !(options.maxInconsistency >= 0 && options.maxInconsistency <= 100)) throw new Error('maxInconsistency must be a percent from 0 to 100');
+  checkConsistencyRanges(consistency);
   return options;
+}
+
+/**
+ * Whether a run includes a check: every check runs unless --only names another.
+ * @param {{only: string|null}} options
+ * @param {string} check duplication or consistency
+ * @returns {boolean}
+ */
+function runs(options, check) {
+  return options.only === null || options.only === check;
 }
 
 /**
@@ -264,26 +409,107 @@ function percent(value) {
 }
 
 /**
+ * The consistency check of a set of files: their flows, built with the ports, store boundaries, entries and
+ * operations the configuration names, compared with its thresholds, rule levels and assumed steps, and whether the
+ * inconsistency is within the limit. With no limit it always passes.
+ * @param {object[]} parts the consistency input of every file
+ * @param {object} options
+ * @returns {ReturnType<typeof analyzeConsistency> & {maxInconsistency: number|null, passed: boolean}}
+ */
+function checkConsistency(parts, options) {
+  const result = analyzeConsistency({ flows: buildFlows(parts, options.consistency), options: options.consistency });
+  return { ...result, maxInconsistency: options.maxInconsistency, passed: withinLimit(result.inconsistency, options.maxInconsistency) };
+}
+
+/**
+ * The inconsistency as the headline shows it: the percent, how many data flows were compared, the share of flows
+ * that are resolved, whether any group was large enough to judge, and the limit.
+ * @param {ReturnType<typeof checkConsistency>} check
+ * @returns {string}
+ */
+function inconsistencyText(check) {
+  const judged = check.judgedGroups ? '' : '; no group of flows is large enough to judge';
+  return `${check.inconsistency.toFixed(2)}% of ${check.eligible} compared data flows (${percent(check.resolvedShare)} of flows resolved${judged})${limitText(check.maxInconsistency, check.passed)}`;
+}
+
+/**
+ * The first line of a consistency finding: its rule, what differs, and the function and place, or the group for a
+ * finding about a whole group.
+ * @param {object} finding
+ * @returns {string}
+ */
+function findingTitle(finding) {
+  if (!finding.file) return `${finding.rule}: ${finding.group}`;
+  const what = [...finding.missing, ...finding.extra, ...(finding.order.length ? [finding.order.join(' before ')] : [])].join(', ');
+  return `${finding.rule}${what ? ` ${what}` : ''}: ${finding.function} (${finding.file}:${finding.line})`;
+}
+
+/**
+ * Consistency findings as the report lists them: numbered, each with its explanation.
+ * @param {object[]} list
+ * @returns {string[]}
+ */
+function findingLines(list) {
+  return list.flatMap((finding, index) => ['', `${index + 1}. ${findingTitle(finding)}`, ...finding.text.map((line) => `   ${line}`)]);
+}
+
+/**
+ * The consistency part of the report: the findings that count, then those listed for review only.
+ * @param {ReturnType<typeof checkConsistency>} check
+ * @returns {string[]}
+ */
+function consistencyLines(check) {
+  const count = check.findings.length;
+  const out = [count ? `${check.deviating} of ${check.eligible} compared data flows differ from the usual way of their group (${count} finding${count === 1 ? '' : 's'}):` : 'No compared data flow differs from the usual way of its group.'];
+  out.push(...findingLines(check.findings));
+  if (check.review.length) out.push('', `${check.review.length} more for review, not counted in the percent:`, ...findingLines(check.review));
+  return out;
+}
+
+/**
+ * The notes under the headline that say how to read each number shown.
+ * @param {object} report
+ * @returns {string[]}
+ */
+function headlineNotes(report) {
+  return [
+    ...(report.result ? ['The score is roughly how many lines of code are near-copies of other code. Lower is drier.'] : []),
+    ...(report.consistency ? ['The inconsistency is the share of compared data flows that differ from the usual way of their group. Lower is more consistent.'] : []),
+  ];
+}
+
+/**
  * @param {object} report
  * @returns {string}
  */
 function formatReport(report) {
   const out = [];
-  const { refs, baseScore, branchScore, items, counts } = report;
-  const delta = branchScore - baseScore;
-  const verdict = delta > 0.05 ? 'worse' : delta < -0.05 ? 'better' : 'no change';
+  const { refs, counts, result } = report;
   out.push(`DRY check: ${refs.branch} vs ${refs.baseRef} (compared from ${refs.mergeBase.slice(0, 8)}, where this branch left ${refs.baseRef})`);
-  out.push(`Read ${counts.files} files, ${counts.functions} functions of ${report.options.minLines}+ code lines, ${counts.touched} of them added or changed on this branch.`);
+  out.push(result ? `Read ${counts.files} files, ${counts.functions} functions of ${report.options.minLines}+ code lines, ${counts.touched} of them added or changed on this branch.` : `Read ${counts.files} files.`);
   out.push('');
-  out.push(`Score  ${refs.baseRef}: ${fixed(baseScore)}   this branch: ${fixed(branchScore)}   change: ${delta >= 0 ? '+' : ''}${fixed(delta)} (${verdict})`);
-  out.push(`Duplication  ${refs.baseRef}: ${report.duplication.base.toFixed(2)}% of ${report.codeLines.base} code lines   this branch: ${report.duplication.branch.toFixed(2)}% of ${report.codeLines.branch}${limitText(report.options.maxDuplication, report.withinLimit)}`);
-  out.push('The score is roughly how many lines of code are near-copies of other code. Lower is drier.');
-  out.push('');
-  if (!items.length) {
-    out.push('Nothing this branch added or changed closely matches other code.');
-    return out.join('\n');
+  if (result) {
+    const delta = report.branchScore - report.baseScore;
+    const verdict = delta > 0.05 ? 'worse' : delta < -0.05 ? 'better' : 'no change';
+    out.push(`Score  ${refs.baseRef}: ${fixed(report.baseScore)}   this branch: ${fixed(report.branchScore)}   change: ${delta >= 0 ? '+' : ''}${fixed(delta)} (${verdict})`);
+    out.push(`Duplication    ${refs.baseRef}: ${report.duplication.base.toFixed(2)}% of ${report.codeLines.base} code lines   this branch: ${report.duplication.branch.toFixed(2)}% of ${report.codeLines.branch}${limitText(report.options.maxDuplication, report.withinLimit)}`);
   }
-  out.push(`${items.length} ${items.length === 1 ? 'place' : 'places'} on this branch closely ${items.length === 1 ? 'matches' : 'match'} other code:`);
+  if (report.consistency) out.push(`Inconsistency  this branch: ${inconsistencyText(report.consistency)}`);
+  out.push(...headlineNotes(report));
+  if (result) out.push('', ...matchLines(report));
+  if (report.consistency) out.push('', ...consistencyLines(report.consistency));
+  return out.join('\n');
+}
+
+/**
+ * The duplication part of a branch report: the places the branch added or changed that closely match other code.
+ * @param {object} report
+ * @returns {string[]}
+ */
+function matchLines(report) {
+  const { items } = report;
+  if (!items.length) return ['Nothing this branch added or changed closely matches other code.'];
+  const out = [`${items.length} ${items.length === 1 ? 'place' : 'places'} on this branch closely ${items.length === 1 ? 'matches' : 'match'} other code:`];
   items.forEach((item, index) => {
     const { unit } = item;
     out.push('');
@@ -297,7 +523,7 @@ function formatReport(report) {
       if (match.shared.length) out.push(`      shared steps: ${describeSteps(match.shared)}`);
     }
   });
-  return out.join('\n');
+  return out;
 }
 
 /**
@@ -316,18 +542,28 @@ function formatWholeReport(report) {
   const { info, result, counts, options } = report;
   const out = [];
   out.push(`DRY check: whole codebase at ${info.branch}`);
-  out.push(`Read ${counts.files} files, ${counts.functions} functions of ${options.minLines}+ code lines.`);
+  out.push(result ? `Read ${counts.files} files, ${counts.functions} functions of ${options.minLines}+ code lines.` : `Read ${counts.files} files.`);
   out.push('');
-  out.push(`Score: ${fixed(result.score)}`);
-  out.push(`Duplication: ${report.duplication.toFixed(2)}% of ${report.codeLines} code lines${limitText(options.maxDuplication, report.passed)}`);
-  out.push('The score is roughly how many lines of code are near-copies of other code. Lower is drier.');
-  out.push('');
-  if (!report.groups.length) {
-    out.push('Nothing closely matches anything else.');
-    return out.join('\n');
+  if (result) {
+    out.push(`Score: ${fixed(result.score)}`);
+    out.push(`Duplication:   ${report.duplication.toFixed(2)}% of ${report.codeLines} code lines${limitText(options.maxDuplication, report.withinLimit)}`);
   }
-  out.push(`${report.groups.length} group${report.groups.length === 1 ? '' : 's'} of near-duplicate functions, biggest savings first:`);
-  report.groups.forEach((group, index) => {
+  if (report.consistency) out.push(`Inconsistency: ${inconsistencyText(report.consistency)}`);
+  out.push(...headlineNotes(report));
+  if (result) out.push('', ...groupListLines(report.groups));
+  if (report.consistency) out.push('', ...consistencyLines(report.consistency));
+  return out.join('\n');
+}
+
+/**
+ * The duplication part of a whole-codebase report: every group of near-duplicate functions, biggest savings first.
+ * @param {object[]} groups
+ * @returns {string[]}
+ */
+function groupListLines(groups) {
+  if (!groups.length) return ['Nothing closely matches anything else.'];
+  const out = [`${groups.length} group${groups.length === 1 ? '' : 's'} of near-duplicate functions, biggest savings first:`];
+  groups.forEach((group, index) => {
     out.push('');
     out.push(`${index + 1}. ${group.block ? 'copied block' : `${group.members.length} copies`}, about ${fixed(group.cost)} lines could be shared`);
     group.members.forEach((member, position) => {
@@ -337,7 +573,28 @@ function formatWholeReport(report) {
     });
     if (group.shared.length) out.push(`   shared steps: ${describeSteps(group.shared)}`);
   });
-  return out.join('\n');
+  return out;
+}
+
+/**
+ * The consistency check as JSON: the inconsistency percent with what it counts, the limit and whether it passed, the
+ * groups with their usual ways, the findings that count and those for review only.
+ * @param {ReturnType<typeof checkConsistency>} check
+ * @returns {object}
+ */
+function consistencyToJson(check) {
+  return {
+    inconsistency: check.inconsistency,
+    eligible: check.eligible,
+    deviating: check.deviating,
+    resolvedShare: check.resolvedShare,
+    judgedGroups: check.judgedGroups,
+    maxInconsistency: check.maxInconsistency,
+    passed: check.passed,
+    groups: check.groups,
+    findings: check.findings,
+    review: check.review,
+  };
 }
 
 /**
@@ -345,38 +602,43 @@ function formatWholeReport(report) {
  * @returns {object}
  */
 function wholeToJson(report) {
+  const { result } = report;
   return {
     mode: 'all',
     branch: report.info.branch,
-    score: report.result.score,
-    codeLines: report.codeLines,
-    duplication: report.duplication,
-    maxDuplication: report.options.maxDuplication,
+    ...(result ? { score: result.score, codeLines: report.codeLines, duplication: report.duplication, maxDuplication: report.options.maxDuplication } : {}),
     passed: report.passed,
     counts: report.counts,
-    groups: report.groups.map((group) => ({
-      cost: group.cost,
-      kind: group.block ? 'block' : 'functions',
-      members: group.members.map((member, position) => ({ ...place(member.unit), kept: position === 0, similarity: member.similarity, alreadyCounted: Boolean(member.counted) })),
-      sharedSteps: group.shared,
-    })),
+    ...(result ? {
+      groups: report.groups.map((group) => ({
+        cost: group.cost,
+        kind: group.block ? 'block' : 'functions',
+        members: group.members.map((member, position) => ({ ...place(member.unit), kept: position === 0, similarity: member.similarity, alreadyCounted: Boolean(member.counted) })),
+        sharedSteps: group.shared,
+      })),
+    } : {}),
+    ...(report.consistency ? { consistency: consistencyToJson(report.consistency) } : {}),
   };
 }
 
 /**
- * Fingerprints a set of files into one input for the analyzer.
+ * Fingerprints a set of files into one input for the analyzer, and, when the consistency check runs, reads the
+ * consistency input of each file from the same parse.
  * @param {{file: string, text: string}[]} sources
  * @param {Map<string, number>} intern
- * @returns {{units: object[], sequences: object[], lines: number, counted: Map<string, Uint8Array>, files: number}}
+ * @param {boolean} [consistency] also read the consistency input
+ * @returns {{units: object[], sequences: object[], lines: number, counted: Map<string, Uint8Array>, files: number,
+ *   flows: object[]|null}}
  */
-function fingerprint(sources, intern) {
-  const parts = sources.map(({ file, text }) => extractUnits(file, text, intern));
+function fingerprint(sources, intern, consistency = false) {
+  const parts = sources.map(({ file, text }) => extractUnits(file, text, intern, { consistency }));
   return {
     units: parts.flatMap((part) => part.units),
     sequences: parts.flatMap((part) => part.sequences),
     lines: parts.reduce((sum, part) => sum + part.lines, 0),
     counted: new Map(sources.map(({ file }, index) => [file, parts[index].counted])),
     files: parts.filter((part) => !part.ignored).length,
+    flows: consistency ? parts.map((part) => part.flow) : null,
   };
 }
 
@@ -385,14 +647,16 @@ function fingerprint(sources, intern) {
  * @param {string} root
  * @param {string[]} files
  * @param {Map<string, number>} intern
- * @returns {{units: object[], sequences: object[], lines: number, counted: Map<string, Uint8Array>, files: number}}
+ * @param {boolean} [consistency] also read the consistency input
+ * @returns {ReturnType<typeof fingerprint>}
  */
-function workingUnits(root, files, intern) {
-  return fingerprint(files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })), intern);
+function workingUnits(root, files, intern, consistency = false) {
+  return fingerprint(files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })), intern, consistency);
 }
 
 /**
- * Scores the whole codebase and lists every group of near-duplicates.
+ * Checks the whole codebase: scores it and lists every group of near-duplicates, and compares its data flows and
+ * lists those that differ from the usual way of their group; either alone with --only.
  * @param {object} options
  * @param {{root: string, branch: string}} info
  * @returns {Promise<number>} exit code
@@ -400,16 +664,21 @@ function workingUnits(root, files, intern) {
 async function runWhole(options, info) {
   const files = sourceFiles(workingFiles(info.root), options.includeTests);
   await prepare(files);
-  const input = workingUnits(info.root, files, new Map());
-  const result = analyze(input, options);
-  const groups = result.groups
-    .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
-    .sort((x, y) => y.cost - x.cost);
-  const percent = duplication(result.score, input.lines);
-  const passed = withinLimit(percent, options.maxDuplication);
-  const report = { info, options, result, groups, codeLines: input.lines, duplication: percent, passed, counts: { files: input.files, functions: result.units.length } };
+  const input = workingUnits(info.root, files, new Map(), runs(options, 'consistency'));
+  const report = { info, options, counts: { files: input.files } };
+  if (runs(options, 'duplication')) {
+    const result = analyze(input, options);
+    const groups = result.groups
+      .map((group) => ({ ...group, shared: sharedSteps(group.members.map((member) => member.unit)) }))
+      .sort((x, y) => y.cost - x.cost);
+    const percent = duplication(result.score, input.lines);
+    Object.assign(report, { result, groups, codeLines: input.lines, duplication: percent, withinLimit: withinLimit(percent, options.maxDuplication) });
+    report.counts.functions = result.units.length;
+  }
+  if (runs(options, 'consistency')) report.consistency = checkConsistency(input.flows, options);
+  report.passed = (!report.result || report.withinLimit) && (!report.consistency || report.consistency.passed);
   process.stdout.write(`${options.json ? JSON.stringify(wholeToJson(report), null, 2) : formatWholeReport(report)}\n`);
-  return passed ? 0 : 1;
+  return report.passed ? 0 : 1;
 }
 
 /**
@@ -417,138 +686,40 @@ async function runWhole(options, info) {
  * @returns {object}
  */
 function toJson(report) {
+  const { result } = report;
   return {
     branch: report.refs.branch,
     base: report.refs.baseRef,
     mergeBase: report.refs.mergeBase,
-    scores: { base: report.baseScore, branch: report.branchScore, change: report.branchScore - report.baseScore },
-    codeLines: report.codeLines,
-    duplication: report.duplication,
-    maxDuplication: report.options.maxDuplication,
+    ...(result ? {
+      scores: { base: report.baseScore, branch: report.branchScore, change: report.branchScore - report.baseScore },
+      codeLines: report.codeLines,
+      duplication: report.duplication,
+      maxDuplication: report.options.maxDuplication,
+    } : {}),
     passed: report.passed,
     counts: report.counts,
-    findings: report.items.map((item) => ({
-      function: place(item.unit),
-      weight: item.weight,
-      matches: item.matches.map((match) => ({
-        function: place(match.other),
-        alsoChangedOnBranch: match.otherChanged,
-        kind: match.block ? 'block' : 'function',
-        similarity: match.score,
-        structure: match.shape,
-        dataFlow: match.flow,
-        stepOrder: match.steps,
-        weight: match.weight,
-        alreadyAlikeOnBase: match.grewBy !== null,
-        grewBy: match.grewBy,
-        sharedSteps: match.shared,
+    ...(result ? {
+      findings: report.items.map((item) => ({
+        function: place(item.unit),
+        weight: item.weight,
+        matches: item.matches.map((match) => ({
+          function: place(match.other),
+          alsoChangedOnBranch: match.otherChanged,
+          kind: match.block ? 'block' : 'function',
+          similarity: match.score,
+          structure: match.shape,
+          dataFlow: match.flow,
+          stepOrder: match.steps,
+          weight: match.weight,
+          alreadyAlikeOnBase: match.grewBy !== null,
+          grewBy: match.grewBy,
+          sharedSteps: match.shared,
+        })),
       })),
-    })),
+    } : {}),
+    ...(report.consistency ? { consistency: consistencyToJson(report.consistency) } : {}),
   };
-}
-
-/**
- * @param {object} unit
- * @returns {string}
- */
-function unitPlace(unit) {
-  return `${unit.name} (${unit.file}:${unit.line})`;
-}
-
-/**
- * How a component reaches a request, like CollectionPage → loadCollections → collectionsApi.listCollections.
- * @param {object} entry
- * @returns {string}
- */
-function chainText(entry) {
-  return [unitPlace(entry.component), ...entry.chain.map((unit) => unit.name)].join(' → ');
-}
-
-/**
- * @param {object} entry
- * @returns {string}
- */
-function styleText(entry) {
-  if (entry.style === 'store') return `through the store (${entry.slice})`;
-  if (entry.style === 'hook') return `through hook ${entry.chain.find((unit) => unit.role === 'hook').name}`;
-  return 'called directly';
-}
-
-/**
- * @param {object} report
- * @returns {string}
- */
-function formatLifecycleReport(report) {
-  const { result } = report;
-  const out = [`Data lifecycle check: ${path.basename(report.info.root)}`];
-  out.push(`Read ${result.counts.files} files: ${result.counts.requests} server requests, ${result.counts.endpoints} of them reached from ${result.counts.components} components, ${result.counts.slices} store slices.`, '');
-  out.push('How each kind of data is handled (by the way most screens reach it):');
-  for (const [label, counts] of Object.entries(result.tallies)) {
-    const parts = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([style, count]) => `${style} ${count}`);
-    if (parts.length) out.push(`  ${label}: ${parts.join(', ')}`);
-  }
-  out.push('', result.mixed.length ? `The same data handled more than one way (${result.mixed.length}):` : 'No data is handled more than one way.');
-  result.mixed.forEach((group, index) => {
-    out.push('', `${index + 1}. ${group.endpoint}`);
-    for (const style of group.styles) {
-      const entries = group.entries.filter((entry) => entry.style === style);
-      out.push(`   ${styleText(entries[0])}, from ${entries.length} component${entries.length === 1 ? '' : 's'}:`);
-      for (const entry of entries.slice(0, 3)) out.push(`      ${chainText(entry)}`);
-      if (entries.length > 3) out.push(`      and ${entries.length - 3} more`);
-    }
-  });
-  out.push('', result.minority.length ? `Data handled differently from similar data (${result.minority.length}):` : 'No data is handled differently from similar data.');
-  result.minority.forEach((finding, index) => {
-    const others = finding.total - finding.share;
-    const what = `${finding.read ? 'loads' : 'changes'} of ${finding.kind === 'list' ? 'lists' : 'single records'}`;
-    const first = finding.groups[0].entries.find((entry) => entry.style === finding.main);
-    const subject = finding.groups.length === 1 ? finding.groups[0].endpoint : `${finding.groups.length} requests under ${finding.groups[0].endpoint.replace(/\/[^/]*$/, '')}/`;
-    out.push('', `${index + 1}. ${subject} ${finding.groups.length === 1 ? 'is' : 'are'} ${styleText(first)}; ${others} of ${finding.total} other ${what} are handled another way`);
-    for (const group of finding.groups) {
-      const entries = group.entries.filter((entry) => entry.style === finding.main);
-      if (finding.groups.length > 1) out.push(`   ${group.endpoint}`);
-      for (const entry of entries.slice(0, 3)) out.push(`${finding.groups.length > 1 ? '      ' : '   '}${chainText(entry)}`);
-      if (entries.length > 3) out.push(`${finding.groups.length > 1 ? '      ' : '   '}and ${entries.length - 3} more`);
-    }
-  });
-  const { usual } = result;
-  out.push('', result.offShape.length ? `Store slices that track loading or errors differently (${result.offShape.length}):` : 'Every store slice tracks loading and errors the same way.');
-  if (result.offShape.length) out.push(`Most slices use ${[usual.loading, usual.error].filter(Boolean).map((word) => `"${word}"`).join(' and ')}.`);
-  for (const shape of result.offShape) out.push(`  ${shape.slice} (${shape.file}:${shape.line}) has no ${shape.missing.map((word) => `"${word}"`).join(' or ')}; it tracks: ${[...new Set(shape.status)].join(', ') || 'nothing'}`);
-  return out.join('\n');
-}
-
-/**
- * @param {object} report
- * @returns {object}
- */
-function lifecycleToJson(report) {
-  const { result } = report;
-  const entryJson = (entry) => ({ style: entry.style, slice: entry.slice, component: { name: entry.component.name, file: entry.component.file, line: entry.component.line }, via: entry.chain.map((unit) => ({ name: unit.name, role: unit.role, file: unit.file, line: unit.line })) });
-  const groupJson = (group) => ({ endpoint: group.endpoint, read: group.read, kind: group.kind, main: group.main, styles: group.styles, entries: group.entries.map(entryJson) });
-  return {
-    counts: result.counts,
-    tallies: result.tallies,
-    mixed: result.mixed.map(groupJson),
-    minority: result.minority.map((finding) => ({ read: finding.read, kind: finding.kind, main: finding.main, share: finding.share, total: finding.total, endpoints: finding.groups.map(groupJson) })),
-    usual: result.usual,
-    slices: result.shapes.map((shape) => ({ slice: shape.slice, file: shape.file, line: shape.line, status: shape.status, shownBy: (result.shown.get(shape.slice) || []).map((unit) => unit.name) })),
-    offShape: result.offShape.map((shape) => ({ slice: shape.slice, file: shape.file, line: shape.line, status: shape.status, missing: shape.missing })),
-    endpoints: result.endpoints.map(groupJson),
-  };
-}
-
-/**
- * @param {object} options
- * @param {{root: string, branch: string}} info
- * @returns {number} exit code
- */
-function runLifecycle(options, info) {
-  const files = sourceFiles(workingFiles(info.root), options.includeTests).filter((file) => javascript.pattern.test(file));
-  const sources = files.map((file) => ({ file, text: fs.readFileSync(path.join(info.root, file), 'utf8') }));
-  const report = { info, result: analyzeLifecycles(sources) };
-  process.stdout.write(`${options.json ? JSON.stringify(lifecycleToJson(report), null, 2) : formatLifecycleReport(report)}\n`);
-  return 0;
 }
 
 /**
@@ -627,7 +798,8 @@ function groupLines(groups) {
 
 /**
  * Lists every local data flow of the whole codebase, every flow traced across functions, and the groups they are
- * compared in with their usual ways, for checking how flows are read.
+ * compared in with their usual ways, for checking how flows are read. The consistency settings of the config file
+ * apply, as in the check itself.
  * @param {object} options
  * @param {{root: string, branch: string}} info
  * @returns {Promise<number>} exit code
@@ -636,10 +808,56 @@ async function runFlows(options, info) {
   const files = sourceFiles(workingFiles(info.root), options.includeTests);
   await prepare(files);
   const intern = new Map();
-  const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow));
-  const { groups } = analyzeConsistency({ flows: result });
+  const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow), options.consistency);
+  const { groups } = analyzeConsistency({ flows: result, options: options.consistency });
   process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution, groups }, null, 2) : formatFlows(result, groups)}\n`);
   return 0;
+}
+
+/**
+ * Compares the current branch with the base: the duplication of both sides and the places the branch added or
+ * changed that closely match other code, and the data flows of the branch that differ from the usual way of their
+ * group; either alone with --only. The base side is only read for duplication.
+ * @param {object} options
+ * @returns {Promise<number>} exit code
+ */
+async function runBranch(options) {
+  const refs = resolveRefs(process.cwd(), options.base);
+  const withDuplication = runs(options, 'duplication');
+  const intern = new Map();
+  const allBase = withDuplication ? treeFiles(refs.root, refs.mergeBase) : [];
+  const keptBase = new Set(sourceFiles(allBase.map((entry) => entry.file), options.includeTests));
+  const baseEntries = allBase.filter((entry) => keptBase.has(entry.file));
+  const branchFiles = sourceFiles(workingFiles(refs.root), options.includeTests);
+  await prepare([...baseEntries.map((entry) => entry.file), ...branchFiles]);
+  const blobs = withDuplication ? readBlobs(refs.root, baseEntries.map((entry) => entry.sha)) : null;
+  const baseInput = withDuplication ? fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern) : null;
+
+  const branchInput = workingUnits(refs.root, branchFiles, intern, runs(options, 'consistency'));
+  const report = { refs, options, counts: { files: branchInput.files } };
+
+  if (withDuplication) {
+    const baseResult = analyze(baseInput, options);
+    const branchResult = analyze(branchInput, options);
+    const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
+    const touched = touchedBy(ranges, untracked);
+    const percent = { base: duplication(baseResult.score, baseInput.lines), branch: duplication(branchResult.score, branchInput.lines) };
+    Object.assign(report, {
+      result: branchResult,
+      baseScore: baseResult.score,
+      branchScore: branchResult.score,
+      codeLines: { base: baseInput.lines, branch: branchInput.lines },
+      duplication: percent,
+      withinLimit: withinLimit(percent.branch, options.maxDuplication),
+      items: findings(baseResult, branchResult, touched),
+    });
+    Object.assign(report.counts, { functions: branchResult.units.length, touched: branchResult.units.filter(touched).length });
+  }
+  if (runs(options, 'consistency')) report.consistency = checkConsistency(branchInput.flows, options);
+  const duplicationPassed = !withDuplication || (report.withinLimit && report.branchScore <= report.baseScore + 0.05);
+  report.passed = duplicationPassed && (!report.consistency || report.consistency.passed);
+  process.stdout.write(`${options.json ? JSON.stringify(toJson(report), null, 2) : formatReport(report)}\n`);
+  return report.passed ? 0 : 1;
 }
 
 /**
@@ -653,45 +871,9 @@ async function main() {
   }
   const info = repoInfo(process.cwd());
   const options = resolveOptions(args, info.root);
-  if (options.lifecycle) return runLifecycle(options, info);
   if (options.flows) return runFlows(options, info);
   if (options.all) return runWhole(options, info);
-  const refs = resolveRefs(process.cwd(), options.base);
-  const intern = new Map();
-  const allBase = treeFiles(refs.root, refs.mergeBase);
-  const keptBase = new Set(sourceFiles(allBase.map((entry) => entry.file), options.includeTests));
-  const baseEntries = allBase.filter((entry) => keptBase.has(entry.file));
-  const branchFiles = sourceFiles(workingFiles(refs.root), options.includeTests);
-  await prepare([...baseEntries.map((entry) => entry.file), ...branchFiles]);
-  const blobs = readBlobs(refs.root, baseEntries.map((entry) => entry.sha));
-  const baseInput = fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern);
-
-  const branchInput = workingUnits(refs.root, branchFiles, intern);
-
-  const baseResult = analyze(baseInput, options);
-  const branchResult = analyze(branchInput, options);
-  const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
-  const touched = touchedBy(ranges, untracked);
-
-  const percent = { base: duplication(baseResult.score, baseInput.lines), branch: duplication(branchResult.score, branchInput.lines) };
-  const report = {
-    refs,
-    options,
-    baseScore: baseResult.score,
-    branchScore: branchResult.score,
-    codeLines: { base: baseInput.lines, branch: branchInput.lines },
-    duplication: percent,
-    withinLimit: withinLimit(percent.branch, options.maxDuplication),
-    items: findings(baseResult, branchResult, touched),
-    counts: {
-      files: branchInput.files,
-      functions: branchResult.units.length,
-      touched: branchResult.units.filter(touched).length,
-    },
-  };
-  report.passed = report.withinLimit && report.branchScore <= report.baseScore + 0.05;
-  process.stdout.write(`${options.json ? JSON.stringify(toJson(report), null, 2) : formatReport(report)}\n`);
-  return report.passed ? 0 : 1;
+  return runBranch(options);
 }
 
 main().then((code) => {

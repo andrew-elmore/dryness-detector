@@ -25,8 +25,17 @@ dry-check                 # compare this branch with develop
 dry-check main            # compare with another branch
 dry-check --all           # check the whole codebase, no comparison
 dry-check --json          # machine-readable output
-dry-check --lifecycle     # check how server data is loaded, kept and shown
+dry-check --only duplication   # run one check only: duplication or consistency
 ```
+
+Each run does two checks and prints their numbers side by side: the duplication, the percent of code lines that are near-copies, and the inconsistency, the percent of compared data flows that are handled differently from the usual way of flows of the same kind:
+
+```
+Duplication:   3.12% of 41220 code lines   limit: 5% (passed)
+Inconsistency: 2.40% of 625 compared data flows (88% of flows resolved)   limit: 3% (passed)
+```
+
+The consistency check follows each piece of data from where it enters (a request, a store read, the result of an outgoing call) through what is done to it (validation, null checks, mapping, filtering, paging, error handling) to where it leaves (a store write, a response, an outgoing call), puts flows of the same kind in groups, and lists each flow that leaves out a step most of its group does, adds a rare one, does two steps in the other order, or makes the port call itself where the others go through a shared function. Each finding names the group, the flow with the functions it passes through, how many flows of its group do it the usual way, and examples that name the function they use, so the fix is to reuse it. Findings that only a name suggests, and groups with no usual way, are listed for review and do not count. In a branch comparison the consistency check covers the branch side.
 
 `--all` scores the codebase as it is checked out now and lists every group of near-duplicate functions, biggest savings first. Each group shows the function to keep (the longest one not already counted), how alike the others are to it, and roughly how many lines sharing them would save. Run it on develop to find the places most worth drying up.
 
@@ -39,10 +48,14 @@ Options:
 | `--min-lines <n>` | `6` | Functions shorter than this are ignored |
 | `--include-tests` | off | Also check test files (see Skipped files) |
 | `--no-include-tests` | | Skip test files, even when the config file includes them |
+| `--only <check>` | both | Run one check only: `duplication` or `consistency` |
+| `--min-group <n>` | `6` | The fewest data flows a group must have to be judged |
+| `--usual <0-1>` | `0.8` | The share of a group's flows that makes a step the usual way |
 | `--max-duplication <percent>` | none | Fail when more than this percent of the code is near-copies |
+| `--max-inconsistency <percent>` | none | Fail when more than this percent of the compared data flows differ from the usual way of their group |
 | `--config <file>` | `.drycheckrc.json` | Read options from this file instead of the one at the repo root |
 
-The exit code is 1 when the duplication is above `--max-duplication`. When comparing, it is also 1 if the branch scores worse than the base branch. Otherwise it is 0. It is 2 when the check cannot run: a bad option or option value, a bad config file, or a base branch that can't be found. So it can gate a commit hook or CI step like a linter.
+The exit code is 1 when the duplication is above `--max-duplication` or the inconsistency is above `--max-inconsistency`. When comparing, it is also 1 if the branch scores worse than the base branch. Otherwise it is 0. The consistency check changes the exit code only when a limit is set. With `--only`, only that check decides. It is 2 when the check cannot run: a bad option or option value, a bad config file, or a base branch that can't be found. So it can gate a commit hook or CI step like a linter.
 
 ## Config file
 
@@ -51,14 +64,27 @@ Put a `.drycheckrc.json` at the repo root to keep the options with the code:
 ```json
 {
   "maxDuplication": 5,
+  "maxInconsistency": 3,
   "threshold": 0.8,
   "minLines": 6,
   "includeTests": false,
-  "base": "develop"
+  "base": "develop",
+  "consistency": {
+    "minGroup": 6, "minFunctions": 3, "minFiles": 2, "heuristicMinGroup": 10,
+    "usualShare": 0.8, "orderShare": 0.9, "rareShare": 0.1,
+    "rules": { "missing-step": "gate", "missing-step:PAGINATE": "review", "layer-skip": "off" },
+    "assume": { "VALIDATE": ["external"] },
+    "ports": ["requests", "Npgsql.NpgsqlConnection"],
+    "boundaries": { "store.read": ["MyDb.Fetch*"], "store.write": ["MyDb.Store*"], "entry": ["@Endpoint"] },
+    "ops": { "VALIDATE": ["assertValidOrder", "Guard.Against*"] },
+    "crossLanguage": false
+  }
 }
 ```
 
-Every key is optional. Options given on the command line override the file. `maxDuplication` is a percent from 0 to 100; the check fails when the duplication is above it. An unknown key or a value of the wrong type stops the check with a message.
+Every key is optional. Options given on the command line override the file. `maxDuplication` and `maxInconsistency` are percents from 0 to 100; the check fails when its number is above its limit. An unknown key or a value of the wrong type stops the check with a message, inside `consistency` too.
+
+In `consistency`: `minGroup`, `minFunctions` and `minFiles` are how many flows, functions and files a group needs to be judged, and `heuristicMinGroup` how many flows a group needs before a step only a name suggests is listed; `usualShare` is the share of flows that makes a step the usual way, `orderShare` the share that makes an order of two steps usual, and `rareShare` the share at or below which a step is rare. `rules` sets a rule, or a rule for one step like `missing-step:PAGINATE`, to `gate`, `review` or `off`. `assume` names steps done out of view for a kind of source, like validation done by middleware for every request. `ports` names modules or types that are I/O, as written in the code or with their namespace, crate or module path, like `Npgsql.NpgsqlConnection`, `sqlx::PgPool`, `acme.kv` or `psycopg` (which also covers a connection made by `psycopg.connect(...)`); a C# type reached through a `using` directive is matched by its full name, not by the namespace alone. `boundaries` names calls that read or write the store and functions that are entries, as globs of a name or receiver and name (`*` matches anything; an entry written as `@Name` matches a decorator or attribute). `ops` names calls that do a step, like an in-house validator. Config matches count as certain. `crossLanguage` compares flows of different languages in one group.
 
 In CI, run `dry-check --all` to fail the build when the whole codebase is above the limit, or `dry-check develop` to also fail when a branch makes things worse:
 
@@ -128,24 +154,6 @@ A function or block is listed when the branch added or changed it and it either:
 - already matched on the base branch, and the branch made the pair bigger or more alike, for example by adding the same new lines to both copies.
 
 Each finding shows both locations, the overall similarity and its three parts, and the steps both functions share, ordered by how much duplicated code is involved.
-
-## Data lifecycle check
-
-`dry-check --lifecycle` reads the JavaScript and TypeScript in the repo and follows each request to the server from the screens that use it. For every component it traces the functions, hooks and store actions it calls until it reaches a request, like `apiClient.get('/collections')` or `request('/services/app/x', { method: 'POST' })`. Each piece of data is then described by how screens reach it:
-
-- **through the store:** a Redux action loads it and a slice keeps it (the slice is named from `combineReducers`, `configureStore` or `createSlice`)
-- **through a hook:** a `use...` hook loads it and keeps it in component state
-- **called directly:** a component, or a plain function it calls, sends the request itself
-
-The report lists three kinds of discrepancy for review:
-
-- **The same data handled more than one way.** One screen loads artworks through the store while another fetches them directly, for example. Two copies of the same data can drift apart, so these are listed first.
-- **Data handled differently from similar data.** Requests are grouped into loads and changes, of lists and of single records. A request handled in a style that under a quarter of its group uses is listed, with related requests under the same path grouped together.
-- **Store slices that track loading or errors differently.** The words most slices use in their initial state for loading and errors are found, like `isLoading` and `error`. Slices that don't use them are listed with what they track instead. State made by a function like `makeEntry()` counts toward its slice.
-
-Some of what it lists will be deliberate: a type-ahead search is usually fine to call directly. It's a list of places worth a look, not a list of errors, and it exits 0 unless it can't run, like with a bad config file. `--json` gives every endpoint with the components that reach it and the path they take.
-
-Requests are recognized by name: an HTTP-verb method (`get`, `post`, `put`, `patch`, `delete`) or a function named `fetch`, `axios`, `ajax` or ending in `request`, given a URL that starts with `/` or `http`. A URL built from a function's parameter, like `` `/${resource}` ``, is filled in from the literal values each caller passes. Imports are followed through relative paths, `@/` and `~/` (as `src/`), index files and re-exports.
 
 ## Skipped files
 

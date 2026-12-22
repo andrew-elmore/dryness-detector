@@ -1,5 +1,6 @@
 const { verbOf, sqlOf, locatorOf, routeLiteral } = require('./boundaries');
 const { words, typeName, readType } = require('./identity');
+const { tailNames, globMatch } = require('./taxonomy');
 
 const PORT_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'store', context: 'store', session: 'store', store: 'store', client: 'http', api: 'http', cache: 'cache', queue: 'queue' };
 const CALLED_NOUNS = { ...PORT_NOUNS, fetch: 'http', request: 'http', ajax: 'http' };
@@ -34,6 +35,9 @@ const MANY_USES = new Set([
  * @property {(fact: import('../core').CallFact, fn: object) => boolean} [byName] whether a call's link to code in the
  *   codebase was found by the method's name and number of arguments alone, so located evidence outweighs it
  * @property {string[]} [ports] module, type or root names the configuration says are ports
+ * @property {Map<string, string[]>} [usings] the namespaces each file's plain using directives bring in, by file
+ * @property {{'store.read'?: string[], 'store.write'?: string[]}} [boundaries] receiver.name globs the configuration
+ *   says read or write the store, like MyDb.Fetch*
  * @property {(file: string) => string|null} [moduleOf] the module other files import a file's top-level names from,
  *   written as a binding writes it; without it an imported root is known by its module
  */
@@ -63,8 +67,9 @@ const MANY_USES = new Set([
  *   entity, stdlib, config, noun
  * @property {'read'|'write'|null} direction
  * @property {'create'|'update'|'delete'|null} verb the write verb class
- * @property {'sql'|'http'|'mode'|'flow'|'name'|null} by what decided the direction: a SQL verb, an HTTP method, a
- *   file open mode, data going in or the result going on, or a name that says a write on its own
+ * @property {'config'|'sql'|'http'|'mode'|'flow'|'name'|null} by what decided the direction: a configured store
+ *   boundary, a SQL verb, an HTTP method, a file open mode, data going in or the result going on, or a name that says a
+ *   write on its own
  * @property {'one'|'many'|null} cardinality
  * @property {string[]} tables the store tables or entity sets the chain names
  * @property {boolean} paged whether a SQL text of the chain returns one page of rows, like one with LIMIT
@@ -594,6 +599,71 @@ function qualifiedNames(root) {
 }
 
 /**
+ * The name of a type with the qualification it is written with, once the wrappers typeName takes off are taken off,
+ * like acme::KvClient for &acme::KvClient or sqlx::PgPool for State<sqlx::PgPool>.
+ * @param {string} text the type as written
+ * @param {string} typed its name as typeName gives it
+ * @returns {string}
+ */
+function writtenType(text, typed) {
+  for (let type = readType(text); type; type = type.args.length ? readType(type.args[0]) : null) {
+    if (type.name.split(/::|\./).pop() === typed) return type.name;
+  }
+  return typed;
+}
+
+/**
+ * The ways a name written in a file reads in full, each as its parts: the name as written; for a name whose first
+ * part the file imports, the module and the name imported from it in that part's place, like acme, KvClient for
+ * KvClient after `use acme::KvClient` or psycopg, Connection for psycopg.Connection after `import psycopg`; and for a
+ * name the file does not import, the name in each namespace a plain using directive of the file brings in, like
+ * Npgsql, NpgsqlConnection after `using Npgsql;`, which is not sure, since the name may be declared in any of them.
+ * @param {string} name
+ * @param {string} file
+ * @param {PortContext} context
+ * @returns {{parts: string[], sure: boolean}[]}
+ */
+function readings(name, file, context) {
+  const parts = name.split(/::|\./);
+  const binding = (context.bindings.get(file) || new Map()).get(parts[0]);
+  if (binding && binding.module) return [{ parts: [...binding.module.split(/::|\./), ...(binding.member ? [binding.member] : []), ...parts.slice(1)], sure: true }];
+  const usings = (context.usings && context.usings.get(file)) || [];
+  return [{ parts, sure: true }, ...usings.map((space) => ({ parts: [...space.split('.'), ...parts], sure: false }))];
+}
+
+/**
+ * Whether the configuration names a chain's root as a port. A configured name matches the root, its type, the module
+ * it is imported from or a leading part of its path, as rootNames gives them, or the call written with the module the
+ * root is imported from, as qualifiedNames gives them, like acme.kv for kv after `from acme import kv`. It also
+ * matches a leading part of what readings gives for the root's declared type, like acme::KvClient or acme for
+ * &acme::KvClient or for KvClient after `use acme::KvClient`; for the root's own name when no function binds it; and
+ * for the type or the call a top-level variable the root stands for is set from, like psycopg for conn after
+ * `conn = psycopg.connect(...)`. A reading that is not sure matches only in full, like Npgsql.NpgsqlConnection for
+ * NpgsqlConnection after `using Npgsql;`, since the namespace alone does not say the type is declared in it.
+ * @param {{root: string, path: string[], module: string|null, imported: string|null, type: string|null}} root
+ * @param {string|null} typed the root's type name
+ * @param {boolean} free whether the root is a plain name no function binds
+ * @param {{file: string, binding: import('../core').Binding}|null} origin the top-level variable the root stands for
+ * @param {object} fn
+ * @param {PortContext} context
+ * @returns {boolean}
+ */
+function configured(root, typed, free, origin, fn, context) {
+  const ports = context.ports || [];
+  if (!ports.length) return false;
+  const read = [];
+  if (typed) read.push(...readings(writtenType(root.type, typed), fn.file, context));
+  if (free) read.push(...readings(root.root, fn.file, context));
+  const made = origin && (origin.binding.type || origin.binding.from);
+  if (made) read.push(...readings(made, origin.file, context));
+  const names = new Set([...rootNames(root, typed), ...qualifiedNames(root)]);
+  for (const { parts, sure } of read) {
+    for (let size = sure ? 1 : parts.length; size <= parts.length; size += 1) names.add(parts.slice(0, size).join('::')).add(parts.slice(0, size).join('.'));
+  }
+  return ports.some((name) => names.has(name));
+}
+
+/**
  * The HTTP verb an argument names as a member of a method type or enum, like HttpMethod.Post or Method::POST.
  * @param {import('../core').ArgumentFact} arg
  * @returns {string|null}
@@ -683,7 +753,7 @@ function heldRecords(field, vocab, context) {
  * since no member names it; a type like State<AppState>, whose record holds collaborators like a pool, names none.
  * A record named as the type argument of a call in an awaited chain that shows none of this,
  * like Order in client.get(url).send().await?.json::<Vec<Order>>(), is kept among the entities as a hint of the data
- * that comes back, but is no evidence of a store. Also a standard-library or configured port, or, as a heuristic
+ * that comes back, but is no evidence of a store. Also a standard-library port, or, as a heuristic
  * only, a root named like a repository, a client or a requester. A call given a function along with a type
  * configures that type, like Configure<Options>(o => ...), so the type it names is not data it moves. A SQL text or
  * URL kept in a variable or const before the call, or in a const or class attribute at module or class level, counts
@@ -776,7 +846,6 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
   });
   if (found.entities.length) found.kinds.add('entity');
   if (found.kinds.has('awaited')) typeArgs.forEach((item) => addEntity(recordName(item.arg, vocab, context)));
-  if ((context.ports || []).some((name) => names.includes(name))) found.kinds.add('config');
   const noun = words(root.root.split('.').pop()).pop();
   const nouns = root.path.length === 1 ? CALLED_NOUNS : PORT_NOUNS;
   if (nouns[noun]) {
@@ -787,7 +856,8 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
 }
 
 /**
- * The port class one chain's evidence gives, and how strong that evidence is: configured (3); store for SQL, the
+ * The port class one chain's evidence gives, and how strong that evidence is: store for a configured store boundary,
+ * custom for another configured port (3); store for SQL, the
  * standard-library kind, or http for a URL, whether its result comes back or is dropped (2); store for a declared
  * record named as an argument, type argument or member type, which is only a hint next to a locator (1); or unknown
  * for a chain that is only awaited (0). Inside a chain the first of these decides, so a path given to a file call is
@@ -797,6 +867,7 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
  * @returns {{name: string, strength: number}|null}
  */
 function chainClass(found) {
+  if (found.boundary) return { name: 'store', strength: 3 };
   if (found.kinds.has('config')) return { name: 'custom', strength: 3 };
   if (found.kinds.has('sql')) return { name: 'store', strength: 2 };
   if (found.stdlib) return { name: found.stdlib, strength: 2 };
@@ -1037,9 +1108,10 @@ function openMode(chain) {
 }
 
 /**
- * Which way data crosses a port in a chain, and the write verb class. A SQL verb, or for an HTTP port the method the
+ * Which way data crosses a port in a chain, and the write verb class. A configured store boundary decides first, with
+ * the verb class its names say for a write. Then a SQL verb, or for an HTTP port the method the
  * chain names (as methodOf tells), or the GET a standard-library request makes when it is handed nothing but its URL,
- * like fetch(url), decides first, then a file call's open mode. Otherwise data of the codebase going into the call,
+ * like fetch(url), decides next, then a file call's open mode. Otherwise data of the codebase going into the call,
  * as carriesData tells, is a write, and so is a call whose name
  * says a write on its own, like delete, remove or write, whether its result is returned, awaited or dropped; and the
  * result going on is a read.
@@ -1051,9 +1123,10 @@ function openMode(chain) {
  * the call named
  * @param {PortContext} context
  * @param {import('../core').TypeVocabulary} vocab
- * @returns {{direction: 'read'|'write'|null, verb: string|null, by: 'sql'|'http'|'mode'|'flow'|'name'|null}}
+ * @returns {{direction: 'read'|'write'|null, verb: string|null, by: 'config'|'sql'|'http'|'mode'|'flow'|'name'|null}}
  */
 function directionOf(chain, fn, port, found, held, context, vocab) {
+  if (found.boundary) return { direction: found.boundary, verb: found.boundary === 'write' && writeFamily(chain) ? writeFamily(chain).verb : null, by: 'config' };
   if (SQL_DIRECTIONS[found.sqlVerb]) return { direction: SQL_DIRECTIONS[found.sqlVerb][0], verb: SQL_DIRECTIONS[found.sqlVerb][1], by: 'sql' };
   if (port.class === 'http') {
     const plain = found.stdlib === 'http' && found.bare ? 'GET' : null;
@@ -1282,11 +1355,28 @@ function bindingId(file, name, member, context, modules, hops = 0) {
 }
 
 /**
+ * The way the configuration says a chain crosses the store boundary: read when one of its calls matches a store.read
+ * glob, write when one matches a store.write glob, by its name, a dotted or scoped tail of its path, or its root's type
+ * with its name, like MyDb.Fetch* for this.db.FetchOrders() with db typed MyDb; null when none matches.
+ * @param {import('../core').CallFact[]} chain
+ * @param {string|null} typed the root's type name, when known
+ * @param {PortContext} context
+ * @returns {'read'|'write'|null}
+ */
+function boundaryOf(chain, typed, context) {
+  const configured = context.boundaries || {};
+  const names = (fact) => [...tailNames(fact.call), ...(typed ? [`${typed}.${fact.call.name}`] : [])];
+  const found = ['read', 'write'].find((direction) => chain.some((fact) => globMatch(configured[`store.${direction}`] || [], names(fact))));
+  return found || null;
+}
+
+/**
  * A chain worth looking at as a possible port call: its root, the root's type and the evidence it shows, or null for
  * a chain that does not start on plain names, calls a parameter, calls a declared record or goes to code in the
  * codebase. A call with a SQL text is a port call whatever it goes to, and so is one linked to code in the codebase
- * only by its name that shows a URL, standard-library I/O or a configured port. A port is known by the root's type, else the
- * standard-library name it matched. Otherwise a root a function binds, as a parameter or variable, is known by that
+ * only by its name that shows a URL, standard-library I/O or a configured port, and so is one the configuration names
+ * as a store boundary, whatever its root is. A port is known by the root's type, else the standard-library name it
+ * matched. Otherwise a root a function binds, as a parameter or variable, is known by that
  * function and the root, so variables of the same name in two functions are two roots; a root reached through this
  * or self by the file and root; a root the file binds at its top level by bindingId, so requests, or requests imported
  * as rq, is one port in every file, and a module-level client is one port in the file that makes it and in every file
@@ -1302,7 +1392,8 @@ function candidateOf(chain, fn, binders, context, modules) {
   const root = rootOf(chain);
   if (!root) return null;
   const head = root.root.split('.').pop();
-  if ((root.path.length === 1 && fn.params.some((param) => param.name === root.root)) || context.declarations.has(head)) return null;
+  const named = boundaryOf(chain, null, context);
+  if (!named && ((root.path.length === 1 && fn.params.some((param) => param.name === root.root)) || context.declarations.has(head))) return null;
   const member = root.root.includes('.');
   const binder = member ? null : binders.get(root.root);
   const binding = member || binder ? null : (context.bindings.get(fn.file) || new Map()).get(root.root);
@@ -1312,9 +1403,13 @@ function candidateOf(chain, fn, binders, context, modules) {
   const typed = type && type.name;
   const own = member ? `${fn.file}#${root.root}` : binder && `${binder.key}#${root.root}`;
   const bound = binding ? bindingId(fn.file, root.root, root.member, context, modules) : null;
-  root.object = Boolean(typed || own || (bound && bound.includes('#') && context.bindings.has(bound.slice(0, bound.lastIndexOf('#')))));
+  const at = bound ? bound.lastIndexOf('#') : -1;
+  const defined = at > 0 && context.bindings.has(bound.slice(0, at)) ? context.bindings.get(bound.slice(0, at)).get(bound.slice(at + 1)) : null;
+  root.object = Boolean(typed || own || (at > 0 && context.bindings.has(bound.slice(0, at))));
   const found = evidenceOf(chain, fn, root, typed, binders, context, modules);
-  const located = found.kinds.has('sql') || (context.byName && context.byName(chain[0], fn) && (chainClass(found) || { strength: 0 }).strength >= 2);
+  found.boundary = named || boundaryOf(chain, typed, context);
+  if (found.boundary || configured(root, typed, !member && !binder, defined ? { file: bound.slice(0, at), binding: defined } : null, fn, context)) found.kinds.add('config');
+  const located = found.kinds.has('sql') || found.boundary || (context.byName && context.byName(chain[0], fn) && (chainClass(found) || { strength: 0 }).strength >= 2);
   if (context.resolves && context.resolves(chain[0], fn) && !located) return null;
   return { chain, id: typed || found.stdlibName || own || bound || root.root, found };
 }
@@ -1344,8 +1439,9 @@ function holderIds(candidate, fn, binders) {
  * own, like a query on a connection a pool handed out. So is what a call that only schedules, waits for or combines
  * work gave back, like the responses of `const [a, b] = await Promise.all([fetch(x), fetch(y)])`, a task or a lock,
  * awaited or not. What any other call that is not awaited gave back is a handle, like a query builder, a client made
- * by axios.create() or a cursor, so a call on it is kept when it shows any certain evidence. The making of a handle is
- * no port call, so a kept call keeps the variable's own id.
+ * by axios.create() or a cursor, so a call on it is kept when it shows any certain evidence. A handle a configured port
+ * gave back is on a configured port too, like conn in `conn = psycopg.connect(dsn); conn.fetch_one(id)` with psycopg
+ * configured. The making of a handle is no port call, so a kept call keeps the variable's own id.
  * @template {{chain: import('../core').CallFact[], id: string, found: object, holders: string[]}} T
  * @param {T[]} candidates every function's candidates, each with the ids of the variables that hold its result
  * @returns {T[]}
@@ -1356,6 +1452,7 @@ function settleHeld(candidates) {
     const source = sources.get(candidate.id);
     if (!source || source === candidate) return true;
     const awaited = source.found.waits || source.chain.some((fact) => fact.call.awaited);
+    if (!awaited && source.found.kinds.has('config') && !source.found.boundary) candidate.found.kinds.add('config');
     return [...candidate.found.kinds].some((kind) => (awaited ? kind === 'sql' || kind === 'url' : CERTAIN.has(kind)));
   });
 }

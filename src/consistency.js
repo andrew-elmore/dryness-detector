@@ -1,4 +1,4 @@
-const { compareFlows, flowId } = require('./flow/compare');
+const { compareFlows, flowId, RULES } = require('./flow/compare');
 
 const DEFAULTS = {
   minGroup: 6,
@@ -21,12 +21,14 @@ const DEFAULTS = {
  * resolved share is the share of flows that start where data enters and pass only linked calls.
  * @param {{flows: {traced: object[], functions: object[]}, options?: object}} input flows is what buildFlows returns;
  *   options override the thresholds (minGroup, minFunctions, minFiles, usualShare, orderShare, rareShare,
- *   heuristicMinGroup), rule levels (rules), steps done out of view per source kind (assume) and crossLanguage
+ *   heuristicMinGroup), rule levels (rules), steps done out of view per source kind (assume) and crossLanguage; a key
+ *   set to undefined keeps its default
  * @returns {{groups: object[], findings: object[], review: object[], eligible: number, deviating: number,
  *   inconsistency: number, resolvedShare: number, judgedGroups: number}}
  */
 function analyzeConsistency({ flows, options = {} }) {
-  const settings = { ...DEFAULTS, ...options };
+  const given = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+  const settings = { ...DEFAULTS, ...given };
   const result = compareFlows(flows.traced, flows.functions, settings);
   const findings = result.findings.filter((finding) => finding.level === 'gate');
   const review = result.findings.filter((finding) => finding.level === 'review');
@@ -45,4 +47,4 @@ function analyzeConsistency({ flows, options = {} }) {
   };
 }
 
-module.exports = { analyzeConsistency };
+module.exports = { analyzeConsistency, RULES };

@@ -75,13 +75,56 @@ function namedOp(call) {
 }
 
 /**
- * The operation a call does to the data it is given or called on: a standard-library or well-known API name from the
- * language's table, or writing to a log, as certain; else what its name says, as a heuristic; else null.
+ * The names a call goes by for configured globs: its name and every dotted or scoped tail of its path, like Add,
+ * Orders.Add and _db.Orders.Add for _db.Orders.Add(order).
+ * @param {import('../core').CallDescriptor} call
+ * @returns {string[]}
+ */
+function tailNames(call) {
+  const names = [call.name];
+  for (let start = call.path.length - 1; start >= 0; start -= 1) names.push(call.path.slice(start).join('.'), call.path.slice(start).join('::'));
+  return names;
+}
+
+/**
+ * Whether one of some names matches one of the configured globs, where * stands for any run of characters, like
+ * MyDb.Fetch* or Guard.Against*.
+ * @param {string[]} patterns
+ * @param {string[]} names
+ * @returns {boolean}
+ */
+function globMatch(patterns, names) {
+  return patterns.some((pattern) => {
+    const test = new RegExp(`^${pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+    return names.some((name) => test.test(name));
+  });
+}
+
+/**
+ * The operation the configuration says a call does: the first operation whose receiver.name globs match the call's
+ * name or a tail of its path.
+ * @param {import('../core').CallDescriptor} call
+ * @param {Object<string, string[]>} ops configured globs by operation
+ * @returns {string|null}
+ */
+function configuredOp(call, ops) {
+  const names = tailNames(call);
+  const found = Object.entries(ops).find(([, patterns]) => globMatch(patterns, names));
+  return found ? found[0] : null;
+}
+
+/**
+ * The operation a call does to the data it is given or called on: one the configuration names for it, a
+ * standard-library or well-known API name from the language's table, or writing to a log, as certain; else what its
+ * name says, as a heuristic; else null.
  * @param {import('../core').CallDescriptor} call
  * @param {import('../core').TypeVocabulary} vocab
+ * @param {Object<string, string[]>} [ops] configured globs by operation
  * @returns {Op|null}
  */
-function callOp(call, vocab) {
+function callOp(call, vocab, ops = {}) {
+  const configured = configuredOp(call, ops);
+  if (configured) return { op: configured, confidence: 'certain', pos: call.pos };
   const known = callKeys(call).map((key) => vocab.opNames.get(key)).find(Boolean);
   if (known) return { op: known, confidence: 'certain', pos: call.pos };
   if (isLog(call)) return { op: 'LOG', confidence: 'certain', pos: call.pos };
@@ -182,4 +225,4 @@ function requestPart(name) {
   return (name && Object.prototype.hasOwnProperty.call(PART_FIELDS, name) && PART_FIELDS[name]) || null;
 }
 
-module.exports = { OPS, callOp, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart };
+module.exports = { OPS, callOp, tailNames, globMatch, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart };

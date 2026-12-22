@@ -3,7 +3,7 @@ const { TRANSACTION_CALL } = require('../core');
 const { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, placeKey } = require('./ports');
 const { routeOf, registrations, attachmentCalls } = require('./boundaries');
 const { typeName } = require('./identity');
-const { callOp, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart } = require('./taxonomy');
+const { callOp, globMatch, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart } = require('./taxonomy');
 const { buildLinks } = require('./link');
 const { traceFlows } = require('./trace');
 
@@ -40,6 +40,16 @@ const FLAG_LITERALS = new Set(['bool', 'null']);
  */
 
 /**
+ * What the configuration says about how data crosses the process edge and what is done to it, so in-house layers and
+ * validators need no code change; config matches count as certain.
+ * @typedef {object} FlowOptions
+ * @property {string[]} [ports] module, type or root names that are ports
+ * @property {{'store.read'?: string[], 'store.write'?: string[], entry?: string[]}} [boundaries] receiver.name globs of
+ *   calls that read or write the store, and globs of functions that are entries: a name, or @ and an attachment name
+ * @property {Object<string, string[]>} [ops] receiver.name globs of calls that do an operation, by operation
+ */
+
+/**
  * The last plain name of a qualified function name or call target, like list_orders for handlers::orders::list_orders.
  * @param {string} name
  * @returns {string}
@@ -49,17 +59,20 @@ function simpleName(name) {
 }
 
 /**
- * The context the port check and the flows read the codebase through: declarations by name, top-level bindings by
- * file, each file's language, the links of calls between functions, whether a call goes to code of the codebase,
- * which it does when it has a link of any kind, and whether that link was found by the method's name alone.
+ * The context the port check and the flows read the codebase through: declarations by name, top-level bindings and
+ * the namespaces plain using directives bring in by file, each file's language, the links of calls between functions, whether a call goes to code of the codebase,
+ * which it does when it has a link of any kind, and whether that link was found by the method's name alone, and what
+ * the configuration says: the ports, the store boundaries and the operations it names.
  * @param {object[]} parts the consistency input of every file
- * @returns {import('./ports').PortContext & {links: ReturnType<typeof buildLinks>}}
+ * @param {FlowOptions} options
+ * @returns {import('./ports').PortContext & {links: ReturnType<typeof buildLinks>, ops: Object<string, string[]>}}
  */
-function flowContext(parts) {
+function flowContext(parts, options) {
   const declarations = new Map();
   for (const declaration of parts.flatMap((part) => part.declarations)) declarations.set(declaration.name, [...(declarations.get(declaration.name) || []), declaration]);
   const bindings = new Map(parts.map((part) => [part.file, new Map(part.bindings.map((binding) => [binding.name, binding]))]));
-  const context = { vocabOf: (file) => languageOf(file).vocab, moduleOf: (file) => languageOf(file).moduleOf(file), declarations, bindings };
+  const usings = new Map(parts.map((part) => [part.file, (part.module && part.module.usings) || []]));
+  const context = { vocabOf: (file) => languageOf(file).vocab, moduleOf: (file) => languageOf(file).moduleOf(file), declarations, bindings, usings, ports: options.ports || [], boundaries: options.boundaries || {}, ops: options.ops || {} };
   context.links = buildLinks(parts, parts.flatMap((part) => part.functions), context);
   context.resolves = context.links.resolves;
   context.byName = context.links.byName;
@@ -98,20 +111,40 @@ function registered(target, fn, file, context, byName) {
 }
 
 /**
+ * The route of a function the configured entry globs name: one written as @ and a name matches an attachment of that
+ * name, like @Endpoint for [Endpoint("/orders")], and its path is the attachment's literal, else its text; any other
+ * matches the function's simple or qualified name, and its path is that name.
+ * @param {{name: string, attachments: string[]}} fn
+ * @param {string[]} configured
+ * @returns {{verb: null, path: string}|null}
+ */
+function configuredEntry(fn, configured) {
+  const marks = configured.filter((pattern) => pattern.startsWith('@')).map((pattern) => pattern.slice(1));
+  for (const text of fn.attachments) {
+    const call = attachmentCalls(text).find((item) => globMatch(marks, [item.name, item.name.split('.').pop()]));
+    if (call) return { verb: null, path: call.literal === null ? text.trim() : call.literal };
+  }
+  const names = configured.filter((pattern) => !pattern.startsWith('@'));
+  return globMatch(names, [fn.name, simpleName(fn.name)]) ? { verb: null, path: fn.name } : null;
+}
+
+/**
  * The entry functions of the codebase, those a string binds to a route, with their route and the parameter names the
  * route binds: a function whose decorators or attributes carry a route, one passed with a route literal to the call
- * that registers it, and one a registration elsewhere names, like get(list_orders) in .route("/orders", ...).
+ * that registers it, and one a registration elsewhere names, like get(list_orders) in .route("/orders", ...). A
+ * function the configured entry globs name is an entry too, as configuredEntry tells.
  * @param {object[]} parts
  * @param {import('./ports').PortContext} context
+ * @param {string[]} configured entry globs from the configuration
  * @returns {Map<string, {verb: string|null, path: string, names: string[]}>} by function key
  */
-function entryRoutes(parts, context) {
+function entryRoutes(parts, context, configured) {
   const entries = new Map();
   const byName = new Map();
   for (const fn of parts.flatMap((part) => part.functions)) byName.set(simpleName(fn.name), [...(byName.get(simpleName(fn.name)) || []), fn]);
   for (const part of parts) {
     for (const fn of part.functions) {
-      const route = routeOf(fn, part.declarations);
+      const route = routeOf(fn, part.declarations) || configuredEntry(fn, configured);
       const written = [...fn.attachments.flatMap((text) => attachmentCalls(text).map((call) => call.literal)), ...(fn.facts.registration ? fn.facts.registration.literals.map((literal) => literal.value) : [])];
       if (route) entries.set(fn.key, { ...route, names: placeholderNames(written) });
     }
@@ -323,7 +356,7 @@ function sinkOps(scope, fact) {
   if (policy) ops.push(policy);
   for (let step = fact; step !== end;) {
     step = scope.calls.get(placeKey(step.into));
-    const op = callOp(step.call, scope.vocab);
+    const op = callOp(step.call, scope.vocab, scope.env.context.ops);
     if (op && isErrorOp(op.op)) ops.push(op);
   }
   facts.sites.filter((site) => site.start <= end.call.pos && end.call.end <= site.end).sort((a, b) => (a.end - a.start) - (b.end - b.start)).forEach((site) => ops.push(...siteOps(site).filter((op) => isErrorOp(op.op))));
@@ -415,7 +448,7 @@ function usedOps(scope, use) {
     const op = guard.test && inside(use.pos, guard.test) ? guardOp(guard) : null;
     if (op) ops.push({ ...op, pos: use.pos });
   }
-  const op = use.call && use.call.argIndex >= 0 ? callOp(use.call, scope.vocab) : null;
+  const op = use.call && use.call.argIndex >= 0 ? callOp(use.call, scope.vocab, scope.env.context.ops) : null;
   if (op && USE_OPS.has(op.op)) ops.push({ ...op, pos: use.pos });
   return ops;
 }
@@ -608,7 +641,7 @@ function stepCall(scope, run, container, ops, fieldRead) {
     if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain });
     return;
   }
-  const op = callOp(fact.call, vocab);
+  const op = callOp(fact.call, vocab, env.context.ops);
   if (env.context.resolves(fact, fn) && !(env.context.byName(fact, fn) && responds(scope, fact))) {
     const flags = fact.call.literals.filter((literal) => FLAG_LITERALS.has(literal.kind));
     if (!callback) emit(run, [...ops, ...(op ? [op] : []), ...sinkOps(scope, fact)], { kind: 'call', pos, callee: fact.call.name, argIndex: index, ...(arg && arg.keyword ? { keyword: arg.keyword } : {}), site: placeKey(fact.call), ...(flags.length ? { literals: flags } : {}), certain: true });
@@ -748,7 +781,7 @@ function callSources(scope) {
     const chain = port ? chainTo(scope, fact) : [];
     if (port && port.direction === 'read' && !chain.some((item) => scope.partReads.has(item) || TRANSACTION_CALL.test(item.call.name))) {
       const handled = fn.facts.tries.filter((item) => inside(fact.call.pos, item)).sort((a, b) => b.start - a.start)[0];
-      const first = callOp(chain[0].call, scope.vocab);
+      const first = callOp(chain[0].call, scope.vocab, scope.env.context.ops);
       const ops = [...(handled && tryOp(handled) ? [tryOp(handled)] : []), ...(first && first.op !== 'LOG' ? [first] : []), ...(port.paged ? [{ op: 'PAGINATE', confidence: 'certain', pos: chain[0].call.pos }] : [])];
       const identity = [...port.tables.map((table) => `store:${table}`), ...port.entities.map((name) => `type:${name}`), ...(port.endpoint ? [`endpoint:${port.endpoint}`] : [])];
       found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops } });
@@ -970,17 +1003,18 @@ function summaryOf(fn, flows, access) {
  * traced across functions and files from where data enters to where it leaves, with how many of the calls that carry
  * data are linked.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
+ * @param {FlowOptions} [options] what the configuration says about ports, boundaries and operations
  * @returns {{functions: {key: string, name: string, file: string, line: number, ignored: boolean,
  *   entry: {verb: string|null, path: string}|null, flows: LocalFlow[], summary: object}[],
  *   traced: import('./trace').TracedFlow[], resolution: import('./trace').Resolution, ports: Map<string, object>,
  *   portCalls: object[]}}
  */
-function buildFlows(parts) {
+function buildFlows(parts, options = {}) {
   const live = parts.filter((part) => part.lineAt);
   const functions = live.flatMap((part) => part.functions);
-  const context = flowContext(live);
+  const context = flowContext(live, options);
   const { ports, calls } = findPorts(functions, context);
-  const entries = entryRoutes(live, context);
+  const entries = entryRoutes(live, context, (options.boundaries || {}).entry || []);
   const env = {
     context,
     entries,

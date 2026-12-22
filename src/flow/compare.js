@@ -750,4 +750,4 @@ function flowId(flow) {
   return `${end(flow.source)}>${end(flow.sink)}`;
 }
 
-module.exports = { compareFlows, flowId };
+module.exports = { compareFlows, flowId, RULES: Object.keys(LEVELS) };
