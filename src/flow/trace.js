@@ -447,4 +447,4 @@ function traceFlows(records, linkOf) {
   return { flows, resolution: resolutionOf(records, state, flows) };
 }
 
-module.exports = { traceFlows };
+module.exports = { traceFlows, collapsed };

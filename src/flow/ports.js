@@ -78,6 +78,7 @@ const MANY_USES = new Set([
  * @property {string[]} entities the declared records the chain names
  * @property {string|null} endpoint the normalized URL of an HTTP call
  * @property {string|null} template the URL of an HTTP call with {i} for parameters a caller fills in
+ * @property {string|null} method the HTTP method of an HTTP call, in capitals, as requestMethod tells
  */
 
 /**
@@ -507,11 +508,31 @@ function constantParts(ref, fn, context, modules) {
 }
 
 /**
+ * String parts with each value put into them that is a name no function binds and that holds plain text at module or
+ * class level, as constantParts finds it, written out as that text, like '/api' for BASE in `${BASE}/orders` with
+ * `const BASE = '/api'`.
+ * @param {import('../core').StringPart[]} parts
+ * @param {object} fn the function the parts are written in
+ * @param {Map<string, object>} binders the function that binds each name the function can see
+ * @param {PortContext} context
+ * @param {ModuleIndex} modules
+ * @returns {import('../core').StringPart[]}
+ */
+function withConstants(parts, fn, binders, context, modules) {
+  return parts.flatMap((part) => {
+    if (!('name' in part) || binders.has(part.name)) return [part];
+    const held = constantParts(part.name, fn, context, modules);
+    return held && held.every((item) => 'text' in item) ? held : [part];
+  });
+}
+
+/**
  * An argument with the string parts of the value it holds when it is a variable or const whose last definition before
  * the call is a string, like sql in `const sql = 'SELECT ...'; db.query(sql)` or url in `const url = `${BASE}/x`;
  * fetch(url)`, or a name no function binds that holds a string at module or class level, as constantParts finds it;
  * any other argument as it is. A name a function binds is looked up in that function, so a function written inside
- * another reads the outer one's const.
+ * another reads the outer one's const. Plain-text constants put into the string are written out, as withConstants
+ * tells.
  * @param {import('../core').ArgumentFact} arg
  * @param {import('../core').CallFact} fact the call the argument is given to
  * @param {object} fn the function the call is made in
@@ -521,11 +542,11 @@ function constantParts(ref, fn, context, modules) {
  * @returns {import('../core').ArgumentFact}
  */
 function heldString(arg, fact, fn, binders, context, modules) {
-  if (arg.parts || !arg.ref) return arg;
-  const binder = /\.|::/.test(arg.ref) ? null : binders.get(arg.ref);
+  if (!arg.parts && !arg.ref) return arg;
+  const binder = arg.parts || /\.|::/.test(arg.ref) ? null : binders.get(arg.ref);
   const def = binder ? defsOf(binder, arg.ref).filter((item) => item.pos < fact.call.pos).pop() : null;
-  const parts = binder ? def && def.parts : constantParts(arg.ref, fn, context, modules);
-  return parts ? { ...arg, parts } : arg;
+  const parts = arg.parts || (binder ? def && def.parts : constantParts(arg.ref, fn, context, modules));
+  return parts ? { ...arg, parts: withConstants(parts, fn, binders, context, modules) } : arg;
 }
 
 /**
@@ -676,18 +697,36 @@ function methodMember(arg) {
 }
 
 /**
- * The HTTP method a chain names: a method given in an options object, like { method: 'POST' }, or as a member of a
- * method type, like HttpMethod.Post, in the chain's arguments or in the arguments of the constructor calls that made
- * what it is handed, or else the verb of a call made on a receiver, like get in axios.get(url) or Post in
- * client.PostAsJsonAsync(url, body).
+ * The HTTP method some arguments give: a method given in an options object, like { method: 'POST' }, or as a member
+ * of a method type, like HttpMethod.Post.
+ * @param {import('../core').ArgumentFact[]} args
+ * @returns {string|null}
+ */
+function givenMethod(args) {
+  return args.map((arg) => (arg.shape && arg.shape.values.method) || methodMember(arg)).find(Boolean) || null;
+}
+
+/**
+ * The HTTP method a chain names: a method given in the chain's arguments or in the arguments of the constructor calls
+ * that made what it is handed, as givenMethod tells, or else the verb of a call made on a receiver, like get in
+ * axios.get(url) or Post in client.PostAsJsonAsync(url, body).
  * @param {import('../core').CallFact[]} chain
  * @param {import('../core').ArgumentFact[]} lent the arguments of the constructor calls that made what the chain works with
  * @returns {string|null}
  */
 function methodOf(chain, lent) {
-  const args = [...chain.flatMap((fact) => fact.args), ...lent];
-  const given = args.map((arg) => (arg.shape && arg.shape.values.method) || methodMember(arg)).find(Boolean);
-  return given || chain.map((fact) => (fact.call.path.length > 1 ? verbOf(fact.call.name) : null)).find(Boolean) || null;
+  return givenMethod([...chain.flatMap((fact) => fact.args), ...lent]) || chain.map((fact) => (fact.call.path.length > 1 ? verbOf(fact.call.name) : null)).find(Boolean) || null;
+}
+
+/**
+ * The HTTP method a request chain makes, in capitals: the one it names, as methodOf tells, or the GET a
+ * standard-library request makes when it is handed nothing but its URL, like fetch(url); null when neither tells.
+ * @param {{method: string|null, stdlib: string|null, bare: boolean}} found the chain's evidence
+ * @returns {string|null}
+ */
+function requestMethod(found) {
+  const method = found.method || (found.stdlib === 'http' && found.bare ? 'GET' : null);
+  return method ? String(method).toUpperCase() : null;
 }
 
 /**
@@ -1135,8 +1174,7 @@ function directionOf(chain, fn, port, found, held, context, vocab) {
   if (SQL_DIRECTIONS[found.sqlVerb]) return { direction: SQL_DIRECTIONS[found.sqlVerb][0], verb: SQL_DIRECTIONS[found.sqlVerb][1], by: 'sql' };
   if (found.known && found.known.direction) return { direction: found.known.direction, verb: found.known.verb || null, by: 'known' };
   if (port.class === 'http') {
-    const plain = found.stdlib === 'http' && found.bare ? 'GET' : null;
-    const method = HTTP_DIRECTIONS[String(found.method || plain).toUpperCase()];
+    const method = HTTP_DIRECTIONS[requestMethod(found)];
     if (method) return { direction: method[0], verb: method[1], by: 'http' };
   }
   const mode = port.class === 'file' ? openMode(chain) : null;
@@ -1353,10 +1391,25 @@ function definitionOf(file, name, member, context, modules, hops = 0) {
   const binding = (context.bindings.get(file) || new Map()).get(name);
   if (!binding) return null;
   const source = binding.module && hops < MAX_IMPORT_HOPS ? moduleFile(binding.module, modules) : null;
-  const names = source ? context.bindings.get(source) : null;
-  const exported = names && (binding.member ? names.get(binding.member) : [...names.values()].find((item) => item.default) || (member && names.get(member)));
-  if (exported) return definitionOf(source, exported.name, null, context, modules, hops + 1);
-  return { file: source || file, binding };
+  return (source && exportedBy(source, binding.member, member, context, modules, hops + 1)) || { file: source || file, binding };
+}
+
+/**
+ * Where a name a file of the codebase gives other files is defined, as definitionOf follows it: the name imported
+ * from the file, or, when the module itself is imported, the name it exports as itself, or else the member read from
+ * it. Null when the file binds no such name at its top level.
+ * @param {string} source the file
+ * @param {string|null} imported the name imported from it, or null for the module itself
+ * @param {string|null} member the member read from the module
+ * @param {{bindings: Map<string, Map<string, import('../core').Binding>>}} context
+ * @param {ModuleIndex} modules
+ * @param {number} [hops] how many imports have been followed
+ * @returns {{file: string, binding: import('../core').Binding}|null}
+ */
+function exportedBy(source, imported, member, context, modules, hops = 0) {
+  const names = context.bindings.get(source);
+  const exported = names && (imported ? names.get(imported) : [...names.values()].find((item) => item.default) || (member && names.get(member)));
+  return exported ? definitionOf(source, exported.name, null, context, modules, hops) : null;
 }
 
 /**
@@ -1652,10 +1705,11 @@ function findPorts(functions, context) {
         entities: found.entities,
         endpoint: port.class === 'http' ? found.endpoint : null,
         template: port.class === 'http' ? found.template : null,
+        method: port.class === 'http' ? requestMethod(found) : null,
       });
     }
   });
   return { ports, calls };
 }
 
-module.exports = { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey, moduleIndex, definitionOf };
+module.exports = { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey, moduleIndex, definitionOf, exportedBy, heldString, givenMethod };

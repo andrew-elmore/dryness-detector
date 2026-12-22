@@ -9,6 +9,7 @@ const ATTRIBUTES = { FromBody: 'body', FromQuery: 'query', FromRoute: 'route', F
 const EXTRACTORS = { Json: 'body', Form: 'form', Query: 'query', Path: 'route', TypedHeader: 'header', HeaderMap: 'header', State: false, Extension: false, Data: false };
 const DEFAULTS = { Query: 'query', Path: 'route', Body: 'body', Header: 'header', Cookie: 'header', Form: 'form', File: 'form', Depends: false, Security: false };
 const REQUEST_FIELDS = { json: 'body', get_json: 'body', data: 'body', get_data: 'body', form: 'form', files: 'form', args: 'query', values: 'query', headers: 'header', cookies: 'header', view_args: 'route' };
+const PREFIX_KEYWORDS = ['prefix', 'url_prefix'];
 const RUST = 'Rust';
 
 /**
@@ -91,6 +92,20 @@ function routeText(route, owner, action) {
 }
 
 /**
+ * The route prefix a call gives the routes it makes or mounts, by the framework's names: a prefix keyword like
+ * APIRouter(prefix="/api") or include_router(router, prefix="/api") in FastAPI, url_prefix for a Flask Blueprint or
+ * register_blueprint, or a prefix option like fastify.register(orders, { prefix: '/api' }); null for any other call.
+ * @param {import('../../core').CallFact} fact
+ * @returns {string|null}
+ */
+function routePrefix(fact) {
+  const named = fact.call.literals.find((item) => item.kind === 'string' && PREFIX_KEYWORDS.includes(item.keyword));
+  if (named) return named.value;
+  const option = fact.args.map((arg) => arg.shape && arg.shape.values.prefix).find((value) => typeof value === 'string');
+  return option || null;
+}
+
+/**
  * Whether a call or what it is handed says it checks who may call, by its names: a plain name argument, or a call
  * handed to it, like passport.authenticate('jwt') or from_fn(require_auth).
  * @param {import('../../core').CallFact[]} calls
@@ -151,4 +166,4 @@ function assumed(codebase) {
   return Object.fromEntries([...found].sort().map((op) => [op, ['external']]));
 }
 
-module.exports = { name: 'http-server', detect, classifyParam, requestRead, routeText, assumed };
+module.exports = { name: 'http-server', detect, classifyParam, requestRead, routeText, routePrefix, assumed };

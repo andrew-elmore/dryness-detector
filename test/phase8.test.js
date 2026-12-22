@@ -260,7 +260,7 @@ module.exports = {
       const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
       const { consistency } = json;
       const key = (route) => `missing-step | JavaScript/TypeScript | store.read -> response | store:customers | server/routes/customers.js::GET ${route} | MAP`;
-      assert.deepStrictEqual(customerMaps(consistency.findings), [`${key('/customers/:p')}`, `${key('/customers/:p/card')} new`]);
+      assert.deepStrictEqual(customerMaps(consistency.findings), [`${key('/api/customers/:p')}`, `${key('/api/customers/:p/card')} new`]);
       assert.deepStrictEqual(customerMaps(consistency.fixed), []);
       assert.deepStrictEqual([status, consistency.added, consistency.passed], [1, 1, false], 'the new gated finding fails the branch that has a limit');
     }, 'js');
@@ -271,7 +271,7 @@ module.exports = {
     withBranch({ 'server/routes/customers.js': handlerBefore('/customers', count) }, true, (dir) => {
       const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
       const { consistency } = json;
-      assert.deepStrictEqual(customerMaps(consistency.findings), ['missing-step | JavaScript/TypeScript | store.read -> response | store:customers | server/routes/customers.js::GET /customers/:p | MAP']);
+      assert.deepStrictEqual(customerMaps(consistency.findings), ['missing-step | JavaScript/TypeScript | store.read -> response | store:customers | server/routes/customers.js::GET /api/customers/:p | MAP']);
       assert.deepStrictEqual(customerMaps(consistency.fixed), []);
       assert.deepStrictEqual([status, consistency.added], [0, 0]);
     }, 'js');
@@ -283,7 +283,7 @@ module.exports = {
       const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
       const { consistency } = json;
       const effects = [...consistency.findings, ...consistency.review].filter((finding) => finding.file === 'client/src/pages/OrderHistory.jsx');
-      assert.deepStrictEqual(effects.map((finding) => `${finding.rule} ${finding.new}`), ['missing-step false', 'layer-skip false', 'missing-step false', 'edge-handling false', 'edge-handling false']);
+      assert.deepStrictEqual(effects.map((finding) => `${finding.rule} ${finding.new}`), ['missing-step false', 'layer-skip false', 'missing-step false', 'edge-handling false', 'edge-handling false', 'same-data-different-route false']);
       assert.ok(effects.every((finding) => finding.key.includes('client/src/pages/OrderHistory.jsx::OrderHistory > (callback to useEffect) |')), JSON.stringify(effects.map((finding) => finding.key)));
       assert.deepStrictEqual([status, consistency.added, consistency.fixed, consistency.shifts], [0, 0, [], []]);
     }, 'js');

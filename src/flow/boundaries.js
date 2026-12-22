@@ -78,9 +78,20 @@ function fillArguments(params, literals) {
 }
 
 /**
+ * Whether a URL template puts a parameter right after text in its path, like path in `/api${path}`, so the caller's
+ * value goes on with the path rather than being one value in it, like id in `/orders/${id}`.
+ * @param {string} template
+ * @returns {boolean}
+ */
+function continuesPath(template) {
+  return /[^/]\{\d+\}/.test(template.split('?')[0]);
+}
+
+/**
  * The URL a call carries: the first string argument that is a URL, or that holds a parameter a caller can fill in,
- * whatever the call is named. path is the normalized URL, or null until a caller fills it in. Whether the call is one
- * that only builds or prints text, or binds a route, is for the caller to tell.
+ * whatever the call is named. path is the normalized URL, or null until a caller fills it in, as it is when the
+ * caller's value goes on with the path, as continuesPath tells. Whether the call is one that only builds or prints
+ * text, or binds a route, is for the caller to tell.
  * @param {import('../core').CallFact} fact
  * @param {string[]} params the function's parameter names
  * @returns {{template: string, path: string|null}|null}
@@ -88,7 +99,7 @@ function fillArguments(params, literals) {
 function locatorOf(fact, params) {
   for (const arg of fact.args) {
     const template = locatorText(arg.parts || null, params);
-    if (isLocator(template)) return { template, path: endpointPath(template) };
+    if (isLocator(template)) return { template, path: continuesPath(template) ? null : endpointPath(template) };
     if (template && /\{\d+\}/.test(template) && !/\s/.test(template)) return { template, path: null };
   }
   return null;
@@ -299,4 +310,4 @@ function registrations(calls, holds) {
   return found;
 }
 
-module.exports = { HTTP_VERBS, verbOf, locatorText, isLocator, endpointPath, fillArguments, locatorOf, sqlOf, attachmentCalls, isRoute, isBoundRoute, routeOf, routeLiteral, registrations };
+module.exports = { HTTP_VERBS, verbOf, locatorText, isLocator, endpointPath, fillArguments, continuesPath, locatorOf, sqlOf, attachmentCalls, isRoute, isBoundRoute, joinRoute, routeOf, routeLiteral, registrations };

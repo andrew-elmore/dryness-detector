@@ -478,12 +478,14 @@ function defaultExport(statement) {
 /**
  * The binding of a module-level variable the file defines with no string value: the type it evidently has, or else
  * the name the call it is set from starts with, and the shape of the literal object it is set to, whether or not that
- * object has a type, like the fields of `const initialState: OrdersState = { items: [], status: 'idle' }`.
+ * object has a type, like the fields of `const initialState: OrdersState = { items: [], status: 'idle' }`, and where
+ * the value it is set to is written.
  * @param {ts.VariableDeclaration} declaration one whose name is a plain identifier
  * @returns {import('../core').Binding}
  */
 function definedBinding(declaration) {
   const binding = { name: declaration.name.text, module: null, member: null };
+  if (declaration.initializer) binding.at = [declaration.initializer.pos, declaration.initializer.end];
   const type = typeOf(declaration);
   const from = type ? null : callRoot(declaration.initializer);
   const shape = literalShape(declaration);
@@ -497,7 +499,7 @@ function definedBinding(declaration) {
  * The names a file binds at its top level: each import or require, with the module it comes from and the name
  * imported from it, and each module-level variable, function, class and enum, with neither, and with the parts of
  * the string a variable is set to, or else the type it evidently has or the name the call it is set from starts with,
- * along with the shape of the literal object it is set to. A default or namespace import binds the module itself. The name the file exports as its default is marked.
+ * along with the shape of the literal object it is set to and where that value is written. A default or namespace import binds the module itself. The name the file exports as its default is marked.
  * @param {ts.SourceFile} root
  * @param {string} file repo-relative path
  * @returns {import('../core').Binding[]}
@@ -997,7 +999,7 @@ function argumentKind(node) {
   return node && literalOf(node) ? 'literal' : valueKind(node);
 }
 
-const CALL_READER = { describeCall, useKind, describeUse, start: (node) => node.pos, end: (node) => node.end, text: (node) => node.getText(), valueKind: argumentKind, typeOf, literalShape, stringParts };
+const CALL_READER = { describeCall, useKind, describeUse, start: (node) => node.pos, end: (node) => node.end, text: (node) => node.getText(), valueKind: argumentKind, typeOf, literalShape, stringParts, loadedModule: requiredModule };
 
 /**
  * The fact of a call or `new`: what it is, what its arguments are and where its result goes; null for any other node.

@@ -831,7 +831,8 @@ function opsText(ops) {
 /**
  * The --flows listing: per function, each local flow with its place, source and cardinality, operations and sink;
  * then each flow traced across functions and files, with the functions it passes through, and how many of the calls
- * that carry data are linked; then the groups the traced flows are compared in, with their usual ways; then the
+ * that carry data are linked; then the requests joined to the routes this codebase serves, as crossStackLines tells;
+ * then the groups the traced flows are compared in, with their usual ways; then the
  * findings ignore comments suppress, each with its reason. A function an ignore comment leaves out of the consistency
  * check is marked ignored, with the reason.
  * @param {ReturnType<typeof buildFlows>} result
@@ -856,7 +857,25 @@ function formatFlows(result, check) {
     out.push(`   ${marks}${flowEnd(flow.source)} ${flow.source.file}:${flow.source.line}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} ${flow.sink.file}:${flow.sink.line}`);
     out.push(`      via ${flow.via.map((hop) => `${hop.function} (${hop.file}:${hop.line})`).join(' > ')}`);
   }
-  return [...out, '', ...groupLines(check.groups), ...suppressedLines(check.suppressed)].join('\n');
+  return [...out, ...crossStackLines(result.crossStack), '', ...groupLines(check.groups), ...suppressedLines(check.suppressed)].join('\n');
+}
+
+/**
+ * The cross-stack part of the --flows listing: each request joined to the entry function of this codebase that serves
+ * its URL, with the route, which way the data goes, where it enters and leaves and the functions it passes through on
+ * both sides; nothing when no request is joined.
+ * @param {import('../src/flow/join').CrossFlow[]} list
+ * @returns {string[]}
+ */
+function crossStackLines(list) {
+  if (!list.length) return [];
+  const out = ['', `Cross-stack flows: ${list.length}. A request whose URL is a route this codebase serves is joined to the entry function of that route, so the flow runs from the front end through the API to where the data leaves (out), or from where the API gets it back to the front end (in).`];
+  for (const flow of list) {
+    const marks = `${flow.resolved ? '' : '[unresolved] '}${flow.weak ? '[weak] ' : ''}`;
+    out.push(`   ${marks}${flow.verb || 'ANY'} ${flow.endpoint} (${flow.direction}): ${flowEnd(flow.source)} ${flow.source.file}:${flow.source.line} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} ${flow.sink.file}:${flow.sink.line}`);
+    out.push(`      via ${flow.via.map((hop) => `${hop.function} (${hop.file}:${hop.line})`).join(' > ')}`);
+  }
+  return out;
 }
 
 /**
@@ -897,7 +916,8 @@ function groupLines(groups) {
 }
 
 /**
- * Lists every local data flow of the whole codebase, every flow traced across functions, the groups they are compared
+ * Lists every local data flow of the whole codebase, every flow traced across functions, the requests joined to the
+ * routes the codebase serves, the groups they are compared
  * in with their usual ways, and the findings ignore comments suppress, for checking how flows are read. The consistency settings of the config file
  * apply, as in the check itself.
  * @param {object} options
@@ -910,7 +930,7 @@ async function runFlows(options, info) {
   const intern = new Map();
   const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow), options.consistency);
   const check = analyzeConsistency({ flows: result, options: options.consistency });
-  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution, groups: check.groups, suppressed: check.suppressed }, null, 2) : formatFlows(result, check)}\n`);
+  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, crossStack: result.crossStack, resolution: result.resolution, groups: check.groups, suppressed: check.suppressed }, null, 2) : formatFlows(result, check)}\n`);
   return 0;
 }
 

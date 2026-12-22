@@ -142,6 +142,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {string} [type] its evident type
  * @property {LiteralShape} [shape] the fields it sets when it is a literal object
  * @property {StringPart[]} [parts] its parts when it is a string
+ * @property {{spec: string, member: string|null}} [module] when it loads a module in place, in JavaScript and
+ *   TypeScript, the module as written and the field read from it, like './routes/orders' for
+ *   require('./routes/orders')
  */
 
 /**
@@ -197,6 +200,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {LiteralShape} [shape] for a variable the file defines as a literal object, in JavaScript and TypeScript,
  *   the fields it sets, with or without a type, like those of `const initialState = { items: [], loading: false }`
  *   or `const initialState: OrdersState = { items: [], status: 'idle' }`
+ * @property {[number, number]} [at] for a variable the file defines with no string value, in JavaScript, TypeScript
+ *   and Python, where the value it is set to is written, so the call it is set from can be found among the file's
+ *   calls by where that call's result is
  */
 
 /**

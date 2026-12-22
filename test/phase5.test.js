@@ -145,7 +145,7 @@ module.exports = {
     ]);
     const missingMap = result.findings.find((finding) => finding.rule === 'missing-step' && finding.missing[0] === 'MAP');
     assert.strictEqual(missingMap.line, 28, 'GET /customers/:id sends the row it read with no projection');
-    assert.strictEqual(missingMap.data.boundary, 'GET /customers/:p');
+    assert.strictEqual(missingMap.data.boundary, 'GET /api/customers/:p');
     assert.deepStrictEqual(missingMap.usual.examples.map((item) => item.by), ['toCustomerView', 'toOrderView', '(callback to router.post)'], 'the examples name the functions that do the step');
     assert.ok(missingMap.text.includes('3 of 4 flows of this kind do MAP; this one does not.'), missingMap.text.join('\n'));
     const missingValidate = result.findings.find((finding) => finding.rule === 'missing-step' && finding.file.endsWith('invoices.js'));

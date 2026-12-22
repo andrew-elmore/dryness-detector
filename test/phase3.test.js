@@ -232,14 +232,14 @@ module.exports = {
   async 'javascript flows follow request data, store reads, held state and markup inside each function'() {
     const result = await fixtureFlows('js');
     const orders = 'js/server/routes/orders.js';
-    holdsAll(flowsAt(result, orders, 'POST /orders'), [
+    holdsAll(flowsAt(result, orders, 'POST /api/orders'), [
       'external.body -> VALIDATE? > HANDLE -> call validateOrder#0',
       'callee insertOrder -> MAP > HANDLE -> call toOrderView#0',
       'callee toOrderView -> - -> response',
-    ], 'POST /orders');
-    assert.deepStrictEqual(flowsAt(result, orders, 'DELETE /orders/:p'), ['external.route -> PARSE > SWALLOW -> call deleteOrder#0'], 'the delete handler swallows the error of the call it makes');
-    holdsAll(flowsAt(result, 'js/server/routes/invoices.js', 'GET /invoices'), ['store.read (many) -> HANDLE > PAGINATE > FILTER -> response'], 'GET /invoices');
-    holdsAll(flowsAt(result, 'js/server/routes/invoices.js', 'POST /invoices'), ['external.body -> HANDLE -> store.write.create'], 'POST /invoices');
+    ], 'POST /api/orders');
+    assert.deepStrictEqual(flowsAt(result, orders, 'DELETE /api/orders/:p'), ['external.route -> PARSE > SWALLOW -> call deleteOrder#0'], 'the delete handler swallows the error of the call it makes');
+    holdsAll(flowsAt(result, 'js/server/routes/invoices.js', 'GET /api/invoices'), ['store.read (many) -> HANDLE > PAGINATE > FILTER -> response'], 'GET /api/invoices');
+    holdsAll(flowsAt(result, 'js/server/routes/invoices.js', 'POST /api/invoices'), ['external.body -> HANDLE -> store.write.create'], 'POST /api/invoices');
     const insert = functionAt(result, 'js/server/repos/orderRepo.js', 'insertOrder');
     holdsAll(insert.flows.map(flowText), ['param -> TRANSACTION -> store.write.create', 'callee transaction -> - -> return'], 'insertOrder');
     assert.ok(insert.summary.params[0].sinks.includes('store.write.create'), 'the summary says where the parameter goes');

@@ -26,6 +26,8 @@ const NAMES = RECOGNIZERS.map((recognizer) => recognizer.name);
  * @property {(fn: object) => boolean} mapsResponse whether an entry declares the shape of its response
  * @property {(route: string, owner: string|null, action: string) => string} routeText a route with framework tokens
  *   written out
+ * @property {(fact: object) => string|null} routePrefix the route prefix a call gives the routes it makes or mounts,
+ *   by a framework's keyword or option names
  * @property {(fn: object) => string|null} label what a function is, for the wording of explanations
  * @property {{name: string, file: string, line: number, fields: string[], role: string}[]} records data records the
  *   recognizers find besides the declared ones, each with its role
@@ -75,6 +77,7 @@ function recognize(read, configured) {
     hiddenFields: first('hiddenFields', []),
     mapsResponse: first('mapsResponse', false),
     routeText: (route, owner, action) => on.reduce((text, recognizer) => (recognizer.routeText ? recognizer.routeText(text, owner, action, codebase) : text), route),
+    routePrefix: first('routePrefix', null),
     label: first('label', null),
     records: on.flatMap((recognizer) => (recognizer.records ? recognizer.records(codebase) : [])),
     ideas: merged('ideas'),

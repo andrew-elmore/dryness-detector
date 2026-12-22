@@ -1289,7 +1289,7 @@ module.exports = {
       '',
     ].join('\n'));
     assert.deepStrictEqual(findPorts(js.functions, portContext([js])).calls.map((call) => [call.key.split('::').pop(), call.class, call.direction, call.endpoint, call.template, call.tables]), [
-      ['getOrder', 'http', 'read', '/orders/:p', ':p/orders/{0}', []],
+      ['getOrder', 'http', 'read', '/api/orders/:p', '/api/orders/{0}', []],
       ['listUsers', 'store', 'read', null, null, ['users']],
       ['later > (anonymous)', 'store', 'read', null, null, ['orders']],
     ], 'a function written inside another reads the outer one\'s const');

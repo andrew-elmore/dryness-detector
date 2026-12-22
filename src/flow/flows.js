@@ -2,10 +2,12 @@ const { languageOf } = require('../extract');
 const { TRANSACTION_CALL } = require('../core');
 const { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, placeKey } = require('./ports');
 const { routeOf, registrations, attachmentCalls } = require('./boundaries');
+const { routeMounts } = require('./mounts');
 const { typeName, readType, simpleName } = require('./identity');
 const { callOp, globMatch, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart } = require('./taxonomy');
 const { buildLinks } = require('./link');
 const { traceFlows } = require('./trace');
+const { joinStacks } = require('./join');
 const { recognize } = require('./recognizers');
 
 const RECEIVERS = new Set(['this', 'self', 'Self']);
@@ -151,6 +153,8 @@ function registrationMarks(fn, part) {
  * that registers it, and one a registration elsewhere names, like get(list_orders) in .route("/orders", ...). A
  * function the configured entry globs name is an entry too, as configuredEntry tells. An entry registered by a call
  * written in code an ignore comment leaves out of the consistency check is marked ignored, with that comment's reason.
+ * A route a string binds is put under the literal prefixes it is mounted under, as routeMounts tells, like
+ * /api/orders for router.get('/orders', ...) with app.use('/api', router).
  * @param {object[]} parts
  * @param {import('./ports').PortContext} context
  * @param {string[]} configured entry globs from the configuration
@@ -162,9 +166,11 @@ function entryRoutes(parts, context, configured) {
   const entries = new Map();
   const byName = new Map();
   for (const fn of parts.flatMap((part) => part.functions)) byName.set(simpleName(fn.name), [...(byName.get(simpleName(fn.name)) || []), fn]);
+  const mounts = routeMounts(parts, context);
   for (const part of parts) {
     for (const fn of part.functions) {
-      const route = routeOf(fn, part.declarations, context.recognized.routeText) || configuredEntry(fn, configured);
+      const found = routeOf(fn, part.declarations, context.recognized.routeText);
+      const route = found ? { ...found, path: mounts.ofFunction(fn, found.path) } : configuredEntry(fn, configured);
       const written = [...fn.attachments.flatMap((text) => attachmentCalls(text).map((call) => call.literal)), ...(fn.facts.registration ? fn.facts.registration.literals.map((literal) => literal.value) : [])];
       if (route) entries.set(fn.key, { ...route, names: placeholderNames(written), marks: registrationMarks(fn, part) });
     }
@@ -180,7 +186,7 @@ function entryRoutes(parts, context, configured) {
       const marks = host ? host.args.filter((arg) => arg.ref && arg.ref !== item.target).map((arg) => arg.ref) : [];
       const range = part.ignoredRanges.find((covered) => covered.start < item.at.end && item.at.end <= covered.end);
       const ignored = range ? { ignored: { reason: range.reason } } : {};
-      for (const fn of registered(item.target, at, part.file, context, byName)) if (!entries.has(fn.key)) entries.set(fn.key, { verb: item.verb, path: item.path, names, marks, ...ignored });
+      for (const fn of registered(item.target, at, part.file, context, byName)) if (!entries.has(fn.key)) entries.set(fn.key, { verb: item.verb, path: mounts.ofCall(part.file, item.at, item.path), names, marks, ...ignored });
     }
   }
   return entries;
@@ -1243,12 +1249,15 @@ function marksOf(fn, entry, context) {
  * dataRecords are the data records the codebase declares, outside ignored code, with their field names, and those the
  * recognizers find, like the initial state of a Redux slice, each with its role. recognizers holds the names of the
  * recognizers that are on, the more names they give the ideas of field-vocabulary by record role, and the steps they
- * find the startup code does for every request.
+ * find the startup code does for every request. crossStack holds the traced flows that make an HTTP request joined
+ * with those of the entry function of the codebase that serves it, as joinStacks tells; a joined request flow that
+ * names no endpoint itself carries the endpoint key of the route it joins.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
  * @param {FlowOptions} [options] what the configuration says about ports, boundaries, operations and recognizers
  * @returns {{functions: {key: string, id: string, name: string, file: string, line: number, ignored: boolean,
  *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, marks: string[], label?: string,
  *   flows: LocalFlow[], summary: object}[], traced: import('./trace').TracedFlow[],
+ *   crossStack: import('./join').CrossFlow[],
  *   resolution: import('./trace').Resolution, ports: Map<string, object>, portCalls: object[],
  *   ignoredData: Map<string, string|null>, dataRecords: {name: string, file: string, line: number, fields: string[],
  *   role?: string}[], recognizers: {names: string[], ideas: Object<string, Object<string, string[]>>,
@@ -1286,9 +1295,11 @@ function buildFlows(parts, options = {}) {
     if (end.site) return context.links.at(record.file, end.site);
     return end.tag ? context.links.path(end.tag.split('.'), raw.get(record.key), record.file) : null;
   };
-  const { flows: traced, resolution } = traceFlows(records, linkOf);
+  const followed = traceFlows(records, linkOf);
+  const { crossStack, traced } = joinStacks({ records, traced: followed.flows, portCalls: calls, parts: live, context, raw });
+  const { resolution } = followed;
   const { names, ideas, assumed } = context.recognized;
-  return { functions: records, traced, resolution, ports, portCalls: calls, ignoredData, dataRecords, recognizers: { names, ideas, assumed } };
+  return { functions: records, traced, crossStack, resolution, ports, portCalls: calls, ignoredData, dataRecords, recognizers: { names, ideas, assumed } };
 }
 
 module.exports = { buildFlows };

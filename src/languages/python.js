@@ -636,7 +636,8 @@ function callRoot(node, unwrap) {
 /**
  * The names a file binds at its top level: each import, with the module it comes from and the name imported from it,
  * and each module-level variable, function and class, with neither, and with the parts of the string a variable is
- * set to, or else the type it evidently has, or else the name the call it is set from starts with.
+ * set to, or else the type it evidently has, or else the name the call it is set from starts with, along with where
+ * the value it is set to is written.
  * @param {object} root
  * @param {string} file repo-relative path
  * @param {Function} unwrap
@@ -664,9 +665,10 @@ function bindings(root, file, unwrap) {
     const parts = node.type === 'assignment' && node.get('left').type === 'identifier' ? stringParts(node, unwrap) : null;
     const type = !parts && node.type === 'assignment' && node.get('left').type === 'identifier' ? typeOf(node, unwrap) : null;
     const from = !parts && !type && node.type === 'assignment' && node.get('left').type === 'identifier' ? callRoot(node.get('right'), unwrap) : null;
+    const at = type || from ? [node.get('right').start, node.get('right').end] : null;
     if (parts) found.push({ name: node.get('left').text, module: null, member: null, parts });
-    else if (type) found.push({ name: node.get('left').text, module: null, member: null, type });
-    else if (from) found.push({ name: node.get('left').text, module: null, member: null, from });
+    else if (type) found.push({ name: node.get('left').text, module: null, member: null, type, at });
+    else if (from) found.push({ name: node.get('left').text, module: null, member: null, from, at });
     else if (node.type === 'assignment') targets(node.get('left')).forEach((id) => add(id.text, null, null));
     node.namedNodes.forEach(visit);
   };

@@ -354,6 +354,8 @@ function holeOf(node) {
  * @param {(node: object) => string|null} reader.typeOf
  * @param {(node: object) => import('../core').LiteralShape|null} reader.literalShape
  * @param {(node: object) => import('../core').StringPart[]|null} reader.stringParts
+ * @param {(node: object) => {spec: string, member: string|null}|null} [reader.loadedModule] the module a value loads
+ *   in place, for a language that has such values
  * @returns {import('../core').ArgumentFact}
  */
 function argumentFact(node, index, keyword, reader) {
@@ -365,10 +367,12 @@ function argumentFact(node, index, keyword, reader) {
   const type = reader.typeOf(node);
   const shape = reader.literalShape(node);
   const parts = reader.stringParts(node);
+  const loaded = reader.loadedModule ? reader.loadedModule(node) : null;
   if (ref) fact.ref = ref;
   if (type) fact.type = type;
   if (shape) fact.shape = shape;
   if (parts) fact.parts = parts;
+  if (loaded) fact.module = loaded;
   return fact;
 }
 

@@ -1022,8 +1022,9 @@ function callIndex(functions, owners) {
  * @param {{declarations: Map<string, object[]>, bindings: Map<string, Map<string, object>>}} context
  * @returns {{at: (file: string, site: string) => Link|null, path: (segments: string[], fn: object|null,
  *   file: string) => Link|null, resolves: (fact: import('../core').CallFact, fn: object) => boolean,
- *   byName: (fact: import('../core').CallFact, fn: object) => boolean}} byName tells whether a call's link was found
- *   by the method's name and number of arguments alone
+ *   byName: (fact: import('../core').CallFact, fn: object) => boolean, module: (file: string, spec: string) =>
+ *   string|null}} byName tells whether a call's link was found by the method's name and number of arguments alone;
+ *   module gives the file of the codebase a module written in a file names, as the file's language reads it
  */
 function buildLinks(parts, functions, context) {
   const files = new Set(parts.map((part) => part.file));
@@ -1045,6 +1046,7 @@ function buildLinks(parts, functions, context) {
     path: (segments, fn, file) => linkPath(env, segments, fn, file, null),
     resolves: (fact, fn) => Boolean(byPlace.get(`${fn.file}#${placeKey(fact.call)}`)),
     byName: (fact, fn) => Boolean((byPlace.get(`${fn.file}#${placeKey(fact.call)}`) || {}).byName),
+    module: (file, spec) => moduleFile(env, languageOf(file), file, spec),
   };
 }
 
