@@ -1,4 +1,5 @@
 const { compareFlows, flowId, RULES } = require('./flow/compare');
+const { simpleName } = require('./flow/identity');
 
 const DEFAULTS = {
   minGroup: 6,
@@ -9,7 +10,6 @@ const DEFAULTS = {
   rareShare: 0.1,
   heuristicMinGroup: 10,
   rules: {},
-  assume: {},
   crossLanguage: false,
 };
 
@@ -25,7 +25,8 @@ const DEFAULTS = {
  *   options?: object}} input flows is what buildFlows returns; matches are the matches of analyze(), for drifted
  *   copies; duplicationGroups are the groups of analyze() in the order the report lists them; options override the
  *   thresholds (minGroup, minFunctions, minFiles, usualShare, orderShare, rareShare, heuristicMinGroup), rule levels
- *   (rules), steps done out of view per source kind (assume) and crossLanguage; a key set to undefined keeps its default
+ *   (rules), steps done out of view per source kind (assume, which when given replaces the steps the recognizers find
+ *   the startup code does) and crossLanguage; a key set to undefined keeps its default
  * @returns {{groups: object[], findings: object[], review: object[], suppressed: object[], eligible: number,
  *   deviating: number, inconsistency: number, resolvedShare: number, judgedGroups: number,
  *   compared: {key: string, ops: string}[], tags: object[]}} compared holds each grouped flow that counts, by its key
@@ -67,15 +68,6 @@ function placeText(place) {
 }
 
 /**
- * The last plain name of a qualified function name, like ValidateAsync for CustomerValidator.ValidateAsync.
- * @param {string} name
- * @returns {string}
- */
-function lastName(name) {
-  return name.split(' > ').pop().split(/::|\./).pop();
-}
-
-/**
  * The tags that tie a duplication group of functions to the consistency check, each with the group's number in the
  * report: a drifted copy, when a drifted-copy finding is about two of its members, which also gets the group's number
  * and a line that names it; any other finding with two or more examples of the usual handling done in its members, or
@@ -96,8 +88,8 @@ function crossLinks(groups, findings, handling) {
     const number = index + 1;
     const places = group.members.map((member) => placeText(member.unit));
     const qualified = new Set(group.members.map((member) => member.unit.name));
-    const plain = new Set(group.members.map((member) => lastName(member.unit.name)));
-    const isMember = (name) => qualified.has(name) || (lastName(name) === name && plain.has(name));
+    const plain = new Set(group.members.map((member) => simpleName(member.unit.name)));
+    const isMember = (name) => qualified.has(name) || (simpleName(name) === name && plain.has(name));
     const tag = (kind, usual, text) => tags.push({ duplicationGroup: number, tag: kind, consistencyGroup: usual.key || usual.group, language: usual.language, text });
     for (const finding of findings.filter((item) => item.rule === 'drifted-copy' && item.related.duplication.functions.every((place) => places.includes(placeText(place))))) {
       finding.related.duplicationGroup = number;

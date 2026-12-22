@@ -1,7 +1,7 @@
-const { languageOf } = require('../extract');
+const { languageName } = require('../extract');
 const { commonSteps } = require('../sequence');
 const { isErrorOp } = require('./taxonomy');
-const { words, stemOf, buildIdentities } = require('./identity');
+const { words, saysAuth, stemOf, buildIdentities } = require('./identity');
 
 const SAME_AS = { TYPE_CHECK: 'VALIDATE' };
 const FAILING = ['CRASH', 'SWALLOW'];
@@ -10,7 +10,6 @@ const DRIFT_STEPS = ['VALIDATE', 'AUTHORIZE', 'MAP', 'TRANSACTION'];
 const EDGE_OPS = ['NULL_GUARD', 'MAP', 'PARSE'];
 const EDGE_STEPS = { awaited: 'await', 'result unwrapped': 'unwrap' };
 const STRONG_KEY = /^(type|store|endpoint):/;
-const AUTH_WORDS = new Set(['authorize', 'authorized', 'authorization', 'auth', 'authenticate', 'authenticated', 'login', 'permission', 'permissions', 'guard', 'guards', 'role', 'roles', 'claims', 'principal']);
 const OPEN_WORDS = new Set(['anonymous']);
 const SYNONYMS = [['error', 'message', 'detail', 'error_message'], ['items', 'data', 'results', 'records'], ['total', 'count', 'total_count']];
 const MIN_SYNONYM_OBJECTS = 8;
@@ -57,16 +56,6 @@ const EXAMPLES = 3;
  */
 function canonical(op) {
   return SAME_AS[op] || op;
-}
-
-/**
- * The language name of a file, or '' for a file no language reads.
- * @param {string} file
- * @returns {string}
- */
-function languageName(file) {
-  const lang = languageOf(file);
-  return lang ? lang.name : '';
 }
 
 /**
@@ -437,12 +426,13 @@ function levelOf(rule, op, options) {
 }
 
 /**
- * A flow's steps as a report lists them: each function it passes through, with its place and what is done there.
+ * A flow's steps as a report lists them: each function it passes through, with what a recognizer calls it, like hook,
+ * its place and what is done there.
  * @param {object} flow
  * @returns {string}
  */
 function hopsText(flow) {
-  return flow.via.map((hop) => `${hop.function} (${hop.file}:${hop.line}${hop.ops.length ? `: ${hop.ops.join(' > ')}` : ''})`).join(' > ');
+  return flow.via.map((hop) => `${hop.label ? `${hop.label} ` : ''}${hop.function} (${hop.file}:${hop.line}${hop.ops.length ? `: ${hop.ops.join(' > ')}` : ''})`).join(' > ');
 }
 
 /**
@@ -1044,17 +1034,15 @@ function needsAuthorization(item) {
 
 /**
  * What a function's flows and the text around it say about who may call it: authorized when a flow authorizes, or a
- * decorator, attribute, registration argument or parameter names authorization, a login, a permission, a guard, a role,
- * claims or the current user; open when one names anonymous access, an explicit choice.
+ * decorator, attribute, registration argument or parameter says it checks who may call, as saysAuth reads names;
+ * open when one names anonymous access, an explicit choice.
  * @param {string[]} marks what is written around the function, as marksOf reads it
  * @param {object[]} flows the items of the function
  * @returns {{authorized: boolean, open: boolean}}
  */
 function authorizationOf(marks, flows) {
-  const lists = marks.map(words);
-  const open = lists.some((list) => list.some((word) => OPEN_WORDS.has(word)));
-  const named = lists.some((list) => list.some((word) => AUTH_WORDS.has(word)) || (list.includes('current') && list.includes('user')));
-  return { authorized: named || flows.some((item) => item.present.has('AUTHORIZE')), open };
+  const open = marks.some((mark) => words(mark).some((word) => OPEN_WORDS.has(word)));
+  return { authorized: marks.some(saysAuth) || flows.some((item) => item.present.has('AUTHORIZE')), open };
 }
 
 /**
@@ -1256,15 +1244,17 @@ function synonymDrift(items, left, options) {
 }
 
 /**
- * The role a record's name gives it, for comparing the names of its fields with records of the same role: its role
- * suffix, like dto, entity or response, state for a name that ends in State, or record for any other.
- * @param {string} name
+ * The role of a record, for comparing the names of its fields with records of the same role: the role a recognizer
+ * gave it, like slice for the initial state of a Redux slice, or else its name's role suffix, like dto, entity or
+ * response, state for a name that ends in State, or record for any other.
+ * @param {{name: string, role?: string}} record
  * @returns {string}
  */
-function recordRole(name) {
-  const { role } = stemOf(name);
+function recordRole(record) {
+  if (record.role) return record.role;
+  const { role } = stemOf(record.name);
   if (role) return role;
-  return words(name).pop() === 'state' ? 'state' : 'record';
+  return words(record.name).pop() === 'state' ? 'state' : 'record';
 }
 
 /**
@@ -1274,26 +1264,29 @@ function recordRole(name) {
  * is compared once its case is set aside, among at least minGroup records that name the idea. The usual name is the
  * one most of those records use; a record that uses it names the idea the usual way, even when it also has related
  * fields, like CreatedBy beside CreatedAt or saving beside loading, and one that does not is listed with the names it
- * uses instead. Names only, so these are never certain.
- * @param {{name: string, file: string, line: number, fields: string[]}[]} dataRecords
+ * uses instead. A recognizer that is on can give more names for an idea in records of one role, like status as a
+ * loading flag of a Redux slice. Names only, so these are never certain.
+ * @param {{name: string, file: string, line: number, fields: string[], role?: string}[]} dataRecords
  * @param {object} options
+ * @param {Object<string, Object<string, string[]>>} [ideas] more names for an idea, by record role and idea
  * @returns {object[]}
  */
-function fieldVocabulary(dataRecords, options) {
+function fieldVocabulary(dataRecords, options, ideas = {}) {
   const level = levelOf('field-vocabulary', null, options);
   if (level === 'off') return [];
   const groups = new Map();
   for (const record of dataRecords) {
-    const id = `${options.crossLanguage ? '' : languageName(record.file)}\n${recordRole(record.name)}`;
+    const id = `${options.crossLanguage ? '' : languageName(record.file)}\n${recordRole(record)}`;
     groups.set(id, [...(groups.get(id) || []), record]);
   }
   const found = [];
   for (const [id, records] of groups) {
     const [language, role] = id.split('\n');
     for (const [idea, test] of IDEAS) {
+      const more = (ideas[role] && ideas[role][idea]) || [];
       const named = records.map((record) => {
         const { stem } = stemOf(record.name);
-        const hits = record.fields.filter((field) => test(words(field), stem));
+        const hits = record.fields.filter((field) => test(words(field), stem) || more.includes(fieldWords(field)));
         return hits.length ? { record, names: [...new Set(hits.map((field) => fieldWords(field, stem)))].sort() } : null;
       }).filter(Boolean);
       if (named.length < options.minGroup) continue;
@@ -1400,16 +1393,20 @@ function groupSummary(group, stats, judged) {
  * one idea differently (field-vocabulary), are compared across groups. Flows whose entry or port call is in ignored
  * code, or that carry an ignored record type, are left out: they never count in a group or its usual way, but each one
  * that differs from the usual way of its group gets the finding it would get, marked suppressed with the ignore
- * comment's reason.
+ * comment's reason. The steps done out of view are those the configuration assumes when it names any (an empty
+ * object assumes none), and otherwise those the recognizers find the startup code does for every request, so the
+ * configuration overrides what the recognizers assume.
  * @param {ReturnType<import('./flows').buildFlows>} flows
- * @param {object} options thresholds, rule levels, assumed steps and crossLanguage
+ * @param {object} given thresholds, rule levels, assumed steps and crossLanguage
  * @param {object[]} [matches] the matches of analyze(), for drifted copies
  * @returns {{candidates: number, resolved: number, groups: object[], judged: object[], paired: object[],
  *   compared: {key: string, ops: string}[], findings: object[], handling: object[]}} compared holds each grouped flow
  *   that counts, by its key with no line numbers, with its operations in order; paired holds the items drifted copies
  *   are compared on; handling holds the usual handling of each judged group, as usualHandling gives it
  */
-function compareFlows(flows, options, matches = []) {
+function compareFlows(flows, given, matches = []) {
+  const recognized = flows.recognizers || { ideas: {}, assumed: {} };
+  const options = { ...given, assume: given.assume || recognized.assumed };
   const records = new Map(flows.functions.map((record) => [record.key, record]));
   const ignoredData = flows.ignoredData || new Map();
   const identities = buildIdentities({ declarations: [], portCalls: flows.portCalls || [], routes: [] });
@@ -1442,7 +1439,7 @@ function compareFlows(flows, options, matches = []) {
   judged.push(...edges.groups);
   findings.push(...edges.findings);
   const drifted = driftedCopies(all, matches, records, options);
-  findings.push(...drifted.findings, ...differentRoutes(items, left, options), ...dataOwners(items, left, options), ...shapeDrift(items, left, options), ...fieldVocabulary(flows.dataRecords || [], options));
+  findings.push(...drifted.findings, ...differentRoutes(items, left, options), ...dataOwners(items, left, options), ...shapeDrift(items, left, options), ...fieldVocabulary(flows.dataRecords || [], options, recognized.ideas));
   return { candidates: candidates.length, resolved: resolved.length, groups, judged, paired: drifted.paired, compared, findings: findings.filter(Boolean), handling };
 }
 

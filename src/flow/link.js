@@ -1,5 +1,5 @@
 const { languageOf } = require('../extract');
-const { readType, typeName } = require('./identity');
+const { readType, typeName, simpleName } = require('./identity');
 const { bindersOf, innermostOwners, placeKey } = require('./ports');
 const { callOp } = require('./taxonomy');
 
@@ -47,15 +47,6 @@ const OWN_VALUES = /^(literal|array|template|op:)/;
  */
 function plainName(name) {
   return name.replace(/^<(\S+) as [^>]+>/, '$1');
-}
-
-/**
- * The last plain name of a qualified name, like list_orders for handlers::orders::list_orders.
- * @param {string} name
- * @returns {string}
- */
-function simpleName(name) {
-  return name.split(' > ').pop().split(/::|\./).pop();
 }
 
 /**

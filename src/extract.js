@@ -16,6 +16,16 @@ function languageOf(file) {
 }
 
 /**
+ * The language name of a file, like Rust, or '' for a file no language reads.
+ * @param {string} file
+ * @returns {string}
+ */
+function languageName(file) {
+  const lang = languageOf(file);
+  return lang ? lang.name : '';
+}
+
+/**
  * Whether a repo path is source code in a supported language that the check should read.
  * @param {string} file
  * @param {boolean} includeTests
@@ -77,4 +87,4 @@ function codeLines(text, file) {
   return ((file && languageOf(file)) || javascript).codeLines(text);
 }
 
-module.exports = { languageOf, isSourceFile, sourceFiles, prepare, extractUnits, codeLines };
+module.exports = { languageOf, languageName, isSourceFile, sourceFiles, prepare, extractUnits, codeLines };

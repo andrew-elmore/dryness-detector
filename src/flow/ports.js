@@ -4,7 +4,7 @@ const { tailNames, globMatch } = require('./taxonomy');
 
 const PORT_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'store', context: 'store', session: 'store', store: 'store', client: 'http', api: 'http', cache: 'cache', queue: 'queue' };
 const CALLED_NOUNS = { ...PORT_NOUNS, fetch: 'http', request: 'http', ajax: 'http' };
-const CERTAIN = new Set(['awaited', 'sql', 'url', 'entity', 'stdlib', 'config']);
+const CERTAIN = new Set(['awaited', 'sql', 'url', 'entity', 'stdlib', 'config', 'known']);
 const MAX_IMPORT_HOPS = 8;
 const MAX_READ_THROUGH = 3;
 const CLASS_ORDER = ['custom', 'store', 'http', 'file', 'process', 'net', 'cache', 'queue', 'unknown'];
@@ -40,6 +40,8 @@ const MANY_USES = new Set([
  *   says read or write the store, like MyDb.Fetch*
  * @property {(file: string) => string|null} [moduleOf] the module other files import a file's top-level names from,
  *   written as a binding writes it; without it an imported root is known by its module
+ * @property {import('./recognizers').Recognized} [recognized] what the optional recognizers that are on tell, like
+ *   what a chain on a known data-access library is
  */
 
 /**
@@ -64,12 +66,12 @@ const MANY_USES = new Set([
  * @property {string} class store, http, file, process, net, cache, queue, custom or unknown
  * @property {boolean} certain false for a port with only a repository-like or client-like name
  * @property {string[]} evidence what this chain shows: awaited, sql, url, locator (a URL whose result is dropped),
- *   entity, stdlib, config, noun
+ *   entity, stdlib, config, known (a data-access library a recognizer knows), noun
  * @property {'read'|'write'|null} direction
  * @property {'create'|'update'|'delete'|null} verb the write verb class
- * @property {'config'|'sql'|'http'|'mode'|'flow'|'name'|null} by what decided the direction: a configured store
- *   boundary, a SQL verb, an HTTP method, a file open mode, data going in or the result going on, or a name that says a
- *   write on its own
+ * @property {'config'|'sql'|'known'|'http'|'mode'|'flow'|'name'|null} by what decided the direction: a configured
+ *   store boundary, a SQL verb, the names of a known data-access library, an HTTP method, a file open mode, data going
+ *   in or the result going on, or a name that says a write on its own
  * @property {'one'|'many'|null} cardinality
  * @property {string[]} tables the store tables or entity sets the chain names
  * @property {boolean} paged whether a SQL text of the chain returns one page of rows, like one with LIMIT
@@ -857,7 +859,7 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
 
 /**
  * The port class one chain's evidence gives, and how strong that evidence is: store for a configured store boundary,
- * custom for another configured port (3); store for SQL, the
+ * custom for another configured port, the class a known data-access library gives (3); store for SQL, the
  * standard-library kind, or http for a URL, whether its result comes back or is dropped (2); store for a declared
  * record named as an argument, type argument or member type, which is only a hint next to a locator (1); or unknown
  * for a chain that is only awaited (0). Inside a chain the first of these decides, so a path given to a file call is
@@ -869,6 +871,7 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
 function chainClass(found) {
   if (found.boundary) return { name: 'store', strength: 3 };
   if (found.kinds.has('config')) return { name: 'custom', strength: 3 };
+  if (found.known && found.known.class) return { name: found.known.class, strength: 3 };
   if (found.kinds.has('sql')) return { name: 'store', strength: 2 };
   if (found.stdlib) return { name: found.stdlib, strength: 2 };
   if (found.kinds.has('url') || found.kinds.has('locator')) return { name: 'http', strength: 2 };
@@ -1109,7 +1112,8 @@ function openMode(chain) {
 
 /**
  * Which way data crosses a port in a chain, and the write verb class. A configured store boundary decides first, with
- * the verb class its names say for a write. Then a SQL verb, or for an HTTP port the method the
+ * the verb class its names say for a write. Then a SQL verb, then the names of a known data-access library a recognizer
+ * reads, like findMany or create in Prisma, or for an HTTP port the method the
  * chain names (as methodOf tells), or the GET a standard-library request makes when it is handed nothing but its URL,
  * like fetch(url), decides next, then a file call's open mode. Otherwise data of the codebase going into the call,
  * as carriesData tells, is a write, and so is a call whose name
@@ -1123,11 +1127,13 @@ function openMode(chain) {
  * the call named
  * @param {PortContext} context
  * @param {import('../core').TypeVocabulary} vocab
- * @returns {{direction: 'read'|'write'|null, verb: string|null, by: 'config'|'sql'|'http'|'mode'|'flow'|'name'|null}}
+ * @returns {{direction: 'read'|'write'|null, verb: string|null, by: 'config'|'sql'|'known'|'http'|'mode'|'flow'|'name'|
+ *   null}}
  */
 function directionOf(chain, fn, port, found, held, context, vocab) {
   if (found.boundary) return { direction: found.boundary, verb: found.boundary === 'write' && writeFamily(chain) ? writeFamily(chain).verb : null, by: 'config' };
   if (SQL_DIRECTIONS[found.sqlVerb]) return { direction: SQL_DIRECTIONS[found.sqlVerb][0], verb: SQL_DIRECTIONS[found.sqlVerb][1], by: 'sql' };
+  if (found.known && found.known.direction) return { direction: found.known.direction, verb: found.known.verb || null, by: 'known' };
   if (port.class === 'http') {
     const plain = found.stdlib === 'http' && found.bare ? 'GET' : null;
     const method = HTTP_DIRECTIONS[String(found.method || plain).toUpperCase()];
@@ -1329,28 +1335,47 @@ function moduleFile(module, modules) {
 }
 
 /**
- * The port id of a root a file binds at its top level, or null when the file does not bind it. A root the file
- * defines is file#root. A root it imports has the id it has in the file of the codebase that defines it, followed
- * through files that import and export it again, so a module-level pool is one port in the file that makes it and in
- * every file that imports it. A namespace or default import is followed to the name the module exports as itself, or
- * else to the member the chain reads from it, like pool in db.pool.query(sql). A root imported from a package, or from
- * a module no one file of the codebase is, is known by the module and the name imported from it.
+ * Where a name a file binds at its top level is defined, or null when the file does not bind it: the file and its
+ * binding there, followed through files of the codebase that import and export it again. A namespace or default import
+ * is followed to the name the module exports as itself, or else to the member read from it, like pool in
+ * db.pool.query(sql). An import from a package, or from a module no one file of the codebase is, stays the importing
+ * file's binding. An import of a file of the codebase that does not bind the name at its top level, like a default
+ * export of `ordersSlice.reducer`, keeps the import's binding and gives the file it imports.
+ * @param {string} file
+ * @param {string} name
+ * @param {string|null} member the member read from the name
+ * @param {{bindings: Map<string, Map<string, import('../core').Binding>>}} context
+ * @param {ModuleIndex} modules
+ * @param {number} [hops] how many imports have been followed
+ * @returns {{file: string, binding: import('../core').Binding}|null}
+ */
+function definitionOf(file, name, member, context, modules, hops = 0) {
+  const binding = (context.bindings.get(file) || new Map()).get(name);
+  if (!binding) return null;
+  const source = binding.module && hops < MAX_IMPORT_HOPS ? moduleFile(binding.module, modules) : null;
+  const names = source ? context.bindings.get(source) : null;
+  const exported = names && (binding.member ? names.get(binding.member) : [...names.values()].find((item) => item.default) || (member && names.get(member)));
+  if (exported) return definitionOf(source, exported.name, null, context, modules, hops + 1);
+  return { file: source || file, binding };
+}
+
+/**
+ * The port id of a root a file binds at its top level, or null when the file does not bind it. A root the codebase
+ * defines is known by the file that defines it and its name there, as definitionOf follows it, so a module-level pool
+ * is one port in the file that makes it and in every file that imports it. A root imported from a package, or from a
+ * file of the codebase that does not bind it, is known by the module and the name imported from it.
  * @param {string} file
  * @param {string} name
  * @param {string|null} member the member the chain reads from the root
  * @param {PortContext} context
  * @param {ModuleIndex} modules
- * @param {number} [hops] how many imports have been followed
  * @returns {string|null}
  */
-function bindingId(file, name, member, context, modules, hops = 0) {
-  const binding = (context.bindings.get(file) || new Map()).get(name);
-  if (!binding) return null;
-  if (!binding.module) return `${file}#${name}`;
-  const source = hops < MAX_IMPORT_HOPS ? moduleFile(binding.module, modules) : null;
-  const names = source ? context.bindings.get(source) : null;
-  const exported = names && (binding.member ? names.get(binding.member) : [...names.values()].find((item) => item.default) || (member && names.get(member)));
-  if (exported) return bindingId(source, exported.name, null, context, modules, hops + 1);
+function bindingId(file, name, member, context, modules) {
+  const found = definitionOf(file, name, member, context, modules);
+  if (!found) return null;
+  const { binding } = found;
+  if (!binding.module) return `${found.file}#${binding.name}`;
   return binding.member ? `${binding.module}#${binding.member}` : binding.module;
 }
 
@@ -1371,6 +1396,20 @@ function boundaryOf(chain, typed, context) {
 }
 
 /**
+ * Adds to a chain's evidence what a known data-access library says it is: certain evidence of its own (known), and
+ * the records and tables it names.
+ * @param {object} found the chain's evidence
+ * @param {{class?: string, entities?: string[], tables?: string[], direction?: string, verb?: string|null}} known
+ */
+function knownCall(found, known) {
+  found.known = known;
+  found.kinds.add('known');
+  for (const name of known.entities || []) if (!found.entities.includes(name)) found.entities.push(name);
+  for (const table of known.tables || []) if (!found.tables.includes(table)) found.tables.push(table);
+  if (found.entities.length) found.kinds.add('entity');
+}
+
+/**
  * A chain worth looking at as a possible port call: its root, the root's type and the evidence it shows, or null for
  * a chain that does not start on plain names, calls a parameter, calls a declared record or goes to code in the
  * codebase. A call with a SQL text is a port call whatever it goes to, and so is one linked to code in the codebase
@@ -1380,7 +1419,10 @@ function boundaryOf(chain, typed, context) {
  * function and the root, so variables of the same name in two functions are two roots; a root reached through this
  * or self by the file and root; a root the file binds at its top level by bindingId, so requests, or requests imported
  * as rq, is one port in every file, and a module-level client is one port in the file that makes it and in every file
- * that imports it; and a root nothing in the file binds, like a global or a type, by its name.
+ * that imports it; and a root nothing in the file binds, like a global or a type, by its name. A recognizer that is on
+ * can say what the chain is from the data-access library it uses, as knownCall adds it, which also keeps a chain on a
+ * declared type, like a Django Order.objects.filter(...), or drop one that only builds something in memory, like a
+ * TypeORM create(dto).
  * @param {import('../core').CallFact[]} chain
  * @param {object} fn
  * @param {Map<string, object>} binders the function that binds each name the function can see
@@ -1393,23 +1435,26 @@ function candidateOf(chain, fn, binders, context, modules) {
   if (!root) return null;
   const head = root.root.split('.').pop();
   const named = boundaryOf(chain, null, context);
-  if (!named && ((root.path.length === 1 && fn.params.some((param) => param.name === root.root)) || context.declarations.has(head))) return null;
   const member = root.root.includes('.');
   const binder = member ? null : binders.get(root.root);
   const binding = member || binder ? null : (context.bindings.get(fn.file) || new Map()).get(root.root);
-  Object.assign(root, { module: binding ? binding.module : null, imported: binding ? binding.member : null, type: rootType(fn, root.root, context) });
+  const bound = binding ? bindingId(fn.file, root.root, root.member, context, modules) : null;
+  const at = bound ? bound.lastIndexOf('#') : -1;
+  const defined = at > 0 && context.bindings.has(bound.slice(0, at)) ? context.bindings.get(bound.slice(0, at)).get(bound.slice(at + 1)) : null;
+  Object.assign(root, { module: binding ? binding.module : null, imported: binding ? binding.member : null, type: rootType(fn, root.root, context), defined: defined || binding || null });
+  const known = context.recognized ? context.recognized.classifyCall(chain, root, fn) : null;
+  if (known && known.skip) return null;
+  if (!named && !known && ((root.path.length === 1 && fn.params.some((param) => param.name === root.root)) || context.declarations.has(head))) return null;
   const vocab = context.vocabOf(fn.file);
   const type = typeName(root.type, vocab);
   const typed = type && type.name;
   const own = member ? `${fn.file}#${root.root}` : binder && `${binder.key}#${root.root}`;
-  const bound = binding ? bindingId(fn.file, root.root, root.member, context, modules) : null;
-  const at = bound ? bound.lastIndexOf('#') : -1;
-  const defined = at > 0 && context.bindings.has(bound.slice(0, at)) ? context.bindings.get(bound.slice(0, at)).get(bound.slice(at + 1)) : null;
   root.object = Boolean(typed || own || (at > 0 && context.bindings.has(bound.slice(0, at))));
   const found = evidenceOf(chain, fn, root, typed, binders, context, modules);
   found.boundary = named || boundaryOf(chain, typed, context);
   if (found.boundary || configured(root, typed, !member && !binder, defined ? { file: bound.slice(0, at), binding: defined } : null, fn, context)) found.kinds.add('config');
-  const located = found.kinds.has('sql') || found.boundary || (context.byName && context.byName(chain[0], fn) && (chainClass(found) || { strength: 0 }).strength >= 2);
+  if (known) knownCall(found, known);
+  const located = found.kinds.has('sql') || found.boundary || found.known || (context.byName && context.byName(chain[0], fn) && (chainClass(found) || { strength: 0 }).strength >= 2);
   if (context.resolves && context.resolves(chain[0], fn) && !located) return null;
   return { chain, id: typed || found.stdlibName || own || bound || root.root, found };
 }
@@ -1613,4 +1658,4 @@ function findPorts(functions, context) {
   return { ports, calls };
 }
 
-module.exports = { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey };
+module.exports = { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey, moduleIndex, definitionOf };

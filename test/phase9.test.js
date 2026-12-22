@@ -14,6 +14,7 @@ const FIXTURES = path.join(__dirname, 'fixtures');
 const CLI = path.join(ROOT, 'bin', 'dry-check.js');
 const SCRATCH = process.env.DRY_CHECK_SCRATCH || os.tmpdir();
 const SMALL_ARGS = ['--min-group', '3', '--usual', '0.6'];
+const CORE = { recognizers: [] };
 const DUPLICATION = { threshold: 0.8, minLines: 6 };
 const LANGUAGES = ['js', 'py', 'cs', 'rs'];
 
@@ -77,7 +78,7 @@ function app(lang, count, handler) {
 
 /**
  * Builds the flows and the duplication matches of some source texts and runs the consistency check on them, with the
- * duplication groups numbered as the report lists them.
+ * duplication groups numbered as the report lists them, and the optional recognizers off so the rules are tested alone.
  * @param {{file: string, text: string}[]} sources
  * @param {object} [options]
  * @returns {Promise<ReturnType<typeof analyzeConsistency>>}
@@ -88,7 +89,7 @@ async function check(sources, options = {}) {
   const parts = sources.filter(({ file }) => languageOf(file)).map(({ file, text }) => fingerprint(languageOf(file), file, text, intern, { consistency: true }));
   const result = analyze({ units: parts.flatMap((part) => part.units), sequences: parts.flatMap((part) => part.sequences) }, DUPLICATION);
   const groups = [...result.groups].sort((x, y) => y.cost - x.cost);
-  return analyzeConsistency({ flows: buildFlows(parts.map((part) => part.flow)), matches: result.matches, duplicationGroups: groups, options });
+  return analyzeConsistency({ flows: buildFlows(parts.map((part) => part.flow), CORE), matches: result.matches, duplicationGroups: groups, options });
 }
 
 /**
@@ -532,6 +533,7 @@ module.exports = {
 
   'the whole-codebase report ties the drifted copy to its duplication group in both reports'() {
     withRepo('py', null, (dir) => {
+      fs.writeFileSync(path.join(dir, '.drycheckrc.json'), JSON.stringify({ consistency: CORE }));
       const json = JSON.parse(run(dir, ['--all', '--json', ...SMALL_ARGS]).stdout);
       const drifted = json.consistency.findings.filter((finding) => finding.rule === 'drifted-copy');
       assert.deepStrictEqual(drifted.map((finding) => `${finding.function} ${finding.missing.join()} ${finding.related.duplicationGroup}`), ['create_customer TRANSACTION 1', 'create_order VALIDATE 1']);
@@ -563,6 +565,7 @@ module.exports = {
     const thin = original.replace(/ {4}if not body\.lines:\n.*\n {4}created = repo\.insert_order\(body\)\n {4}view = to_order_view\(created\)\n {4}return view\n/, '    return repo.insert_order(body)\n');
     assert.notStrictEqual(thin, original);
     withRepo('py', { 'app/routers/orders.py': () => original }, (dir) => {
+      fs.writeFileSync(path.join(dir, '.drycheckrc.json'), JSON.stringify({ consistency: CORE }));
       const text = run(dir, ['fixture', ...SMALL_ARGS]).stdout;
       assert.ok(/\n {6}consistency: drifted copy, create_order leaves out VALIDATE where the other copy does not \(external\.body -> store\.write\.create \(one\)\)\n/.test(text), text);
       const json = JSON.parse(run(dir, ['fixture', '--json', ...SMALL_ARGS]).stdout);

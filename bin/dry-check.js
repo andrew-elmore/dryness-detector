@@ -8,6 +8,7 @@ const { buildFlows } = require('../src/flow/flows');
 const { OPS } = require('../src/flow/taxonomy');
 const { commonSteps } = require('../src/sequence');
 const { analyzeConsistency, diffFindings, RULES } = require('../src/consistency');
+const { NAMES: RECOGNIZERS } = require('../src/flow/recognizers');
 
 const MIN_GROWTH = 1;
 const CONFIG_FILE = '.drycheckrc.json';
@@ -28,6 +29,7 @@ const CONSISTENCY_TYPES = {
   boundaries: 'boundary lists',
   ops: 'operation lists',
   crossLanguage: 'boolean',
+  recognizers: 'recognizers',
 };
 const LEVEL_NAMES = ['gate', 'review', 'off'];
 const BOUNDARY_KINDS = ['store.read', 'store.write', 'entry'];
@@ -83,7 +85,13 @@ Options on the command line override the config file. The config file can also
 hold a "consistency" object with the group sizes and shares (minGroup,
 minFunctions, minFiles, heuristicMinGroup, usualShare, orderShare, rareShare),
 rule levels (rules), steps done out of view (assume), ports, store boundaries and
-entries (boundaries), calls that do a step (ops) and crossLanguage.
+entries (boundaries), calls that do a step (ops), crossLanguage and recognizers.
+
+Optional recognizers (${RECOGNIZERS.join(', ')}) know a few frameworks and
+libraries by name. They only add confidence or name things, like the Redux store
+a component keeps data in; they never add a rule. Each one is on when the code
+shows its signals, like its imports; "recognizers" in the config file names the
+ones to turn on, and an empty list turns them all off.
 
 A "dry-check-ignore" comment leaves out the function below it, and a
 "dry-check-ignore-file" comment the whole file. Both cover both checks; add
@@ -178,7 +186,7 @@ function isRuleKey(key) {
  * Why one key of the consistency object of the config file is not valid, or null when it is: numbers must be
  * numbers, rules must map known rule keys to gate, review or off, assume and ops must map operations to lists of
  * strings, ports must be a list of strings, boundaries must map store.read, store.write and entry to lists of strings,
- * and crossLanguage must be true or false.
+ * crossLanguage must be true or false, and recognizers must be a list of recognizer names.
  * @param {string} type from CONSISTENCY_TYPES
  * @param {*} value
  * @returns {string|null}
@@ -187,6 +195,11 @@ function consistencyError(type, value) {
   if (type === 'count' || type === 'share') return typeof value === 'number' ? null : 'must be a number';
   if (type === 'boolean') return typeof value === 'boolean' ? null : 'must be a boolean';
   if (type === 'list') return isList(value) ? null : 'must be a list of strings';
+  if (type === 'recognizers') {
+    if (!isList(value)) return 'must be a list of strings';
+    const unknown = value.find((name) => !RECOGNIZERS.includes(name));
+    return unknown === undefined ? null : `has an unknown recognizer "${unknown}"; known: ${RECOGNIZERS.join(', ')}`;
+  }
   if (!isObject(value)) return 'must be an object';
   const entries = Object.entries(value);
   if (type === 'levels') {

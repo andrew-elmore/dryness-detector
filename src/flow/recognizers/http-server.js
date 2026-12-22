@@ -1,0 +1,154 @@
+const { languageName } = require('../../extract');
+const { readType, simpleName, saysAuth } = require('../identity');
+const { attachmentCalls } = require('../boundaries');
+const { fromPackage, codebaseUses, callsOf, argumentCalls } = require('./codebase');
+
+const PACKAGES = ['express', 'fastify', 'koa', '@koa/router', 'koa-router', '@nestjs', '@hapi/hapi', 'hapi', 'next', 'flask', 'fastapi', 'starlette', 'django', 'rest_framework', 'quart', 'sanic', 'bottle', 'Microsoft.AspNetCore', 'axum', 'actix_web', 'rocket', 'warp', 'poem'];
+const REQUEST_GLOBALS = ['flask', 'quart', 'bottle'];
+const ATTRIBUTES = { FromBody: 'body', FromQuery: 'query', FromRoute: 'route', FromHeader: 'header', FromForm: 'form', FromServices: false, FromKeyedServices: false, Body: 'body', Query: 'query', Param: 'route', Headers: 'header', Res: false, Response: false };
+const EXTRACTORS = { Json: 'body', Form: 'form', Query: 'query', Path: 'route', TypedHeader: 'header', HeaderMap: 'header', State: false, Extension: false, Data: false };
+const DEFAULTS = { Query: 'query', Path: 'route', Body: 'body', Header: 'header', Cookie: 'header', Form: 'form', File: 'form', Depends: false, Security: false };
+const REQUEST_FIELDS = { json: 'body', get_json: 'body', data: 'body', get_data: 'body', form: 'form', files: 'form', args: 'query', values: 'query', headers: 'header', cookies: 'header', view_args: 'route' };
+const RUST = 'Rust';
+
+/**
+ * Whether the codebase serves HTTP through a web framework: a file imports or uses Express, Fastify, Koa, NestJS,
+ * Hapi, Next, Flask, FastAPI, Starlette, Django, Django REST framework, Quart, Sanic, Bottle, ASP.NET Core, axum,
+ * actix-web, Rocket, warp or Poem.
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {boolean}
+ */
+function detect(codebase) {
+  return codebaseUses(codebase, PACKAGES);
+}
+
+/**
+ * The request part a Rust extractor type takes, like query for Query<T> or false for State<T>; a validating extractor
+ * takes the part of the extractor it wraps, like body for Valid<Json<T>>, or the one its name ends with, like body for
+ * ValidatedJson<T>; undefined for a type that is no extractor.
+ * @param {{name: string, args: string[]}|null} type
+ * @returns {string|false|undefined}
+ */
+function extractorPart(type) {
+  if (!type) return undefined;
+  const name = simpleName(type.name);
+  if (EXTRACTORS[name] !== undefined) return EXTRACTORS[name];
+  if (!/^Valid/.test(name)) return undefined;
+  const named = EXTRACTORS[name.replace(/^Valid(ated)?/, '')];
+  if (named !== undefined) return named;
+  return type.args.length ? extractorPart(readType(type.args[0])) : undefined;
+}
+
+/**
+ * The request part an entry's parameter is bound from, as the framework's binding names say: an ASP.NET attribute
+ * like [FromQuery] or [FromServices], a NestJS decorator like @Body() or @Param(), an axum or actix extractor type
+ * like Query<T>, Path<T>, State<T> or a validating one like ValidatedJson<T>, or a FastAPI default like Query(20),
+ * Header(None) or Depends(get_db). false for a
+ * parameter that carries no request data, like an injected service; null when the names say nothing.
+ * @param {{name: string, type: string|null, attrs: string[], default: string|null}} param
+ * @param {{file: string}} fn
+ * @returns {string|false|null}
+ */
+function classifyParam(param, fn) {
+  for (const call of param.attrs.flatMap(attachmentCalls)) {
+    const told = ATTRIBUTES[simpleName(call.name)];
+    if (told !== undefined) return told;
+  }
+  const extractor = languageName(fn.file) === RUST && param.type ? extractorPart(readType(param.type)) : undefined;
+  if (extractor !== undefined) return extractor;
+  const made = param.default ? param.default.match(/^([\w.]+)\s*\(/) : null;
+  const given = made ? DEFAULTS[simpleName(made[1])] : undefined;
+  return given === undefined ? null : given;
+}
+
+/**
+ * The request part a read of a module-level request object gives, like body for request.get_json() or query for
+ * request.args in Flask, Quart or Bottle; null for any other read.
+ * @param {string[]} names the read as plain names, like ['request', 'args'] or ['request', 'get_json']
+ * @param {{file: string}} fn
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {string|null}
+ */
+function requestRead(names, fn, codebase) {
+  if (names.length < 2) return null;
+  const binding = (codebase.bindings.get(fn.file) || new Map()).get(names[0]);
+  if (!binding || binding.member !== 'request' || !fromPackage(binding.module, REQUEST_GLOBALS)) return null;
+  return REQUEST_FIELDS[names[1]] || null;
+}
+
+/**
+ * A route with the ASP.NET tokens written out: [controller] as the controller's name without Controller, and
+ * [action] as the action's name, both lowercased.
+ * @param {string} route
+ * @param {string|null} owner the class the action belongs to
+ * @param {string} action
+ * @returns {string}
+ */
+function routeText(route, owner, action) {
+  return route
+    .replace(/\[controller\]/gi, owner ? owner.replace(/Controller$/, '').toLowerCase() : '[controller]')
+    .replace(/\[action\]/gi, action.toLowerCase());
+}
+
+/**
+ * Whether a call or what it is handed says it checks who may call, by its names: a plain name argument, or a call
+ * handed to it, like passport.authenticate('jwt') or from_fn(require_auth).
+ * @param {import('../../core').CallFact[]} calls
+ * @param {import('../../core').CallFact} fact
+ * @returns {boolean}
+ */
+function handsAuth(calls, fact) {
+  const inner = argumentCalls(calls, fact);
+  return fact.args.some((arg) => arg.ref && saysAuth(arg.ref)) || inner.some((item) => saysAuth(item.call.path.join('.') || item.call.name) || item.args.some((arg) => arg.ref && saysAuth(arg.ref)));
+}
+
+/**
+ * Whether a file sets the ASP.NET fallback authorization policy to one that requires something of the caller, like
+ * `o.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build()` inside AddAuthorization,
+ * or SetFallbackPolicy(...) handed such a policy.
+ * @param {object} part
+ * @param {import('../../core').CallFact[]} calls the calls of the file
+ * @returns {boolean}
+ */
+function setsFallbackPolicy(part, calls) {
+  const requires = (start, end) => calls.some((item) => /^Require/.test(simpleName(item.call.name)) && item.call.pos >= start && item.call.end <= end);
+  const written = part.functions.some((fn) => fn.facts.sites.some((site) => site.kind === 'write' && simpleName(site.target) === 'FallbackPolicy' && requires(site.start, site.end)));
+  return written || calls.some((fact) => simpleName(fact.call.name) === 'SetFallbackPolicy' && fact.args.some((arg) => arg.span && requires(arg.span[0], arg.span[1])));
+}
+
+/**
+ * The steps the startup code of a web framework does for every request, so a flow that leaves them out does them out
+ * of view: AUTHORIZE for an ASP.NET AuthorizeFilter, RequireAuthorization() on MapControllers(), or UseAuthorization()
+ * with a fallback policy that requires something of the caller, a NestJS
+ * useGlobalGuards, a FastAPI app given dependencies that check the user, an Express or Koa use() with no route given a
+ * middleware that checks the user, or an axum layer() that does; VALIDATE for FluentValidation's automatic validation
+ * or a NestJS global ValidationPipe. Each is assumed for every source of outside input.
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {Object<string, string[]>}
+ */
+function assumed(codebase) {
+  const found = new Set();
+  let fallback = false;
+  let authorizes = false;
+  for (const part of codebase.parts) {
+    const calls = callsOf(part);
+    fallback = fallback || setsFallbackPolicy(part, calls);
+    authorizes = authorizes || calls.some((fact) => simpleName(fact.call.name) === 'UseAuthorization');
+    for (const fact of calls) {
+      const name = simpleName(fact.call.name);
+      const inner = argumentCalls(calls, fact);
+      if ((fact.call.construct && name === 'AuthorizeFilter') || (name === 'RequireAuthorization' && /\bMapControllers\b/.test(fact.call.receiver || ''))) found.add('AUTHORIZE');
+      if (name === 'useGlobalGuards') found.add('AUTHORIZE');
+      if (['AddFluentValidationAutoValidation', 'AddFluentValidation'].includes(name)) found.add('VALIDATE');
+      if (name === 'useGlobalPipes' && inner.some((item) => simpleName(item.call.name) === 'ValidationPipe')) found.add('VALIDATE');
+      if (name === 'use' && !fact.call.literals.some((item) => item.kind === 'string') && handsAuth(calls, fact)) found.add('AUTHORIZE');
+      if (['layer', 'route_layer'].includes(name) && languageName(part.file) === RUST && handsAuth(calls, fact)) found.add('AUTHORIZE');
+      const dependencies = name === 'FastAPI' ? fact.args.find((arg) => arg.keyword === 'dependencies' && arg.span) : null;
+      if (dependencies && calls.some((item) => ['Depends', 'Security'].includes(simpleName(item.call.name)) && item.call.pos >= dependencies.span[0] && item.call.end <= dependencies.span[1] && item.args.some((arg) => arg.ref && saysAuth(arg.ref)))) found.add('AUTHORIZE');
+    }
+  }
+  if (fallback && authorizes) found.add('AUTHORIZE');
+  return Object.fromEntries([...found].sort().map((op) => [op, ['external']]));
+}
+
+module.exports = { name: 'http-server', detect, classifyParam, requestRead, routeText, assumed };

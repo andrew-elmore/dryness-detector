@@ -200,12 +200,15 @@ function joinRoute(prefix, route) {
 /**
  * The HTTP route a function serves, when a string binds it to one: a decorator or attribute on it that carries a
  * route or names a verb, or a call it is passed to along with a route literal. A route on the class it belongs to is
- * put in front, with [controller] and [action] written out. The path is normalized by endpointPath.
+ * put in front, and framework tokens in it are written out by rewrite, as a recognizer tells. The path is normalized
+ * by endpointPath.
  * @param {{name: string, attachments: string[], facts: {registration: object|null}}} fn
  * @param {import('../core').Declaration[]} [declarations] the declarations of the function's file
+ * @param {(route: string, owner: string|null, action: string) => string} [rewrite] the route with framework tokens
+ *   written out, given the class the function belongs to and the function's name
  * @returns {{verb: string|null, path: string}|null}
  */
-function routeOf(fn, declarations = []) {
+function routeOf(fn, declarations = [], rewrite = (route) => route) {
   let { verb, path } = marksRoute(fn.attachments);
   const registration = fn.facts.registration;
   if (verb === null && path === null && registration) {
@@ -222,10 +225,7 @@ function routeOf(fn, declarations = []) {
   const owner = ownerName && declarations.find((declaration) => declaration.name === ownerName);
   const prefix = owner ? marksPrefix(owner.marks) : null;
   if (path === null && prefix === null) return null;
-  const action = segments[segments.length - 1];
-  const route = joinRoute(prefix, path)
-    .replace(/\[controller\]/gi, ownerName ? ownerName.replace(/Controller$/, '').toLowerCase() : '[controller]')
-    .replace(/\[action\]/gi, action.toLowerCase());
+  const route = rewrite(joinRoute(prefix, path), ownerName, segments[segments.length - 1]);
   return { verb, path: endpointPath(route) };
 }
 

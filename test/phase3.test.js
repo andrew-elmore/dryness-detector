@@ -16,6 +16,7 @@ const { valueRanges } = require('../src/languages/treesitter');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 const CLI = path.join(__dirname, '..', 'bin', 'dry-check.js');
+const CORE = { recognizers: [] };
 const builtFlows = new Map();
 
 /**
@@ -32,7 +33,7 @@ function listFiles(dir, base) {
 }
 
 /**
- * The flows of one fixture folder, built once.
+ * The flows of one fixture folder, built once, with the optional recognizers off so the core is tested alone.
  * @param {string} folder
  * @returns {Promise<ReturnType<typeof buildFlows>>}
  */
@@ -40,19 +41,19 @@ async function fixtureFlows(folder) {
   if (!builtFlows.has(folder)) {
     const files = listFiles(path.join(FIXTURES, folder), FIXTURES).filter((file) => languageOf(file)).sort();
     await prepare(files);
-    builtFlows.set(folder, buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(FIXTURES, file), 'utf8'), new Map(), { consistency: true }).flow)));
+    builtFlows.set(folder, buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(FIXTURES, file), 'utf8'), new Map(), { consistency: true }).flow), CORE));
   }
   return builtFlows.get(folder);
 }
 
 /**
- * The flows of some source texts.
+ * The flows of some source texts, with the optional recognizers off so the core is tested alone.
  * @param {{file: string, text: string}[]} sources
  * @returns {Promise<ReturnType<typeof buildFlows>>}
  */
 async function sourceFlows(sources) {
   await prepare(sources.map((source) => source.file));
-  return buildFlows(sources.map(({ file, text }) => fingerprint(languageOf(file), file, text, new Map(), { consistency: true }).flow));
+  return buildFlows(sources.map(({ file, text }) => fingerprint(languageOf(file), file, text, new Map(), { consistency: true }).flow), CORE);
 }
 
 /**

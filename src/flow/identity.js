@@ -3,6 +3,7 @@ const QUALIFIERS = new Set(['create', 'update']);
 const STRONG = /^(type|store|endpoint):/;
 const MIN_SHAPE_FIELDS = 3;
 const MIN_SHAPE_SHARE = 0.8;
+const AUTH_WORDS = new Set(['authorize', 'authorized', 'authorization', 'auth', 'authenticate', 'authenticated', 'login', 'permission', 'permissions', 'guard', 'guards', 'role', 'roles', 'jwt', 'claims', 'principal']);
 
 /**
  * The words of a name, lowercased: camelCase, PascalCase, snake_case, kebab-case and acronyms are split.
@@ -16,6 +17,27 @@ function words(name) {
     .split(/[^A-Za-z0-9]+/)
     .filter(Boolean)
     .map((word) => word.toLowerCase());
+}
+
+/**
+ * The last plain name of a qualified function name or call target, like list_orders for handlers::orders::list_orders
+ * or ToListAsync for _db.Orders.ToListAsync.
+ * @param {string} name
+ * @returns {string}
+ */
+function simpleName(name) {
+  return String(name).split(' > ').pop().split(/::|\./).pop();
+}
+
+/**
+ * Whether a name says it checks who may call, by naming authorization, a login, a permission, a guard, a role, a
+ * token, claims or the current user, like requireAuth, passport.authenticate, get_current_user or JwtAuthGuard.
+ * @param {string|null|undefined} text
+ * @returns {boolean}
+ */
+function saysAuth(text) {
+  const list = words(text || '');
+  return list.some((word) => AUTH_WORDS.has(word)) || (list.includes('current') && list.includes('user'));
 }
 
 /**
@@ -265,4 +287,4 @@ function buildIdentities({ declarations, portCalls, routes }) {
   return identities;
 }
 
-module.exports = { words, stemOf, readType, typeName, jaccard, shapeMatch, Identities, buildIdentities };
+module.exports = { words, simpleName, saysAuth, stemOf, readType, typeName, jaccard, shapeMatch, Identities, buildIdentities };

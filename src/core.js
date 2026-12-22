@@ -124,6 +124,10 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @typedef {object} LiteralShape
  * @property {string[]} fields
  * @property {Object<string, string>} values
+ * @property {Object<string, string>} [refs] in JavaScript and TypeScript, the plain name each field is set to, when it
+ *   is one, like ordersReducer in { orders: ordersReducer } or orders in { orders }
+ * @property {Object<string, LiteralShape>} [nested] in JavaScript and TypeScript, the shape of each field set to a
+ *   literal object of its own
  */
 
 /**
@@ -190,6 +194,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {string} [from] for a variable the file defines with no string value and no evident type, in
  *   JavaScript, TypeScript and Python, the name the call it is set from starts with, like superagentPromise for
  *   `const superagent = superagentPromise(agent)` or psycopg for `conn = psycopg.connect()`
+ * @property {LiteralShape} [shape] for a variable the file defines as a literal object, in JavaScript and TypeScript,
+ *   the fields it sets, with or without a type, like those of `const initialState = { items: [], loading: false }`
+ *   or `const initialState: OrdersState = { items: [], status: 'idle' }`
  */
 
 /**

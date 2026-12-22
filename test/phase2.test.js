@@ -10,6 +10,7 @@ const rust = require('../src/languages/rust');
 const { stemOf, typeName, jaccard, shapeMatch, Identities, buildIdentities } = require('../src/flow/identity');
 const { endpointPath, fillArguments, locatorText, locatorOf, sqlOf, attachmentCalls, isBoundRoute, routeOf, registrations } = require('../src/flow/boundaries');
 const { findPorts, dataHolder, bindersOf } = require('../src/flow/ports');
+const httpServer = require('../src/flow/recognizers/http-server');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 const parsedFixtures = new Map();
@@ -145,15 +146,16 @@ function brief(declaration) {
  * The routes the functions of some parts serve, by function key, from bindings by string and by name, in functions
  * and at the top level of each file.
  * @param {object[]} parts
+ * @param {(route: string, owner: string|null, action: string) => string} [rewrite] writes out framework tokens
  * @returns {string[]} each as "key VERB path" or "VERB path -> target"
  */
-function routesOf(parts) {
+function routesOf(parts, rewrite) {
   const found = [];
   const context = portContext(parts);
   for (const part of parts) {
     for (const item of registrations(part.calls, () => false)) found.push(`${item.verb} ${item.path} -> ${item.target}`);
     for (const fn of part.functions) {
-      const route = routeOf(fn, part.declarations);
+      const route = routeOf(fn, part.declarations, rewrite);
       if (route) found.push(`${fn.key} ${route.verb} ${route.path}`);
       for (const item of registrations(fn.calls, dataHolder(fn, bindersOf(fn, part.functions), context))) found.push(`${item.verb} ${item.path} -> ${item.target}`);
     }
@@ -526,7 +528,8 @@ module.exports = {
       'POST /api/orders -> handlers::orders::create_order',
     ]);
     const tokens = await sourcePart(csharp, 'Tokens.cs', '[Route("api/[controller]")]\nclass ItemsController {\n  [HttpGet("[action]/{id:int}")]\n  public int Find(int id) { return id; }\n  [HttpPost("~/items/import")]\n  public void Import() { }\n}\n');
-    assert.deepStrictEqual(routesOf([tokens]), ['Tokens.cs::ItemsController.Find GET /api/items/find/:p', 'Tokens.cs::ItemsController.Import POST /items/import']);
+    assert.deepStrictEqual(routesOf([tokens]), ['Tokens.cs::ItemsController.Find GET /api/[controller]/[action]/:p', 'Tokens.cs::ItemsController.Import POST /items/import'], 'the core leaves framework tokens as written');
+    assert.deepStrictEqual(routesOf([tokens], httpServer.routeText), ['Tokens.cs::ItemsController.Find GET /api/items/find/:p', 'Tokens.cs::ItemsController.Import POST /items/import'], 'the http-server recognizer writes them out');
     const segment = await sourcePart(csharp, 'Segment.cs', '[Authorize(Roles = "Admin")]\n[Route("articles")]\nclass ArticlesController(IMediator mediator) : Controller {\n  [HttpGet]\n  public int List() { return 0; }\n  [HttpGet("feed")]\n  public int Feed() { return 0; }\n  public int Helper() { return 0; }\n}\n');
     assert.deepStrictEqual(routesOf([segment]), ['Segment.cs::ArticlesController.Feed GET /articles/feed', 'Segment.cs::ArticlesController.List GET /articles'], 'a class route prefix with no slash, and a named literal is not one');
     const named = await sourcePart(javascript, 'named.js', "function wire(init) {\n  router.get('/items', listItems);\n  fetch('/api/items', init);\n  app.route('/x').get(getX).post(createX);\n  app.get('/a', getA).get('/b', getB);\n}\n");

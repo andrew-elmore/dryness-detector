@@ -280,8 +280,10 @@ function typeOf(node) {
 }
 
 /**
- * The fields an object literal sets, with the plain string value of each field that has one. Spreads are left out.
- * The names a destructuring pattern binds have no shape.
+ * The fields an object literal sets, with the plain string value of each field that has one, the name a field is set
+ * to when it is a plain name, like ordersReducer in { orders: ordersReducer } or orders in { orders }, and the shape of
+ * each field set to an object literal of its own. Spreads are left out. The names a destructuring pattern binds have no
+ * shape.
  * @param {ts.Node|undefined} node a value or a declaring node
  * @returns {import('../core').LiteralShape|null}
  */
@@ -292,13 +294,21 @@ function literalShape(node) {
   const expr = unwrap(node);
   if (!expr || !ts.isObjectLiteralExpression(expr)) return null;
   const shape = { fields: [], values: {} };
+  const refs = {};
+  const nested = {};
   for (const property of expr.properties) {
     if (!property.name) continue;
     const name = propertyName(property.name);
     shape.fields.push(name);
-    const literal = ts.isPropertyAssignment(property) ? literalOf(unwrap(property.initializer)) : null;
+    const value = ts.isPropertyAssignment(property) ? unwrap(property.initializer) : null;
+    const literal = value ? literalOf(value) : null;
     if (literal && literal.kind === 'string') shape.values[name] = literal.value;
+    if (ts.isShorthandPropertyAssignment(property)) refs[name] = property.name.text;
+    else if (value && ts.isIdentifier(value)) refs[name] = value.text;
+    else if (value && ts.isObjectLiteralExpression(value)) nested[name] = literalShape(value);
   }
+  if (Object.keys(refs).length) shape.refs = refs;
+  if (Object.keys(nested).length) shape.nested = nested;
   return shape;
 }
 
@@ -466,10 +476,28 @@ function defaultExport(statement) {
 }
 
 /**
+ * The binding of a module-level variable the file defines with no string value: the type it evidently has, or else
+ * the name the call it is set from starts with, and the shape of the literal object it is set to, whether or not that
+ * object has a type, like the fields of `const initialState: OrdersState = { items: [], status: 'idle' }`.
+ * @param {ts.VariableDeclaration} declaration one whose name is a plain identifier
+ * @returns {import('../core').Binding}
+ */
+function definedBinding(declaration) {
+  const binding = { name: declaration.name.text, module: null, member: null };
+  const type = typeOf(declaration);
+  const from = type ? null : callRoot(declaration.initializer);
+  const shape = literalShape(declaration);
+  if (type) binding.type = type;
+  if (from) binding.from = from;
+  if (shape) binding.shape = shape;
+  return binding;
+}
+
+/**
  * The names a file binds at its top level: each import or require, with the module it comes from and the name
  * imported from it, and each module-level variable, function, class and enum, with neither, and with the parts of
- * the string a variable is set to, or else the type it evidently has, or else the name the call it is set from starts
- * with. A default or namespace import binds the module itself. The name the file exports as its default is marked.
+ * the string a variable is set to, or else the type it evidently has or the name the call it is set from starts with,
+ * along with the shape of the literal object it is set to. A default or namespace import binds the module itself. The name the file exports as its default is marked.
  * @param {ts.SourceFile} root
  * @param {string} file repo-relative path
  * @returns {import('../core').Binding[]}
@@ -495,8 +523,7 @@ function bindings(root, file) {
         else if (required && !required.member && ts.isObjectBindingPattern(declaration.name)) {
           declaration.name.elements.forEach((item) => (ts.isIdentifier(item.name) ? add(item.name.text, required.spec, item.propertyName ? propertyName(item.propertyName) : item.name.text) : bindingNames(item.name).forEach((each) => add(each, null, null))));
         } else if (parts) found.push({ name: declaration.name.text, module: null, member: null, parts });
-        else if (ts.isIdentifier(declaration.name) && typeOf(declaration)) found.push({ name: declaration.name.text, module: null, member: null, type: typeOf(declaration) });
-        else if (ts.isIdentifier(declaration.name) && callRoot(declaration.initializer)) found.push({ name: declaration.name.text, module: null, member: null, from: callRoot(declaration.initializer) });
+        else if (ts.isIdentifier(declaration.name) && (typeOf(declaration) || callRoot(declaration.initializer) || literalShape(declaration))) found.push(definedBinding(declaration));
         else bindingNames(declaration.name).forEach((each) => add(each, null, null));
       }
     } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) && statement.name) add(statement.name.text, null, null);

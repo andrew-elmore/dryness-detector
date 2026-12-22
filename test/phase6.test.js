@@ -148,7 +148,8 @@ module.exports = {
       [{ consistency: { heuristicMinGroup: 1.5 } }, 'heuristicMinGroup must be a whole number, 1 or more'],
       [{ consistency: { orderShare: 2 } }, 'orderShare must be between 0 and 1'],
       [{ consistency: { rareShare: 1 } }, 'rareShare must be from 0 to below 1'],
-      [{ consistency: { recognizers: [] } }, 'unknown option "consistency.recognizers"'],
+      [{ consistency: { recognizers: 'react-redux' } }, '"consistency.recognizers" must be a list of strings'],
+      [{ consistency: { recognizers: ['react-redux', 'vue'] } }, '"consistency.recognizers" has an unknown recognizer "vue"; known: react-redux, http-server, data-access, schemas'],
     ];
     for (const [config, message] of cases) {
       withRepo('cs', config, (dir) => {
@@ -167,6 +168,7 @@ module.exports = {
         ports: ['Npgsql.NpgsqlConnection'],
         boundaries: { 'store.read': ['MyDb.Fetch*'], 'store.write': ['MyDb.Store*'], entry: ['@Endpoint'] },
         ops: { VALIDATE: ['Guard.Against*'] },
+        recognizers: ['http-server', 'data-access'],
       },
     };
     withRepo('cs', full, (dir) => {

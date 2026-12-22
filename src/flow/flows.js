@@ -2,10 +2,11 @@ const { languageOf } = require('../extract');
 const { TRANSACTION_CALL } = require('../core');
 const { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, placeKey } = require('./ports');
 const { routeOf, registrations, attachmentCalls } = require('./boundaries');
-const { typeName } = require('./identity');
+const { typeName, readType, simpleName } = require('./identity');
 const { callOp, globMatch, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart } = require('./taxonomy');
 const { buildLinks } = require('./link');
 const { traceFlows } = require('./trace');
+const { recognize } = require('./recognizers');
 
 const RECEIVERS = new Set(['this', 'self', 'Self']);
 const CONSTRUCTORS = new Set(['constructor', '__init__']);
@@ -52,32 +53,29 @@ const UNWRAP = 'UNWRAP';
  * @property {{'store.read'?: string[], 'store.write'?: string[], entry?: string[]}} [boundaries] receiver.name globs of
  *   calls that read or write the store, and globs of functions that are entries: a name, or @ and an attachment name
  * @property {Object<string, string[]>} [ops] receiver.name globs of calls that do an operation, by operation
+ * @property {string[]} [recognizers] the optional recognizers to turn on; when left out, each one whose signals the
+ *   codebase shows is on, and an empty list turns them all off
  */
-
-/**
- * The last plain name of a qualified function name or call target, like list_orders for handlers::orders::list_orders.
- * @param {string} name
- * @returns {string}
- */
-function simpleName(name) {
-  return name.split(' > ').pop().split(/::|\./).pop();
-}
 
 /**
  * The context the port check and the flows read the codebase through: declarations by name, top-level bindings and
  * the namespaces plain using directives bring in by file, each file's language, the links of calls between functions, whether a call goes to code of the codebase,
- * which it does when it has a link of any kind, and whether that link was found by the method's name alone, and what
- * the configuration says: the ports, the store boundaries and the operations it names.
+ * which it does when it has a link of any kind, and whether that link was found by the method's name alone, what
+ * the configuration says: the ports, the store boundaries and the operations it names, and what the optional
+ * recognizers that are on tell.
  * @param {object[]} parts the consistency input of every file
  * @param {FlowOptions} options
- * @returns {import('./ports').PortContext & {links: ReturnType<typeof buildLinks>, ops: Object<string, string[]>}}
+ * @returns {import('./ports').PortContext & {links: ReturnType<typeof buildLinks>, ops: Object<string, string[]>,
+ *   recognized: import('./recognizers').Recognized}}
  */
 function flowContext(parts, options) {
   const declarations = new Map();
   for (const declaration of parts.flatMap((part) => part.declarations)) declarations.set(declaration.name, [...(declarations.get(declaration.name) || []), declaration]);
   const bindings = new Map(parts.map((part) => [part.file, new Map(part.bindings.map((binding) => [binding.name, binding]))]));
   const usings = new Map(parts.map((part) => [part.file, (part.module && part.module.usings) || []]));
-  const context = { vocabOf: (file) => languageOf(file).vocab, moduleOf: (file) => languageOf(file).moduleOf(file), declarations, bindings, usings, ports: options.ports || [], boundaries: options.boundaries || {}, ops: options.ops || {} };
+  const moduleOf = (file) => languageOf(file).moduleOf(file);
+  const recognized = recognize({ parts, bindings, declarations, moduleOf }, options.recognizers);
+  const context = { vocabOf: (file) => languageOf(file).vocab, moduleOf, declarations, bindings, usings, ports: options.ports || [], boundaries: options.boundaries || {}, ops: options.ops || {}, recognized };
   context.links = buildLinks(parts, parts.flatMap((part) => part.functions), context);
   context.resolves = context.links.resolves;
   context.byName = context.links.byName;
@@ -166,7 +164,7 @@ function entryRoutes(parts, context, configured) {
   for (const fn of parts.flatMap((part) => part.functions)) byName.set(simpleName(fn.name), [...(byName.get(simpleName(fn.name)) || []), fn]);
   for (const part of parts) {
     for (const fn of part.functions) {
-      const route = routeOf(fn, part.declarations) || configuredEntry(fn, configured);
+      const route = routeOf(fn, part.declarations, context.recognized.routeText) || configuredEntry(fn, configured);
       const written = [...fn.attachments.flatMap((text) => attachmentCalls(text).map((call) => call.literal)), ...(fn.facts.registration ? fn.facts.registration.literals.map((literal) => literal.value) : [])];
       if (route) entries.set(fn.key, { ...route, names: placeholderNames(written), marks: registrationMarks(fn, part) });
     }
@@ -389,8 +387,23 @@ function sinkOps(scope, fact) {
 }
 
 /**
+ * The name of a holder obtained from a call that goes neither to the codebase nor to a port, like useState or
+ * useSelector: the name a recognizer that is on gives it, or else external and the call's name.
+ * @param {object} scope
+ * @param {import('../core').CallFact} origin the call the holder comes from
+ * @param {object} binder the function that makes that call
+ * @param {import('../core').CallFact|null} site the call that hands data to the holder, if any
+ * @returns {string}
+ */
+function externalHolder(scope, origin, binder, site) {
+  const named = scope.env.context.recognized.holderName({ name: origin.call.name, fact: origin, fn: binder }, site ? { fact: site, fn: scope.fn } : null);
+  return named || `external ${origin.call.name}`;
+}
+
+/**
  * The holder a call keeps data in when the function it calls is a value obtained from a call that goes neither to the
- * codebase nor to a port, like setOrders from useState or dispatch from useDispatch: that call's name, or null.
+ * codebase nor to a port, like setOrders from useState or dispatch from useDispatch, named as externalHolder tells; or
+ * null.
  * @param {object} scope
  * @param {import('../core').CallFact} fact
  * @returns {string|null}
@@ -401,7 +414,7 @@ function holderOf(scope, fact) {
   const def = binder ? (binder.events.get(fact.call.name) || []).filter((event) => event.kind === 'def' && event.span).pop() : null;
   const origin = def ? binder.calls.find((item) => item.top[0] === def.span[0] && item.top[1] === def.span[1]) : null;
   if (!origin || origin.call.construct || origin.call.receiver !== null || scope.env.context.resolves(origin, binder)) return null;
-  return scope.env.ports.has(`${binder.file}#${placeKey(chainEnd({ calls: new Map(binder.calls.map((item) => [placeKey(item.call), item])) }, origin).call)}`) ? null : origin.call.name;
+  return scope.env.ports.has(`${binder.file}#${placeKey(chainEnd({ calls: new Map(binder.calls.map((item) => [placeKey(item.call), item])) }, origin).call)}`) ? null : externalHolder(scope, origin, binder, fact);
 }
 
 /**
@@ -477,10 +490,12 @@ function awaitedResult(scope, fact) {
 /**
  * The field names a value written somewhere shows, and whether a literal shows them: those of the literal object,
  * dictionary, initializer or struct expression it is, or of the one the local variable it is set from holds, or else
- * of the record the codebase declares for its type or the variable's; null when it shows none.
+ * of the record the codebase declares for its type or the variable's, without the fields a recognizer that is on says
+ * are never sent when it is serialized, like [JsonIgnore] ones; null when it shows none. hides is set when such fields
+ * were left out.
  * @param {object} scope
  * @param {{shape?: import('../core').LiteralShape, type?: string, ref?: string, pos: number}} value
- * @returns {{fields: string[], literal: boolean}|null}
+ * @returns {{fields: string[], literal: boolean, hides?: true}|null}
  */
 function valueFields(scope, value) {
   if (value.shape && value.shape.fields.length) return { fields: value.shape.fields, literal: true };
@@ -489,24 +504,58 @@ function valueFields(scope, value) {
   if (def && def.shape && def.shape.fields.length) return { fields: def.shape.fields, literal: true };
   const read = typeName(value.type || (def && def.type) || null, scope.vocab);
   const declared = read && read.name ? scope.env.context.declarations.get(read.name) : null;
-  return declared && declared[0].fields.length ? { fields: declared[0].fields.map((field) => field.name), literal: false } : null;
+  if (!declared || !declared[0].fields.length) return null;
+  const hidden = scope.env.context.recognized.hiddenFields(declared[0]);
+  return { fields: declared[0].fields.map((field) => field.name).filter((name) => !hidden.includes(name)), literal: false, ...(hidden.length ? { hides: true } : {}) };
 }
 
 /**
  * The fields of the value a sink is handed, read from the outermost value written from start to end that shows them:
  * the returned value itself, or an argument written there, like the anonymous object in Ok(new { o.Id, o.Total });
- * literal is set when a literal object shows them rather than a declared type.
+ * literal is set when a literal object shows them rather than a declared type, and hides when the declared type keeps
+ * fields out of what is sent.
  * @param {object} scope
  * @param {number} start
  * @param {number} end
- * @returns {{fields?: string[], literal?: true}}
+ * @returns {{fields?: string[], literal?: true, hides?: true}}
  */
 function sinkFields(scope, start, end) {
   const { fn } = scope;
   const returned = fn.facts.returns.filter((item) => item.pos === start && item.end === end).map((item) => ({ ...item, size: item.end - item.pos }));
   const args = fn.calls.flatMap((fact) => fact.args).filter((arg) => arg.span && start <= arg.span[0] && arg.span[1] <= end).map((arg) => ({ ...arg, pos: arg.span[0], size: arg.span[1] - arg.span[0] }));
   const found = [...returned, ...args].sort((a, b) => b.size - a.size).map((value) => valueFields(scope, value)).find(Boolean);
-  return found ? { fields: [...new Set(found.fields)], ...(found.literal ? { literal: true } : {}) } : {};
+  return found ? { fields: [...new Set(found.fields)], ...(found.literal ? { literal: true } : {}), ...(found.hides ? { hides: true } : {}) } : {};
+}
+
+/**
+ * The fields of the value a sink other than a response is handed, as sinkFields tells, without saying whether its
+ * declared type keeps fields out of what is sent.
+ * @param {object} scope
+ * @param {number} start
+ * @param {number} end
+ * @returns {{fields?: string[], literal?: true}}
+ */
+function shownFields(scope, start, end) {
+  const { hides, ...shown } = sinkFields(scope, start, end);
+  return shown;
+}
+
+/**
+ * Records that a value reaches a response, with the fields it shows. The value counts as mapped when the code
+ * declares the shape it is sent in: the entry declares its response shape, like response_model in FastAPI, or the
+ * value's declared type keeps fields out of what is sent, like [JsonIgnore] or #[serde(skip)], as a recognizer that is
+ * on tells.
+ * @param {object} scope
+ * @param {object} run
+ * @param {import('./taxonomy').Op[]} ops
+ * @param {number} pos
+ * @param {number} start where the value handed to the response starts
+ * @param {number} end where it ends
+ */
+function emitResponse(scope, run, ops, pos, start, end) {
+  const { hides, ...shown } = sinkFields(scope, start, end);
+  const declared = hides || scope.env.context.recognized.mapsResponse(scope.fn);
+  emit(run, declared && !ops.some((item) => item.op === 'MAP') ? [...ops, { op: 'MAP', confidence: 'certain', pos }] : ops, { kind: 'response', pos, certain: true, ...shown });
 }
 
 /**
@@ -680,7 +729,8 @@ function step(scope, run, container, ops, fieldRead) {
       else followDef(scope, run, def, ops, -1, def.what.startsWith('unpack:'));
     }
   } else if (container.type === 'write') stepWrite(scope, run, container, ops, fieldRead);
-  else if (container.type === 'return') emit(run, ops, { kind: scope.entry ? 'response' : 'return', pos, certain: true, ...sinkFields(scope, container.start, container.end) });
+  else if (container.type === 'return' && scope.entry) emitResponse(scope, run, ops, pos, container.start, container.end);
+  else if (container.type === 'return') emit(run, ops, { kind: 'return', pos, certain: true, ...shownFields(scope, container.start, container.end) });
   else if (container.type === 'ui') emit(run, ops, { kind: 'ui', pos, certain: true, ...(container.site.tag ? { tag: container.site.tag, prop: container.site.prop } : {}) });
   else if (container.type === 'throw') emit(run, ops, { kind: 'error', pos, certain: true });
 }
@@ -734,7 +784,7 @@ function stepCall(scope, run, container, ops, fieldRead) {
   const port = run.chain && run.chain.has(fact) ? null : portCallOf(scope, fact);
   const callback = Boolean(arg) && arg.kind === 'function';
   if (port) {
-    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, ...sinkFields(scope, container.start, container.end) });
+    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, ...shownFields(scope, container.start, container.end) });
     return;
   }
   const op = callOp(fact.call, vocab, env.context.ops);
@@ -745,8 +795,8 @@ function stepCall(scope, run, container, ops, fieldRead) {
   }
   if (index >= 0 && !callback) {
     const holder = holderOf(scope, fact);
-    if (holder) return emit(run, ops, { kind: 'held', pos, holder: `external ${holder}`, certain: true });
-    if (responds(scope, fact)) return emit(run, ops, { kind: 'response', pos, certain: true, ...sinkFields(scope, container.start, container.end) });
+    if (holder) return emit(run, ops, { kind: 'held', pos, holder, certain: true });
+    if (responds(scope, fact)) return emitResponse(scope, run, ops, pos, container.start, container.end);
     if (buildsError(fact.call)) return emit(run, ops, { kind: 'error', pos, certain: true });
     if (op && op.op === 'LOG') return emit(run, ops, { kind: 'log', pos, certain: true });
   }
@@ -784,13 +834,18 @@ function typed(type, scope) {
  * calls, like req.body, req.query or await request.json(); or the whole parameter, as the body when it is typed as a
  * declared record, as a route value when it is a plain value the route names, as a query value when it is any other
  * plain value, or of unknown part when it has no type and is used for more than calls on it; or null when it carries
- * none, like the response object of a handler or an injected pool.
+ * none, like the response object of a handler or an injected pool. A recognizer that is on can tell the part from the
+ * framework's binding names first, like [FromQuery] or Query<T>, or say the parameter carries none, like
+ * [FromServices].
  * @param {object} scope
  * @param {object} def
- * @param {{name: string, type: string|null}} param
+ * @param {{name: string, type: string|null, attrs: string[], default: string|null}} param
  * @returns {{parts: {use: object, fact?: object, part: string}[]}|{part: string|null}|null}
  */
 function requestData(scope, def, param) {
+  const told = scope.env.context.recognized.requestPart(param, scope.fn);
+  if (told === false) return null;
+  if (told) return { part: told };
   const uses = scope.usesOf.get(def.id) || [];
   const parts = uses.map((use) => {
     if (use.what === 'read-field' && requestPart(use.field)) return { use, part: requestPart(use.field) };
@@ -802,6 +857,37 @@ function requestData(scope, def, param) {
   if (!read) return uses.some((use) => use.what !== 'invoke' && !(use.call && use.call.argIndex === -1)) ? { part: null } : null;
   if (!read.name) return { part: scope.entry.names.includes(param.name) ? 'route' : 'query' };
   return isRecord(read.name, scope.env.context) ? { part: 'body' } : null;
+}
+
+/**
+ * The validation the framework does to the body an entry's parameter is bound from before the entry runs, against
+ * the rules the parameter's declared record sets, as a recognizer that is on tells, like a pydantic model in FastAPI
+ * or data annotations in an [ApiController]: VALIDATE, certain, done by that record; or nothing.
+ * @param {object} scope
+ * @param {{name: string, type: string|null}} param
+ * @param {object} def the parameter's definition
+ * @returns {import('./taxonomy').Op[]}
+ */
+function declaredChecks(scope, param, def) {
+  const name = declaredRecord(param.type, scope);
+  const declared = name ? scope.env.context.declarations.get(name) : null;
+  if (!declared || !scope.env.context.recognized.declaredValidation(param, scope.fn, declared[0])) return [];
+  return [{ op: 'VALIDATE', confidence: 'certain', by: name, pos: def.pos }];
+}
+
+/**
+ * The record the codebase declares that a written type holds: the type itself, or else the first type argument that
+ * holds one, through any wrapper, like NewOrder in ValidatedJson<NewOrder> or Valid<Json<NewOrder>>.
+ * @param {string|null} text
+ * @param {object} scope
+ * @returns {string|null}
+ */
+function declaredRecord(text, scope) {
+  for (let type = text ? readType(text) : null; type; type = type.args.length ? readType(type.args[0]) : null) {
+    const name = type.name.split(/::|\./).pop();
+    if (scope.env.context.declarations.has(name)) return name;
+  }
+  return null;
 }
 
 /**
@@ -823,7 +909,7 @@ function boundField(pattern, name) {
  * none. A destructured parameter of a function that is no entry, like { orders } in a component, gives one source per
  * name it binds, with the field the name is bound from. Each read of a request part is its own source and starts with
  * what the earlier reads of the same part did to it, so a guard on req.body.email counts for the reads of req.body
- * after it.
+ * after it. A whole body parameter starts with the validation the framework does to it, as declaredChecks tells.
  * @param {object} scope
  * @returns {object[]}
  */
@@ -842,7 +928,7 @@ function paramSources(scope) {
       scope.handles.add(param.name);
       return [];
     }
-    if (!data.parts) return [{ source: { kind: data.part ? `external.${data.part}` : 'external', part: data.part, param: index, pos: def.pos, certain: true }, cardinality, identity, start: { def } }];
+    if (!data.parts) return [{ source: { kind: data.part ? `external.${data.part}` : 'external', part: data.part, param: index, pos: def.pos, certain: true }, cardinality, identity, start: { def, ops: data.part === 'body' ? declaredChecks(scope, param, def) : [] } }];
     return data.parts.map((item) => {
       if (item.fact) scope.partReads.add(item.fact);
       const ops = data.parts.filter((other) => other.part === item.part).flatMap((other) => usedOps(scope, other.use)).filter((op) => op.pos < item.use.pos);
@@ -892,8 +978,23 @@ function callSources(scope) {
 }
 
 /**
- * The reads of the process environment and the command line the function makes itself, as sources, like
- * process.env.PORT, os.getenv("X"), std::env::var("X") or sys.argv.
+ * The kind of source a read of names the function does not bind gives: the process environment or the command line,
+ * like process.env.PORT, os.getenv("X") or sys.argv; or, in an entry function, a part of the request read from a
+ * module-level request object, as a recognizer that is on tells, like request.get_json() in Flask.
+ * @param {object} scope
+ * @param {string[]} names the read as plain names
+ * @returns {string|null}
+ */
+function readOf(scope, names) {
+  const kind = readKind(names);
+  if (kind || !scope.entry) return kind;
+  const part = scope.env.context.recognized.requestRead(names, scope.fn);
+  return part ? `external.${part}` : null;
+}
+
+/**
+ * The reads of the process environment, the command line and module-level request objects the function makes itself,
+ * as sources, as readOf tells.
  * @param {object} scope
  * @returns {object[]}
  */
@@ -904,7 +1005,7 @@ function readSources(scope) {
   for (const use of scope.uses) {
     if (use.def || !ownPlace(scope, use.pos)) continue;
     const fact = use.call && use.call.argIndex === -1 ? scope.calls.get(placeKey(use.call)) : null;
-    const kind = fact ? readKind(fact.call.path) : readKind([use.name, use.field].filter(Boolean));
+    const kind = fact ? readOf(scope, fact.call.path) : readOf(scope, [use.name, use.field].filter(Boolean));
     if (!kind) continue;
     if (fact) taken.add(fact);
     found.push({ source: { kind, pos: use.pos, certain: true }, cardinality: null, identity: [], start: fact ? { result: fact } : { use } });
@@ -936,7 +1037,8 @@ function heldData(scope, written) {
  * The held values the function reads itself, as sources: a field of its class read through this or self, or by its
  * bare name where the language reads fields that way, outside a constructor; and a value obtained from a call that
  * goes neither to the codebase nor to a port and is handed a function, like the result of useSelector(...), or that
- * comes with a setter the function calls, like orders from `const [orders, setOrders] = useState([])`.
+ * comes with a setter the function calls, like orders from `const [orders, setOrders] = useState([])`, named as
+ * externalHolder tells.
  * @param {object} scope
  * @returns {object[]}
  */
@@ -958,7 +1060,7 @@ function heldSources(scope) {
     if (!origin || origin.call.construct || origin.call.receiver !== null || env.context.resolves(origin, fn) || env.ports.has(`${fn.file}#${placeKey(chainEnd(scope, origin).call)}`)) continue;
     const selects = origin.args.some((arg) => arg.kind === 'function');
     const paired = def.what.startsWith('unpack:') && scope.defs.some((other) => other !== def && other.span && other.span[0] === def.span[0] && invoked.has(other.name));
-    if (selects || paired) held(`external ${origin.call.name}`, def.pos, { def });
+    if (selects || paired) held(externalHolder(scope, origin, fn, null), def.pos, { def });
   }
   return found;
 }
@@ -1001,7 +1103,7 @@ function reported(fn, ops) {
  * @param {object} start
  */
 function walk(scope, run, start) {
-  if (start.def) followDef(scope, run, start.def, []);
+  if (start.def) followDef(scope, run, start.def, start.ops || []);
   else if (start.use) followUse(scope, run, start.use, start.ops || []);
   else if (start.result) followResult(scope, run, start.result, start.ops || []);
   else if (start.range) followRange(scope, run, start.range[0], start.range[1]);
@@ -1137,15 +1239,20 @@ function marksOf(fn, entry, context) {
  * the call that registers it as an entry; ignoredData holds the identity key of each record type an ignore comment
  * leaves out, with that comment's reason. Ignored code is still read, so data is followed through it. A function's id
  * tells it from the others across two versions of the code, where its key holds a count of same-named functions; its
- * marks are what marksOf reads around it. dataRecords are the data records the codebase declares, outside ignored
- * code, with their field names.
+ * marks are what marksOf reads around it, and its label what a recognizer that is on calls it, like hook or component.
+ * dataRecords are the data records the codebase declares, outside ignored code, with their field names, and those the
+ * recognizers find, like the initial state of a Redux slice, each with its role. recognizers holds the names of the
+ * recognizers that are on, the more names they give the ideas of field-vocabulary by record role, and the steps they
+ * find the startup code does for every request.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
- * @param {FlowOptions} [options] what the configuration says about ports, boundaries and operations
+ * @param {FlowOptions} [options] what the configuration says about ports, boundaries, operations and recognizers
  * @returns {{functions: {key: string, id: string, name: string, file: string, line: number, ignored: boolean,
- *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, marks: string[], flows: LocalFlow[],
- *   summary: object}[], traced: import('./trace').TracedFlow[], resolution: import('./trace').Resolution,
- *   ports: Map<string, object>, portCalls: object[], ignoredData: Map<string, string|null>,
- *   dataRecords: {name: string, file: string, line: number, fields: string[]}[]}}
+ *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, marks: string[], label?: string,
+ *   flows: LocalFlow[], summary: object}[], traced: import('./trace').TracedFlow[],
+ *   resolution: import('./trace').Resolution, ports: Map<string, object>, portCalls: object[],
+ *   ignoredData: Map<string, string|null>, dataRecords: {name: string, file: string, line: number, fields: string[],
+ *   role?: string}[], recognizers: {names: string[], ideas: Object<string, Object<string, string[]>>,
+ *   assumed: Object<string, string[]>}}}
  */
 function buildFlows(parts, options = {}) {
   const live = parts.filter((part) => part.lineAt);
@@ -1169,17 +1276,19 @@ function buildFlows(parts, options = {}) {
     const flows = localFlows(fn, env);
     const entry = entries.get(fn.key);
     const left = fn.ignored ? { reason: fn.ignoreReason } : entry && entry.ignored;
-    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, marks: marksOf(fn, entry, context), flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
+    const label = context.recognized.label(fn);
+    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, marks: marksOf(fn, entry, context), ...(label ? { label } : {}), flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
   });
   const declared = live.flatMap((part) => part.declarations);
   const ignoredData = new Map(declared.filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));
-  const dataRecords = declared.filter((declaration) => !declaration.ignored && isRecord(declaration.name, context)).map((declaration) => ({ name: declaration.name, file: declaration.file, line: declaration.line, fields: declaration.fields.map((field) => field.name) }));
+  const dataRecords = [...declared.filter((declaration) => !declaration.ignored && isRecord(declaration.name, context)).map((declaration) => ({ name: declaration.name, file: declaration.file, line: declaration.line, fields: declaration.fields.map((field) => field.name) })), ...context.recognized.records];
   const linkOf = (record, end) => {
     if (end.site) return context.links.at(record.file, end.site);
     return end.tag ? context.links.path(end.tag.split('.'), raw.get(record.key), record.file) : null;
   };
   const { flows: traced, resolution } = traceFlows(records, linkOf);
-  return { functions: records, traced, resolution, ports, portCalls: calls, ignoredData, dataRecords };
+  const { names, ideas, assumed } = context.recognized;
+  return { functions: records, traced, resolution, ports, portCalls: calls, ignoredData, dataRecords, recognizers: { names, ideas, assumed } };
 }
 
 module.exports = { buildFlows };
