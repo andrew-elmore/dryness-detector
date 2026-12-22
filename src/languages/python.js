@@ -1,4 +1,4 @@
-const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, catchKind, tryFact, paramTest, countCode, holder, pathOf, mergeParts, joinParts, holeOf, callFact, resultNode } = require('./treesitter');
+const { adapter, collectFlow, collectFacts, defDetails, literalArgs, argumentCall, branchExit, choiceExit, catchKind, tryFact, paramTest, countCode, holder, pathOf, mergeParts, joinParts, holeOf, callFact, resultNode } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const KNOWN = new Set([
@@ -55,6 +55,9 @@ const VOCAB = {
     'count', 'index', 'find', 'reverse', 'add', 'discard', 'union', 'intersection', 'title', 'isdigit',
   ]),
   bareFields: false,
+  errorValues: false,
+  textMethods: new Set(['startswith', 'endswith', 'replace', 'split', 'rsplit', 'find', 'rfind', 'index', 'removeprefix', 'removesuffix', 'strip', 'lstrip', 'rstrip', 'format', 'join', 'match', 'fullmatch', 'search', 'sub']),
+  memoryTypes: new Set(['dict', 'list', 'set', 'frozenset', 'tuple', 'Dict', 'List', 'Set', 'Tuple', 'defaultdict', 'OrderedDict', 'Counter', 'deque']),
   continuations: new Set(),
 };
 const TESTS = { type: /\bisinstance\s*\(|\bissubclass\s*\(|\btype\s*\(/, null: /\bis\s+(not\s+)?None\b|[!=]=\s*None\b/, joins: ['or', 'and'] };
@@ -678,6 +681,37 @@ function bindings(root, file, unwrap) {
 }
 
 /**
+ * What a file says about the modules it loads past its top-level bindings: the imports written inside its functions,
+ * like `from .jobs.scheduled import daily_job` in a command that loads its jobs when it runs, each with the module it
+ * comes from and the name imported from it, and every import of all names, like `from .v1 import *`, named *, which
+ * binds no name of its own.
+ * @param {object} root
+ * @param {string} file repo-relative path
+ * @returns {import('../core').ModuleFacts}
+ */
+function imports(root, file) {
+  const found = [];
+  const visit = (node, nested) => {
+    if (nested && node.type === 'import_statement') {
+      node.namedNodes.filter((child) => child.field === 'name').forEach((item) => found.push({ name: (item.type === 'aliased_import' ? item.get('alias') : item).text, module: (item.type === 'aliased_import' ? item.get('name') : item).text, member: null }));
+      return;
+    }
+    if (node.type === 'import_from_statement' && node.namedNodes.some((child) => child.type === 'wildcard_import')) {
+      found.push({ name: '*', module: moduleName(node.get('module_name'), file), member: null });
+      return;
+    }
+    if (nested && node.type === 'import_from_statement') {
+      const module = moduleName(node.get('module_name'), file);
+      node.namedNodes.filter((child) => child.field === 'name').forEach((item) => found.push({ name: (item.type === 'aliased_import' ? item.get('alias') : item).text, module, member: (item.type === 'aliased_import' ? item.get('name') : item).text }));
+      return;
+    }
+    node.namedNodes.forEach((child) => visit(child, nested || node.type === 'function_definition'));
+  };
+  visit(root, false);
+  return { imports: found };
+}
+
+/**
  * The field a read of a variable reads or writes, or the call it is the receiver or an argument of.
  * @param {object} node
  * @param {Function} unwrap
@@ -798,7 +832,10 @@ function siteOf(node) {
 }
 
 /**
- * The guards, error handlers, transaction scopes, returns, sites, parameters and decorators of a function.
+ * The guards, error handlers, transaction scopes, returns, sites, parameters and decorators of a function. A returned
+ * choice, like `return [] if case is None else case.participants`, is a guard when only one branch reads what its test
+ * reads: the other branch is the way out. Any other choice, like `service.name if service else None`, is a guard whose
+ * branches go on.
  * @param {object} fn
  * @param {Function} unwrap
  * @returns {import('../core').FlowFacts}
@@ -833,6 +870,13 @@ function flowFacts(fn, unwrap) {
     registration: () => argumentCall((call) => describeCall(call, unwrap), argumentOf(fn)),
     guardOf: (node) => {
       if (node.type === 'if_statement' || node.type === 'elif_clause') return { test: node.get('condition'), exits: branchExit(node.get('consequence'), exitOf), runsWhen: true };
+      if (node.type === 'conditional_expression' && node.namedNodes.length === 3) {
+        const { parent } = holder(node, WRAPPERS);
+        const [consequence, test, alternative] = node.namedNodes;
+        if (!parent || parent.type !== 'return_statement') return { test, exits: null, runsWhen: true };
+        const runsWhen = choiceExit(test, consequence, alternative, IDENTIFIERS);
+        return runsWhen === null ? null : { test, exits: 'return', runsWhen };
+      }
       return node.type === 'assert_statement' ? { test: node.namedNodes[0], exits: 'throw', runsWhen: false } : null;
     },
     subject: (test) => paramTest(test, unwrap),
@@ -977,6 +1021,7 @@ module.exports = adapter({
   typeOf,
   declarations,
   bindings,
+  imports,
   moduleOf,
   resolveModule,
   scope: { kind: 'modules', separator: '.' },

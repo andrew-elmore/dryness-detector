@@ -69,6 +69,9 @@ const VOCAB = {
     'Trim', 'Replace', 'StartsWith', 'EndsWith', 'Substring', 'ToLower', 'ToUpper', 'GetValueOrDefault',
   ]),
   bareFields: true,
+  errorValues: false,
+  textMethods: new Set(['StartsWith', 'EndsWith', 'Contains', 'IndexOf', 'LastIndexOf', 'Replace', 'Split', 'Trim', 'TrimStart', 'TrimEnd', 'Equals', 'Format', 'Join', 'IsMatch', 'Match']),
+  memoryTypes: new Set(['List', 'Dictionary', 'HashSet', 'SortedDictionary', 'SortedList', 'SortedSet', 'ConcurrentDictionary', 'ConcurrentBag', 'ConcurrentQueue', 'Queue', 'Stack', 'StringBuilder', 'IDictionary', 'IReadOnlyDictionary']),
   continuations: new Set(),
 };
 const TESTS = {
@@ -847,7 +850,8 @@ function isCallResult(node) {
 /**
  * The guards, error handlers, transaction scopes, returns, sites, parameters and attributes of a function. A returned
  * choice, like `return user is null ? NotFound() : Ok(user);`, is a guard when only one branch reads what its test
- * reads: the other branch is the way out.
+ * reads: the other branch is the way out. Any other choice, like `user != null ? user.Name : null`, is a guard whose
+ * branches go on.
  * @param {object} fn
  * @param {Function} unwrap
  * @returns {import('../core').FlowFacts}
@@ -872,7 +876,8 @@ function flowFacts(fn, unwrap) {
       if (node.type === 'conditional_expression') {
         const { parent } = holder(node, WRAPPERS);
         const returned = parent && ['return_statement', 'arrow_expression_clause'].includes(parent.type);
-        const runsWhen = returned ? choiceExit(node.get('condition'), node.get('consequence'), node.get('alternative'), IDENTIFIERS) : null;
+        if (!returned) return { test: node.get('condition'), exits: null, runsWhen: true };
+        const runsWhen = choiceExit(node.get('condition'), node.get('consequence'), node.get('alternative'), IDENTIFIERS);
         return runsWhen === null ? null : { test: node.get('condition'), exits: 'return', runsWhen };
       }
       const right = node.type === 'binary_expression' ? unwrap(node.get('right')) : null;

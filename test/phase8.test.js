@@ -153,7 +153,7 @@ module.exports = {
       assert.deepStrictEqual(Object.keys(consistency), ['inconsistency', 'eligible', 'deviating', 'resolvedShare', 'judgedGroups', 'maxInconsistency', 'passed', 'groups', 'findings', 'review', 'suppressed', 'tags', 'base', 'added', 'fixed', 'shifts']);
       assert.deepStrictEqual(consistency.base, { inconsistency: 21.43, eligible: 14, deviating: 3, resolvedShare: 1, judgedGroups: consistency.judgedGroups });
       assert.deepStrictEqual([status, consistency.inconsistency, consistency.added, consistency.fixed, consistency.shifts, consistency.passed], [0, 21.43, 0, [], [], true]);
-      assert.deepStrictEqual(short(consistency.findings), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'edge-handling SWALLOW OrdersController.Delete']);
+      assert.deepStrictEqual(short(consistency.findings), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'extra-step SQL InvoicesController.Create', 'edge-handling SWALLOW OrdersController.Delete']);
       assert.ok(consistency.findings.every((finding) => finding.new === false && !/:\d/.test(finding.key)), 'keys hold no line numbers');
       assert.strictEqual(consistency.findings[0].key, 'missing-step | C# | store.read -> response | store:customers | Shop.Api/Controllers/CustomersController.cs::GET /api/customers/:p | MAP');
       const text = run(dir, ['fixture', ...SMALL_ARGS]);
@@ -183,7 +183,7 @@ module.exports = {
         const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS]);
         const { consistency } = json;
         assert.deepStrictEqual(short(consistency.findings).filter((line) => line.includes('MAP')).sort(), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'missing-step MAP SupplierRawController.Get new'], commit ? 'committed' : 'untracked');
-        assert.deepStrictEqual([status, consistency.added, consistency.fixed, consistency.shifts, consistency.passed, json.passed], [0, 1, [], [], true, true], 'no limit: reported, the exit code is not changed');
+        assert.deepStrictEqual([status, consistency.added, short(consistency.fixed), consistency.shifts, consistency.passed, json.passed], [0, 1, ['edge-handling MAP InvoicesController.Create'], [], true, true], 'no limit: reported, the exit code is not changed; the unprojected invoice read of the base is no longer below the share once a second raw lookup reads unprojected');
         const limited = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
         assert.deepStrictEqual([limited.status, limited.json.consistency.passed, limited.json.passed], [1, false, false], 'with a limit a new gated finding in touched code fails, even under the limit');
         const text = run(dir, ['fixture', ...SMALL_ARGS, '--only', 'consistency']);
@@ -198,13 +198,13 @@ module.exports = {
     withBranch(changes, true, (dir) => {
       const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
       const { consistency } = json;
-      assert.deepStrictEqual(short(consistency.fixed), ['missing-step MAP CustomersController.Get']);
+      assert.deepStrictEqual(short(consistency.fixed), ['missing-step MAP CustomersController.Get', 'edge-handling MAP InvoicesController.Create']);
       assert.strictEqual(consistency.shifts.length, 1, JSON.stringify(consistency.shifts));
       const [shift] = consistency.shifts;
       assert.deepStrictEqual([shift.rule, shift.level, shift.group, shift.language, shift.base.ops.includes('MAP'), shift.branch.ops.includes('MAP')], ['split-convention', 'review', 'store.read -> response', 'C#', true, false]);
       assert.deepStrictEqual([status, consistency.added], [0, 0]);
       const text = run(dir, ['fixture', ...SMALL_ARGS, '--only', 'consistency']).stdout;
-      assert.ok(text.includes('\n1 finding of the base is gone on this branch:\n1. missing-step MAP: CustomersController.Get (Shop.Api/Controllers/CustomersController.cs:29)\n'), text);
+      assert.ok(text.includes('\n2 findings of the base are gone on this branch:\n1. missing-step MAP: CustomersController.Get (Shop.Api/Controllers/CustomersController.cs:29)\n2. edge-handling MAP: InvoicesController.Create (Shop.Api/Controllers/InvoicesController.cs:40)\n'), text);
       assert.ok(text.includes('\n1. usual way shifted: store.read -> response\n'), text);
     });
   },
@@ -286,7 +286,7 @@ module.exports = {
       const { status, json } = runJson(dir, ['fixture', '--only', 'consistency', ...SMALL_ARGS, '--max-inconsistency', '100']);
       const { consistency } = json;
       const effects = [...consistency.findings, ...consistency.review].filter((finding) => finding.file === 'client/src/pages/OrderHistory.jsx');
-      assert.deepStrictEqual(effects.map((finding) => `${finding.rule} ${finding.new}`), ['missing-step false', 'layer-skip false', 'missing-step false', 'edge-handling false', 'edge-handling false', 'same-data-different-route false']);
+      assert.deepStrictEqual(effects.map((finding) => `${finding.rule} ${finding.new}`), ['missing-step false', 'layer-skip false', 'edge-handling false', 'same-data-different-route false']);
       assert.ok(effects.every((finding) => finding.key.includes('client/src/pages/OrderHistory.jsx::OrderHistory > (callback to useEffect) |')), JSON.stringify(effects.map((finding) => finding.key)));
       assert.deepStrictEqual([status, consistency.added, consistency.fixed, consistency.shifts], [0, 0, [], []]);
     }, 'js');
@@ -304,7 +304,7 @@ module.exports = {
       const { consistency } = json;
       const gets = consistency.findings.filter((finding) => finding.function === 'CustomersController.Get').map((finding) => `${finding.key.split(' | ')[4]}${finding.new ? ' new' : ''}`);
       assert.deepStrictEqual(gets.sort(), [`${CONTROLLERS}/CustomersController.cs::GET /api/customers/:p`, `${CONTROLLERS}/CustomersController.cs::GET /api/customers/by-email/:p new`]);
-      assert.deepStrictEqual([status, consistency.added, consistency.fixed, consistency.shifts], [1, 1, [], []]);
+      assert.deepStrictEqual([status, consistency.added, short(consistency.fixed), consistency.shifts], [1, 1, ['edge-handling MAP InvoicesController.Create'], []]);
     });
   },
 

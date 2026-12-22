@@ -1,4 +1,5 @@
 const path = require('path');
+const { TRANSACTION_CALL } = require('../core');
 
 const MIN_NODE = 18;
 const EQUALITY = new Map([['==', true], ['is', true], ['!=', false], ['is not', false]]);
@@ -6,6 +7,7 @@ const LITERAL_TRUTH = new Map([['true', true], ['True', true], ['false', false],
 const VALUE_PATH = '[A-Za-z_]\\w*(\\??\\.[A-Za-z_]\\w*|\\??\\[[^\\]]*\\])*';
 const PRESENCE = new RegExp(`^((!|not\\s)\\s*)*${VALUE_PATH}$`);
 const VALUE = new RegExp(`^${VALUE_PATH}$`);
+const NULL_LITERALS = new Set(['null', 'undefined', 'None', 'nil']);
 let runtime = null;
 
 /**
@@ -656,6 +658,27 @@ function testKind(written, patterns) {
 }
 
 /**
+ * The names and field paths a condition checks for presence or null in one of its single tests, like user in
+ * `user and user.verify_password(p)` or in `user is None or not user.active`, or instance.incident in
+ * `if instance.incident:`, so the condition guards them against a missing value even when its other tests check more.
+ * @param {string} written the condition as written
+ * @param {{null: RegExp, joins: string[]}} patterns
+ * @returns {string[]}
+ */
+function nullNames(written, patterns) {
+  const names = singleTests(written, patterns.joins).map((text) => {
+    const plain = text.trim().replace(/^((!(?!=)|not\b)\s*)+/, '');
+    if (/^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(plain)) return plain;
+    if (!patterns.null.test(plain)) return null;
+    const left = /^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:\bis\b|[!=]==?)/.exec(plain);
+    const right = /[!=]==?\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)$/.exec(plain);
+    if (left && !NULL_LITERALS.has(left[1])) return left[1];
+    return right && !NULL_LITERALS.has(right[1]) ? right[1] : null;
+  });
+  return [...new Set(names.filter(Boolean))];
+}
+
+/**
  * The facts of one function, walked with a language's rules. Returns are only those of the function itself, not of
  * functions inside it; guards, handlers, scopes and sites inside nested functions count, like their events do.
  * @param {Node} fn
@@ -701,7 +724,7 @@ function collectFacts(fn, rules) {
       const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
       const truthy = index === -1 || guard.runsWhen === null ? null : subject.truthy === guard.runsWhen;
       const kind = guard.kind || testKind(guard.test.text, rules.tests);
-      facts.guards.push({ pos: node.start, end: node.end, test: [guard.test.start, guard.test.end], kind, tests: names(guard.test), values: valueRanges(guard.test.text, guard.test.start), binds: Boolean(guard.binds), exits: guard.exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: truthy, node });
+      facts.guards.push({ pos: node.start, end: node.end, test: [guard.test.start, guard.test.end], kind, nulls: nullNames(guard.test.text, rules.tests), tests: names(guard.test), values: valueRanges(guard.test.text, guard.test.start), binds: Boolean(guard.binds), exits: guard.exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: truthy, node });
     }
     const handled = rules.tryOf(node);
     if (handled) facts.tries.push(handled);
@@ -713,10 +736,56 @@ function collectFacts(fn, rules) {
     if (returned) facts.returns.push({ pos: returned.start, end: returned.end, node: returned });
     const call = rules.callOf(node);
     if (call) facts.calls.push(call);
+    const body = call && !scope && TRANSACTION_CALL.test(call.call.name) ? callbackOf(node, call, rules) : null;
+    if (body) facts.scopes.push({ start: body.start, end: body.end, kind: 'transaction', call: call.call });
     for (const child of node.nodes) visit(child, own && !rules.callable(child));
   };
   for (const child of fn.nodes) visit(child, true);
   return facts;
+}
+
+/**
+ * The function a call is handed to run, like the closure of `conn.transaction(|c| ...)`: one written in place, or one
+ * declared around the call by the plain name it is handed, as a function or as a variable bound to one.
+ * @param {Node} node the call node
+ * @param {import('../core').CallFact} call
+ * @param {{callable: (node: Node) => boolean, identifiers: Set<string>}} rules
+ * @returns {{start: number, end: number}|null}
+ */
+function callbackOf(node, call, rules) {
+  const written = call.args.find((arg) => arg.kind === 'function' && arg.span);
+  if (written) return { start: written.span[0], end: written.span[1] };
+  for (const arg of call.args.filter((item) => item.ref && /^\w+$/.test(item.ref))) {
+    const found = declaredFunction(node, arg.ref, rules);
+    if (found) return { start: found.start, end: found.end };
+  }
+  return null;
+}
+
+/**
+ * The nearest function declared by a name in a block around a node: a function whose name is that name, or a function
+ * a variable of that name is bound to, like `let run = |c| ...` or `run = lambda c: ...`.
+ * @param {Node} at
+ * @param {string} name
+ * @param {{callable: (node: Node) => boolean, identifiers: Set<string>}} rules
+ * @returns {Node|null}
+ */
+function declaredFunction(at, name, rules) {
+  const bound = (node, depth) => {
+    if (depth > 3 || rules.callable(node)) return null;
+    const named = node.namedNodes.some((child) => rules.identifiers.has(child.type) && child.text === name);
+    const value = named ? node.namedNodes.map((child) => (rules.callable(child) ? child : child.namedNodes.length === 1 && rules.callable(child.namedNodes[0]) ? child.namedNodes[0] : null)).find(Boolean) : null;
+    return value || node.namedNodes.map((child) => bound(child, depth + 1)).find(Boolean) || null;
+  };
+  for (let holder = at.parent; holder; holder = holder.parent) {
+    for (const child of holder.namedNodes) {
+      const own = child.get('name');
+      if (rules.callable(child) && own && own.text === name) return child;
+      const value = child !== at && !rules.callable(child) ? bound(child, 1) : null;
+      if (value) return value;
+    }
+  }
+  return null;
 }
 
 /**
@@ -760,6 +829,6 @@ function holder(node, wrappers) {
 }
 
 module.exports = {
-  load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, choiceExit, catchKind, tryFact, paramTest, testKind, valueRanges, blockEnd, countCode, holder,
+  load, adapter, collectFlow, collectFacts, defDetails, pathOf, literalArgs, argumentCall, branchExit, choiceExit, catchKind, tryFact, paramTest, testKind, nullNames, valueRanges, blockEnd, countCode, holder,
   mergeParts, joinParts, holeOf, callFact, resultNode, typeArgumentTexts, unquote,
 };

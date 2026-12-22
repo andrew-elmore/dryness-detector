@@ -6,7 +6,7 @@ const { routeMounts } = require('./mounts');
 const { typeName, readType, simpleName } = require('./identity');
 const { callOp, globMatch, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart } = require('./taxonomy');
 const { buildLinks } = require('./link');
-const { traceFlows } = require('./trace');
+const { traceFlows, paramIndex } = require('./trace');
 const { joinStacks } = require('./join');
 const { recognize } = require('./recognizers');
 
@@ -18,6 +18,8 @@ const CONTAINERS = new Set(['write', 'ui', 'throw']);
 const PLACEHOLDERS = /\{(\w+)[^}]*\}|<(?:\w+:)?(\w+)>|:(\w+)/g;
 const FLAG_LITERALS = new Set(['bool', 'null']);
 const UNWRAP = 'UNWRAP';
+const READS = 'READS';
+const NESTED = 'NESTED';
 
 /**
  * One local flow: a value followed inside one function from where it enters to where it leaves, with what is done to
@@ -32,12 +34,15 @@ const UNWRAP = 'UNWRAP';
  *   sql?: boolean, awaited?: boolean, callee?: string, site?: string, holder?: string, certain: boolean}} source field
  *   is the name a destructured parameter binds; sql is true for a port call whose chain carries SQL text, awaited for
  *   a port or callee call whose chain is awaited; site is where the call a callee source is the result of is, as pos:end
- * @property {{op: string, confidence: string, by?: string, conditionalOnParam?: number, conditionTruthy?: boolean}[]}
- *   ops in the order they are done, repeats collapsed; conditionTruthy tells whether an op done under a test of a
- *   parameter is done when that parameter is truthy or when it is falsy
+ * @property {{op: string, confidence: string, by?: string, edge?: 'source'|'sink', conditionalOnParam?: number,
+ *   conditionTruthy?: boolean}[]} ops in the order they are done, repeats collapsed; edge tells whether an error
+ *   operation is done to the call the source is the result of or to the call the sink is; conditionTruthy tells
+ *   whether an op done under a test of a parameter is done when that parameter is truthy or when it is falsy
  * @property {{kind: string, line: number, port?: string, sql?: boolean, callee?: string, argIndex?: number,
  *   keyword?: string, site?: string, literals?: object[], tag?: string, prop?: string|null, holder?: string,
- *   fields?: string[], certain: boolean}} sink keyword is the name an argument is passed by; site is where the call a
+ *   fields?: string[], fieldsOf?: string, identity?: string[], certain: boolean}} sink keyword is the name an argument is
+ *   passed by; identity holds the strong identity keys a port call that writes names; fieldsOf is the declared record
+ *   the fields come from, when no literal shows them; site is where the call a
  *   call sink hands the value to is, as pos:end; literals are the true, false and null literal arguments of that call;
  *   fields are the field names of the value a response, a returned value or a port write is handed, when the code
  *   shows them
@@ -45,6 +50,9 @@ const UNWRAP = 'UNWRAP';
  * @property {string[]} identity the strong identity keys the source names, like store:orders or type:Order
  * @property {boolean} [unwrapped] whether the value goes on as a field read from the result of the call the source is,
  *   like res.data from `const res = await http.get(url)`
+ * @property {boolean} [reads] whether the function reads a field or calls a method of the value itself on the way
+ * @property {boolean} [nested] whether the value is put into a field of another value on the way, so what goes on
+ *   from there holds it rather than is it
  */
 
 /**
@@ -314,7 +322,8 @@ function callContainer(fact, index) {
 
 /**
  * The operations the sites between a value and the place it goes to do to it, innermost first: a spread, slice,
- * comprehension or ? around the value, and MAP when a field read from it is put into a literal object. Of two sites
+ * comprehension or ? around the value, and MAP when a field read from it is put into a literal object, or a NESTED
+ * entry, as stepWrite tells, when the value itself is. Of two sites
  * around the same span, the one whose operation is written first is done first, so the comprehension in
  * `[row for row in rows if ok][:10]` filters before the slice pages. A site around the call a value is the receiver
  * of belongs to that call's result, not to the value.
@@ -331,7 +340,7 @@ function passOps(scope, start, end, container, fieldRead) {
     && !(container.type === 'call' && container.index === -1 && site.end >= container.fact.call.end));
   const written = (site) => (site.at === undefined ? site.start : site.at);
   sites.sort((a, b) => (a.end - a.start) - (b.end - b.start) || written(a) - written(b));
-  return sites.flatMap((site) => (site.kind === 'object' ? (fieldRead ? [{ op: 'MAP', confidence: 'certain', pos: site.start }] : []) : siteOps(site)));
+  return sites.flatMap((site) => (site.kind === 'object' ? [{ op: fieldRead ? 'MAP' : NESTED, confidence: 'certain', pos: site.start }] : siteOps(site)));
 }
 
 /**
@@ -370,13 +379,19 @@ function portCallOf(scope, fact) {
 
 /**
  * What surrounds a call that data leaves through, a port call that writes or a call to code of the codebase: a
- * transaction it runs in, the handler of a try around it, ?, an assertion or a dropped result around it, and the error
- * calls chained after the call the data goes into, like .catch(...) or .map_err(...).
+ * transaction it runs in, the handler of a try around it, ?, an assertion or a dropped result around it or around a
+ * call of its chain, like the ? in fetch_optional(db).await?.ok_or(e)?, and the error
+ * calls chained after the call the data goes into, like .catch(...) or .map_err(...); or, with none of these, for a
+ * port call in a language whose failures are values a call gives back, PROPAGATE when the function returns what the
+ * call gives back as it is, as returnedWhole tells; a call to code of the codebase shows what it does with failures in
+ * its own steps. Error operations are marked as done at the sink, so a comparison of one port can tell them from those
+ * done to what a source call gives back.
  * @param {object} scope
  * @param {import('../core').CallFact} fact the call the data goes into
+ * @param {boolean} [port] whether the call is a port call
  * @returns {import('./taxonomy').Op[]}
  */
-function sinkOps(scope, fact) {
+function sinkOps(scope, fact, port = false) {
   const { facts } = scope.fn;
   const end = chainEnd(scope, fact);
   const ops = facts.scopes.filter((item) => inside(fact.call.pos, item)).slice(0, 1).map((item) => ({ op: 'TRANSACTION', confidence: 'certain', pos: item.start }));
@@ -388,8 +403,22 @@ function sinkOps(scope, fact) {
     const op = callOp(step.call, scope.vocab, scope.env.context.ops);
     if (op && isErrorOp(op.op)) ops.push(op);
   }
-  facts.sites.filter((site) => site.start <= end.call.pos && end.call.end <= site.end).sort((a, b) => (a.end - a.start) - (b.end - b.start)).forEach((site) => ops.push(...siteOps(site).filter((op) => isErrorOp(op.op))));
-  return ops;
+  const around = (site) => site.start <= fact.call.pos && fact.call.end <= site.end && (end.call.end <= site.end || site.end <= end.top[1]);
+  facts.sites.filter(around).sort((a, b) => (a.end - a.start) - (b.end - b.start)).forEach((site) => ops.push(...siteOps(site).filter((op) => isErrorOp(op.op))));
+  if (port && scope.vocab.errorValues && returnedWhole(scope, end) && !ops.some((op) => isErrorOp(op.op))) ops.push({ op: 'PROPAGATE', confidence: 'certain', pos: end.call.pos });
+  return ops.map((op) => (isErrorOp(op.op) ? { ...op, edge: 'sink' } : op));
+}
+
+/**
+ * Whether the function returns what a call gives back as it is, awaited or not, like
+ * `return repo.save(order)` or a Rust tail `diesel::delete(q).execute(conn).await`, so the call's failure goes to the
+ * caller with it: the returned value is where the call's result is, its awaits and parentheses included.
+ * @param {object} scope
+ * @param {import('../core').CallFact} end the last call of the chain
+ * @returns {boolean}
+ */
+function returnedWhole(scope, end) {
+  return scope.fn.facts.returns.some((item) => item.pos === end.top[0] && item.end === end.top[1]);
 }
 
 /**
@@ -474,6 +503,15 @@ function sqlMark(port) {
 }
 
 /**
+ * The strong identity keys a port call names: its SQL tables, its records and its endpoint.
+ * @param {import('./ports').PortCall} port
+ * @returns {string[]}
+ */
+function portIdentity(port) {
+  return [...port.tables.map((table) => `store:${table}`), ...port.entities.map((name) => `type:${name}`), ...(port.endpoint ? [`endpoint:${port.endpoint}`] : [])];
+}
+
+/**
  * The mark a source at a port call gets when the call's chain is awaited: awaited true, or nothing.
  * @param {import('./ports').PortCall} port
  * @returns {{awaited?: true}}
@@ -484,7 +522,8 @@ function awaitMark(port) {
 
 /**
  * The mark the result of a call to code of the codebase gets when it is awaited where it is made, on the call itself
- * or on a call chained after it: awaited true, or nothing.
+ * or on a call chained after it, or inside an awaited call that only waits for or combines work, like
+ * `await Promise.all([findOrder(id), findLines(id)])`: awaited true, or nothing.
  * @param {object} scope
  * @param {import('../core').CallFact} fact
  * @returns {{awaited?: true}}
@@ -493,8 +532,11 @@ function awaitedResult(scope, fact) {
   const end = chainEnd(scope, fact);
   for (let step = fact; ; step = scope.calls.get(placeKey(step.into))) {
     if (step.call.awaited) return { awaited: true };
-    if (step === end) return {};
+    if (step === end) break;
   }
+  const waits = (host) => [host.call.path.join('.'), host.call.path.join('::'), host.call.path[0]].some((name) => scope.vocab.asyncCalls.has(name));
+  const combined = scope.fn.calls.some((host) => host !== fact && host.call.awaited && waits(host) && host.args.some((arg) => arg.span && arg.span[0] <= fact.top[0] && fact.top[1] <= arg.span[1]));
+  return combined ? { awaited: true } : {};
 }
 
 /**
@@ -505,7 +547,8 @@ function awaitedResult(scope, fact) {
  * were left out.
  * @param {object} scope
  * @param {{shape?: import('../core').LiteralShape, type?: string, ref?: string, pos: number}} value
- * @returns {{fields: string[], literal: boolean, hides?: true}|null}
+ * @returns {{fields: string[], literal: boolean, of?: string, hides?: true}|null} of is the declared record the fields
+ *   come from
  */
 function valueFields(scope, value) {
   if (value.shape && value.shape.fields.length) return { fields: value.shape.fields, literal: true };
@@ -516,7 +559,7 @@ function valueFields(scope, value) {
   const declared = read && read.name ? scope.env.context.declarations.get(read.name) : null;
   if (!declared || !declared[0].fields.length) return null;
   const hidden = scope.env.context.recognized.hiddenFields(declared[0]);
-  return { fields: declared[0].fields.map((field) => field.name).filter((name) => !hidden.includes(name)), literal: false, ...(hidden.length ? { hides: true } : {}) };
+  return { fields: declared[0].fields.map((field) => field.name).filter((name) => !hidden.includes(name)), literal: false, of: read.name, ...(hidden.length ? { hides: true } : {}) };
 }
 
 /**
@@ -527,14 +570,14 @@ function valueFields(scope, value) {
  * @param {object} scope
  * @param {number} start
  * @param {number} end
- * @returns {{fields?: string[], literal?: true, hides?: true}}
+ * @returns {{fields?: string[], literal?: true, fieldsOf?: string, hides?: true}}
  */
 function sinkFields(scope, start, end) {
   const { fn } = scope;
   const returned = fn.facts.returns.filter((item) => item.pos === start && item.end === end).map((item) => ({ ...item, size: item.end - item.pos }));
   const args = fn.calls.flatMap((fact) => fact.args).filter((arg) => arg.span && start <= arg.span[0] && arg.span[1] <= end).map((arg) => ({ ...arg, pos: arg.span[0], size: arg.span[1] - arg.span[0] }));
   const found = [...returned, ...args].sort((a, b) => b.size - a.size).map((value) => valueFields(scope, value)).find(Boolean);
-  return found ? { fields: [...new Set(found.fields)], ...(found.literal ? { literal: true } : {}), ...(found.hides ? { hides: true } : {}) } : {};
+  return found ? { fields: [...new Set(found.fields)], ...(found.literal ? { literal: true } : {}), ...(found.of ? { fieldsOf: found.of } : {}), ...(found.hides ? { hides: true } : {}) } : {};
 }
 
 /**
@@ -543,7 +586,7 @@ function sinkFields(scope, start, end) {
  * @param {object} scope
  * @param {number} start
  * @param {number} end
- * @returns {{fields?: string[], literal?: true}}
+ * @returns {{fields?: string[], literal?: true, fieldsOf?: string}}
  */
 function shownFields(scope, start, end) {
   const { hides, ...shown } = sinkFields(scope, start, end);
@@ -580,16 +623,25 @@ function emit(run, ops, sink) {
 
 /**
  * The operations the uses of a variable do to it without moving it on: a guard whose test reads it, and a call that
- * validates, authorizes, checks or logs it.
+ * validates, authorizes, checks or logs it. A guard that checks the variable for presence or null in one of its single
+ * tests is a null guard for it, even when its other tests check more, like `user and user.verify_password(p)`. A guard
+ * whose branch goes on, like `if plugin:` with the code that uses plugin inside it, or a choice like
+ * `service.name if service else None`, does its operation only for the uses written inside it, from where it starts
+ * (from) to where it ends (until). A guard is in force from where it starts, so a choice whose tested value is read in
+ * the branch written before its test, like `order.total if order else 0`, guards that read.
  * @param {object} scope
  * @param {object} use
- * @returns {import('./taxonomy').Op[]}
+ * @returns {(import('./taxonomy').Op & {from?: number, until?: number})[]}
  */
 function usedOps(scope, use) {
   const ops = [];
   for (const guard of scope.fn.facts.guards) {
-    const op = guard.test && inside(use.pos, guard.test) ? guardOp(guard) : null;
-    if (op) ops.push({ ...op, pos: use.pos });
+    if (!guard.test || !inside(use.pos, guard.test)) continue;
+    const told = guard.kind === 'value' && (guard.nulls || []).includes(use.name) ? { ...guard, kind: 'null' } : guard;
+    const op = guardOp(told);
+    const held = op ? null : guardOp({ ...told, exits: 'return' });
+    if (op) ops.push({ ...op, pos: guard.pos, from: guard.pos });
+    else if (held) ops.push({ ...held, pos: guard.pos, from: guard.pos, until: guard.end });
   }
   const op = use.call && use.call.argIndex >= 0 ? callOp(use.call, scope.vocab, scope.env.context.ops) : null;
   if (op && USE_OPS.has(op.op)) ops.push({ ...op, pos: use.pos });
@@ -597,21 +649,54 @@ function usedOps(scope, use) {
 }
 
 /**
- * Follows a variable's value to every place its uses take it, with the operations of its earlier uses in front.
+ * The null guards a variable passes through a field it was written into: a guard after the write that checks that
+ * field for presence or null, like `if instance.incident:` after `instance.incident = incident`, checks the variable's
+ * value too.
+ * @param {object} scope
+ * @param {object[]} uses the uses of the variable
+ * @returns {(import('./taxonomy').Op & {from?: number, until?: number})[]}
+ */
+function keptGuards(scope, uses) {
+  const whole = uses.filter((use) => !use.call && use.what !== 'read-field' && use.what !== 'index-into');
+  const writes = scope.fn.facts.sites.filter((site) => site.kind === 'write' && whole.some((use) => site.start <= use.pos && use.pos < site.end));
+  const ops = [];
+  for (const site of writes) {
+    for (const guard of scope.fn.facts.guards.filter((item) => item.pos >= site.end && item.test && (item.nulls || []).includes(site.target))) {
+      const op = guardOp({ ...guard, kind: 'null' });
+      if (op) ops.push({ ...op, pos: guard.pos, from: guard.pos });
+      else ops.push({ op: 'NULL_GUARD', confidence: 'certain', pos: guard.pos, from: guard.pos, until: guard.end });
+    }
+  }
+  return ops;
+}
+
+/**
+ * Follows a variable's value to every place its uses take it, with the operations of its earlier uses, and of the
+ * guards on a field it was written into, as keptGuards tells, in front. When
+ * the variable holds the value itself, rather than a value it was put into on this way or before, a use that reads a
+ * field or calls a method of it with no null guard before it, or a binding of its fields, marks every way it goes with
+ * a READS entry that localFlows takes out of the operations: the value is used unchecked, not only kept or handed on.
+ * A field read from what an HTTP call or a SQL text query gives back, like res.data or result.rows, unwraps the
+ * response or result set the record comes in (envelope) and reads no record.
  * @param {object} scope
  * @param {object} run
  * @param {object} def
  * @param {import('./taxonomy').Op[]} ops
  * @param {number} [after] only uses after this position, for a variable whose field was just written
  * @param {boolean} [picked] whether the variable was bound from a field of the value, by destructuring or unpacking
+ * @param {boolean} [whole] whether the variable holds the value itself
  */
-function followDef(scope, run, def, ops, after = -1, picked = false) {
-  const key = `d${def.id}:${after}:${picked}`;
+function followDef(scope, run, def, ops, after = -1, picked = false, whole = true) {
+  const key = `d${def.id}:${after}:${picked}:${whole}`;
   if (run.seen.has(key)) return;
   run.seen.add(key);
   const uses = (scope.usesOf.get(def.id) || []).filter((use) => use.pos > after);
-  const earlier = uses.flatMap((use) => usedOps(scope, use));
-  for (const use of uses) followUse(scope, run, use, [...ops, ...earlier.filter((op) => op.pos < use.pos), ...testedWhole(scope, use)], picked);
+  const earlier = [...uses.flatMap((use) => usedOps(scope, use)), ...keptGuards(scope, uses)];
+  const before = (use) => earlier.filter((op) => (op.from === undefined ? op.pos < use.pos : op.from <= use.pos && !(op.until <= use.pos))).map(({ from, until, ...op }) => op);
+  const unwraps = (use) => Boolean(run.envelope && run.bound && run.bound.has(def.id) && use.what === 'read-field');
+  const derefs = (use) => (use.what === 'read-field' || use.what === 'index-into' || (use.call && use.call.argIndex === -1)) && !unwraps(use) && !before(use).some((op) => op.op === 'NULL_GUARD');
+  const reads = whole && !ops.some((op) => op.op === NESTED) && (picked || uses.some(derefs)) ? [{ op: READS, pos: def.pos }] : [];
+  for (const use of uses) followUse(scope, run, use, [...ops, ...reads, ...before(use), ...testedWhole(scope, use)], picked);
 }
 
 /**
@@ -662,7 +747,9 @@ function followUse(scope, run, use, ops, picked = false) {
  * Follows the result of a call to the place it goes to. When the call is the one whose result the walk's source is,
  * a field read from it on the way, like .data in (await http.get(url)).data, unwraps it and marks the way it goes on
  * with an UNWRAP entry that localFlows takes out of the operations; and when that result is bound to names, those
- * names are the ones a field read unwraps it from.
+ * names are the ones a field read unwraps it from. A field read from that result, or a method called on it other than
+ * one that continues it, like then, marks the way with a READS entry, as followDef tells, unless the field read unwraps
+ * the response or result set of an HTTP call or a SQL text query.
  * @param {object} scope
  * @param {object} run
  * @param {import('../core').CallFact} fact
@@ -678,7 +765,9 @@ function followResult(scope, run, fact, ops) {
   const own = fact === run.end;
   if (own && container.type === 'def') run.bound = new Set(boundTogether(scope, container.def).map((def) => def.id));
   const read = own && scope.fn.facts.sites.some((site) => site.kind === 'field' && site.start <= fact.call.pos && fact.call.end <= site.end && site.start >= container.start && site.end <= container.end);
-  step(scope, run, container, [...ops, ...(read ? [{ op: UNWRAP, pos: fact.call.pos }] : []), ...passOps(scope, fact.call.pos, fact.call.end, container, false), ...testedResult(scope, fact, container)], false);
+  const called = own && next && fact.into.argIndex === -1 && !(run.chain && run.chain.has(next)) && !scope.vocab.continuations.has(next.call.name);
+  const passed = passOps(scope, fact.call.pos, fact.call.end, container, false).map((op) => (onOwnChain(scope, run, fact) && isErrorOp(op.op) ? { ...op, edge: 'source' } : op));
+  step(scope, run, container, [...ops, ...(read ? [{ op: UNWRAP, pos: fact.call.pos }] : []), ...(((read && !run.envelope) || called) && !ops.some((op) => op.op === NESTED) ? [{ op: READS, pos: fact.call.pos }] : []), ...passed, ...testedResult(scope, fact, container)], false);
 }
 
 /**
@@ -747,7 +836,9 @@ function step(scope, run, container, ops, fieldRead) {
 
 /**
  * Takes a value written into a field on: into the holder of the function's class when the field is read through this
- * or self outside a constructor, into a module-level value, or into the local variable or parameter whose field it is.
+ * or self outside a constructor, into a module-level value, or into the local variable or parameter whose field it is,
+ * marked with a NESTED entry that localFlows takes out of the operations, since from there on the way holds a value it
+ * was put into.
  * @param {object} scope
  * @param {object} run
  * @param {object} container
@@ -764,9 +855,24 @@ function stepWrite(scope, run, container, ops, fieldRead) {
     return;
   }
   const local = scope.defs.filter((def) => def.name === root && def.pos < container.start).pop();
-  if (local) followDef(scope, run, local, mapped, container.end);
+  if (local) followDef(scope, run, local, [...mapped, { op: NESTED, pos: container.start }], container.end, false, false);
   else if (scope.binders.has(root)) return;
   else if (scope.env.context.bindings.get(fn.file).has(root)) emit(run, ops, { kind: 'held', pos: container.start, holder: `module ${root}`, certain: true });
+}
+
+/**
+ * Whether a call is one of the chain of the call whose result the walk's source is, that call itself or one chained
+ * after it, like unwrap() in fetch_one(&pool).await.unwrap(), so what it does to errors is done to the errors of the
+ * source's own call.
+ * @param {object} scope
+ * @param {object} run
+ * @param {import('../core').CallFact} fact
+ * @returns {boolean}
+ */
+function onOwnChain(scope, run, fact) {
+  if (run.chain && run.chain.has(fact)) return true;
+  for (let inner = fact; inner; inner = scope.receiverOf.get(placeKey(inner.call))) if (inner === run.end) return true;
+  return false;
 }
 
 /**
@@ -776,8 +882,11 @@ function stepWrite(scope, run, container, ops, fieldRead) {
  * call on the response object of an entry sends it; a log call logs it; Err(...) makes it an error. Any other call does
  * what its name says to the value, if anything, and its result takes the value on; a function written in place as an
  * argument of a call made on the value is given it as its first parameter, like order in orders.map((order) => ...).
- * A field read handed to the constructor of a declared record is mapped into it. A default given for a missing value,
- * like unwrap_or(20), swallows an error only for a value that can fail, one a port or a call gave back. The calls of a
+ * A field read handed to the constructor of a declared record is mapped into it, and the value itself handed to one is
+ * nested in it, as stepWrite tells. A default given for a missing value,
+ * like unwrap_or(20), swallows an error only for a value that can fail, one a port or a call gave back, and an
+ * unwrap of a value a null guard already checked, like task.unwrap() after `if task.is_none() { return }`, cannot
+ * crash. The calls of a
  * source's own port chain only do what their names say. A function handed to a call that continues with the result
  * of the source's own call, like then in http.get(url).then((res) => res.data), gets that result as its first
  * parameter, so a field read from that parameter unwraps it.
@@ -794,7 +903,7 @@ function stepCall(scope, run, container, ops, fieldRead) {
   const port = run.chain && run.chain.has(fact) ? null : portCallOf(scope, fact);
   const callback = Boolean(arg) && arg.kind === 'function';
   if (port) {
-    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, ...shownFields(scope, container.start, container.end) });
+    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact, true)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, identity: portIdentity(port), ...shownFields(scope, container.start, container.end) });
     return;
   }
   const op = callOp(fact.call, vocab, env.context.ops);
@@ -812,9 +921,13 @@ function stepCall(scope, run, container, ops, fieldRead) {
   }
   if (op && op.op === 'LOG') return undefined;
   const by = fact.args.find((item) => item.ref && env.functionNames.has(simpleName(item.ref)));
-  const done = op && (run.fallible || op.op !== 'SWALLOW') ? [{ ...op, ...(by ? { by: by.ref } : {}) }] : [];
-  const mapped = fact.call.construct && fieldRead && index >= 0 && env.context.declarations.has(simpleName(fact.call.name)) ? [{ op: 'MAP', confidence: 'certain', pos }] : [];
-  const next = [...ops, ...done, ...mapped];
+  const own = Boolean(op && isErrorOp(op.op) && onOwnChain(scope, run, fact));
+  const guarded = Boolean(op) && op.op === 'CRASH' && ops.some((item) => item.op === 'NULL_GUARD');
+  const done = op && !guarded && (run.fallible || op.op !== 'SWALLOW') ? [{ ...op, ...(by ? { by: by.ref } : {}), ...(own ? { edge: 'source' } : {}) }] : [];
+  const built = index >= 0 && env.context.declarations.has(simpleName(fact.call.name));
+  const mapped = fact.call.construct && fieldRead && built ? [{ op: 'MAP', confidence: 'certain', pos }] : [];
+  const kept = built && !fieldRead ? [{ op: NESTED, pos }] : [];
+  const next = [...ops, ...done, ...mapped, ...kept];
   if (index === -1) {
     const continues = vocab.continuations.has(fact.call.name) && ((run.chain && run.chain.has(fact)) || scope.receiverOf.get(placeKey(fact.call)) === run.end);
     for (const lambda of fact.args.filter((item) => item.kind === 'function' && item.span)) {
@@ -827,23 +940,25 @@ function stepCall(scope, run, container, ops, fieldRead) {
 }
 
 /**
- * The cardinality and identity keys a declared type gives a value: many for a collection, one for a declared record,
- * and type:Name for a record the codebase declares.
+ * The cardinality and identity keys a declared type gives a value: many for a collection, one for a data record the
+ * codebase declares, and type:Name for that record; a declared type that is no data record, like a framework context
+ * or a service, gives neither.
  * @param {string|null} type
  * @param {object} scope
  * @returns {{cardinality: 'one'|'many'|null, identity: string[]}}
  */
 function typed(type, scope) {
   const read = typeName(type, scope.vocab);
-  const declared = Boolean(read && read.name && scope.env.context.declarations.has(read.name));
+  const declared = Boolean(read && read.name && isRecord(read.name, scope.env.context));
   return { cardinality: read && read.many ? 'many' : declared ? 'one' : null, identity: declared ? [`type:${read.name}`] : [] };
 }
 
 /**
  * How an entry function's parameter carries request data: the request parts read from it as fields or zero-argument
  * calls, like req.body, req.query or await request.json(); or the whole parameter, as the body when it is typed as a
- * declared record, as a route value when it is a plain value the route names, as a query value when it is any other
- * plain value, or of unknown part when it has no type and is used for more than calls on it; or null when it carries
+ * declared record, as a route value when it is a plain value or any other type that is no record the route names, like
+ * a PrimaryKey alias, as a query value when it is any other plain value, or of unknown part when it has no type and is
+ * used for more than calls on it; or null when it carries
  * none, like the response object of a handler or an injected pool. A recognizer that is on can tell the part from the
  * framework's binding names first, like [FromQuery] or Query<T>, or say the parameter carries none, like
  * [FromServices].
@@ -866,7 +981,8 @@ function requestData(scope, def, param) {
   const read = typeName(param.type, scope.vocab);
   if (!read) return uses.some((use) => use.what !== 'invoke' && !(use.call && use.call.argIndex === -1)) ? { part: null } : null;
   if (!read.name) return { part: scope.entry.names.includes(param.name) ? 'route' : 'query' };
-  return isRecord(read.name, scope.env.context) ? { part: 'body' } : null;
+  if (isRecord(read.name, scope.env.context)) return { part: 'body' };
+  return scope.entry.names.includes(param.name) ? { part: 'route' } : null;
 }
 
 /**
@@ -958,11 +1074,155 @@ function ownPlace(scope, pos) {
 }
 
 /**
+ * What a value the function holds is, for telling which record a key made from it finds: for the result of a port
+ * call, the identity keys the call names; for the result of a call to code of the codebase, the functions it links to,
+ * whose returned records tell it later; for any other held value, like a name a loop or a function written inside
+ * binds, nothing known.
+ * @param {object} scope
+ * @param {import('../core').CallFact|null} origin the call the value is the result of, if any
+ * @returns {{identity: string[], targets: string[]}}
+ */
+function heldPart(scope, origin) {
+  const port = origin ? portCallOf(scope, origin) : null;
+  if (port) return { identity: portIdentity(port), targets: [] };
+  const link = origin ? scope.env.context.links.at(scope.fn.file, placeKey(origin.call)) : null;
+  return { identity: [], targets: link && link.kind !== 'unresolved' ? link.targets.map((target) => target.key) : [] };
+}
+
+/**
+ * Where the value written from start to end comes from, as far as the function shows: the parameters it is read from,
+ * directly or through the values it is set from, like body in body.incident_id or in `id = body.id`; the values the
+ * function holds that part of it is, or is a field of, like project in project.id where project is the result of a
+ * call, as heldPart tells; whether part of it is fixed in the code, like a literal; and the names written in it that the
+ * function defines, as parameters or values.
+ * @param {object} scope
+ * @param {number} start
+ * @param {number} end
+ * @param {Set<number>} [seen] the definitions already followed
+ * @returns {{params: Set<number>, held: {identity: string[], targets: string[]}[], fixed: boolean, names: Set<string>}}
+ */
+function originOf(scope, start, end, seen = new Set()) {
+  const found = { params: new Set(), held: [], fixed: false, names: new Set() };
+  for (const use of scope.uses) {
+    if (use.pos < start || use.pos >= end || !use.def || !ownPlace(scope, use.def.pos)) continue;
+    const { def } = use;
+    found.names.add(def.name);
+    if (seen.has(def.id)) continue;
+    seen.add(def.id);
+    const index = def.what === 'param' ? scope.fn.params.findIndex((param) => param.name === def.name || param.name.split(/[^\w$]+/).includes(def.name)) : -1;
+    const origin = def.span ? scope.fn.calls.find((fact) => fact.top[0] === def.span[0] && fact.top[1] === def.span[1]) : null;
+    if (index >= 0) found.params.add(index);
+    else if (def.what === 'param' || !def.span) found.held.push(heldPart(scope, null));
+    else if (origin && (scope.env.context.resolves(origin, scope.fn) || portCallOf(scope, origin))) found.held.push(heldPart(scope, origin));
+    else {
+      const deeper = originOf(scope, def.span[0], def.span[1], seen);
+      deeper.params.forEach((item) => found.params.add(item));
+      found.held.push(...deeper.held);
+      found.fixed = found.fixed || deeper.fixed || (!deeper.params.size && !deeper.names.size);
+    }
+  }
+  return found;
+}
+
+/**
+ * The calls to code of the codebase whose result a guard around a place tests, so the code at that place runs only when
+ * that call found what it looked for: a guard whose branch holds the place, like `if inactivated:` around it, or one
+ * that leaves before it, like `if not found: return`, testing the call or a value set from it. Each call is given as
+ * the names it is handed whole, like user_email and incident in `inactivate_participant(user_email, incident, db)`.
+ * @param {object} scope
+ * @param {number} pos
+ * @returns {string[][]}
+ */
+function checksAt(scope, pos) {
+  const { fn, env } = scope;
+  const checks = [];
+  for (const guard of fn.facts.guards) {
+    if (!guard.test || inside(pos, guard.test)) continue;
+    if (!(guard.exits ? guard.end <= pos : pos >= guard.pos && pos < guard.end)) continue;
+    const set = (fact) => scope.uses.some((use) => inside(use.pos, guard.test) && use.def && use.def.span && use.def.span[0] === fact.top[0] && use.def.span[1] === fact.top[1]);
+    for (const fact of fn.calls.filter((item) => (inside(item.call.pos, guard.test) || set(item)) && env.context.resolves(item, fn))) checks.push(fact.args.filter((arg) => arg.ref && /^[\w$]+$/.test(arg.ref)).map((arg) => arg.ref));
+  }
+  return checks;
+}
+
+/**
+ * What a call hands to each parameter, for telling where the key of a read comes from: each argument with its place or
+ * keyword and where its value comes from, as originOf tells, and the earlier calls whose result a guard around the call
+ * tests, as checksAt tells.
+ * @param {object} scope
+ * @param {import('../core').ArgumentFact[]} args
+ * @param {number} pos where the call is
+ * @returns {{pos: number, args: {index: number, keyword?: string, params: number[], held: object[], fixed: boolean,
+ *   names: string[]}[], checks: string[][]}}
+ */
+function handedAt(scope, args, pos) {
+  return {
+    pos,
+    args: args.filter((arg) => arg.span).map((arg) => {
+      const origin = originOf(scope, arg.span[0], arg.span[1]);
+      return { index: arg.index, ...(arg.keyword ? { keyword: arg.keyword } : {}), params: [...origin.params], held: origin.held, fixed: origin.fixed || (!origin.params.size && !origin.names.size), names: [...origin.names] };
+    }),
+    checks: checksAt(scope, pos),
+  };
+}
+
+/**
+ * Where the key a one-record port read is made by comes from: the parameters, held values and fixed parts of what the
+ * calls of its chain are handed, as originOf tells, the names of the function written in it, and the earlier calls
+ * whose result a guard around the read tests, as checksAt tells.
+ * @param {object} scope
+ * @param {import('../core').CallFact[]} chain
+ * @returns {{params: number[], held: object[], fixed: boolean, names: string[], checks: string[][]}}
+ */
+function readKey(scope, chain) {
+  const key = { params: new Set(), held: [], fixed: false, names: new Set() };
+  for (const arg of chain.flatMap((fact) => fact.args).filter((item) => item.span)) {
+    const origin = originOf(scope, arg.span[0], arg.span[1]);
+    origin.params.forEach((index) => key.params.add(index));
+    origin.names.forEach((name) => key.names.add(name));
+    key.held.push(...origin.held);
+    key.fixed = key.fixed || origin.fixed;
+  }
+  return { params: [...key.params], held: key.held, fixed: key.fixed, names: [...key.names], checks: checksAt(scope, chain[0].call.pos) };
+}
+
+/**
+ * The calls of a function that go to code of the codebase, by site, each with what it hands to each parameter, as
+ * handedAt tells; the functions of the codebase it hands to a call by name with other arguments, like
+ * `add_task(update_flow, incident_id=incident.id)`, which that call runs with those arguments: the ones after the
+ * function by place, shifted to start at 0, and every one given by keyword; and the calls whose result it keeps in a
+ * name (found), each with where it is, the functions it links to and the names it is handed whole, like
+ * `incident = get(db_session=db_session, incident_id=incident_id)`.
+ * @param {object} scope
+ * @returns {{sites: Map<string, object>, handed: {ref: string, args: object[], checks: string[][]}[],
+ *   found: {pos: number, targets: string[], names: string[]}[]}}
+ */
+function callsHanded(scope) {
+  const { fn, env } = scope;
+  const sites = new Map();
+  const handed = [];
+  const found = [];
+  for (const fact of fn.calls) {
+    if (env.owners.get(`${fn.file}#${placeKey(fact.call)}`) !== fn) continue;
+    if (env.context.resolves(fact, fn)) sites.set(placeKey(fact.call), handedAt(scope, fact.args, fact.call.pos));
+    const link = scope.bySpan.has(`${fact.top[0]}:${fact.top[1]}`) && env.context.resolves(fact, fn) ? env.context.links.at(fn.file, placeKey(fact.call)) : null;
+    if (link && link.kind !== 'unresolved') found.push({ pos: fact.call.pos, targets: link.targets.map((target) => target.key), names: fact.args.filter((arg) => arg.ref && /^[\w$]+$/.test(arg.ref)).map((arg) => arg.ref) });
+    const named = fact.args.find((arg) => arg.ref && arg.kind !== 'function' && env.functionNames.has(simpleName(arg.ref)));
+    if (!named || env.context.resolves(fact, fn)) continue;
+    const rest = fact.args.filter((arg) => arg.keyword || arg.index > named.index).map((arg) => (arg.keyword ? arg : { ...arg, index: arg.index - named.index - 1 }));
+    if (rest.length) handed.push({ ref: named.ref, ...handedAt(scope, rest, fact.call.pos) });
+  }
+  return { sites, handed, found };
+}
+
+/**
  * The port reads and calls to code of the codebase the function makes itself, as sources: the result of a port call
  * that reads, followed from the first call of its chain so the chain's own calls, like Where or OrderBy, count; and
  * the result of a call to code of the codebase, marked awaited when it is awaited there. Either one made inside a try
  * starts with the error policy the try's handler shows, so a caller that catches what a shared reader throws handles
- * the error for every flow through it. A read whose SQL returns one
+ * the error for every flow through it; with no try, in a language whose failures are values, a port read whose result
+ * the function returns as it is starts with PROPAGATE. These error operations are marked as done at the source. A read
+ * whose SQL returns one
  * page of rows, like one with LIMIT, is
  * paginated where it starts. A call that opens a transaction gives a handle rather than data, and
  * a request part read through a call, like await request.json(), is request data rather than a port read.
@@ -977,13 +1237,14 @@ function callSources(scope) {
     const port = env.ports.get(`${fn.file}#${placeKey(fact.call)}`);
     const chain = port ? chainTo(scope, fact) : [];
     const handled = fn.facts.tries.filter((item) => inside(fact.call.pos, item)).sort((a, b) => b.start - a.start)[0];
+    const policy = handled && tryOp(handled) ? [{ ...tryOp(handled), edge: 'source' }] : [];
+    const passed = port && !policy.length && scope.vocab.errorValues && returnedWhole(scope, chainEnd(scope, fact)) ? [{ op: 'PROPAGATE', confidence: 'certain', pos: fact.call.pos, edge: 'source' }] : [];
     if (port && port.direction === 'read' && !chain.some((item) => scope.partReads.has(item) || TRANSACTION_CALL.test(item.call.name))) {
       const first = callOp(chain[0].call, scope.vocab, scope.env.context.ops);
-      const ops = [...(handled && tryOp(handled) ? [tryOp(handled)] : []), ...(first && first.op !== 'LOG' ? [first] : []), ...(port.paged ? [{ op: 'PAGINATE', confidence: 'certain', pos: chain[0].call.pos }] : [])];
-      const identity = [...port.tables.map((table) => `store:${table}`), ...port.entities.map((name) => `type:${name}`), ...(port.endpoint ? [`endpoint:${port.endpoint}`] : [])];
-      found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), ...awaitMark(port), certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops, end: fact } });
+      const ops = [...policy, ...(first && first.op !== 'LOG' ? [first] : []), ...(port.paged ? [{ op: 'PAGINATE', confidence: 'certain', pos: chain[0].call.pos }] : []), ...passed];
+      found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), ...awaitMark(port), certain: port.certain, ...(port.cardinality === 'one' ? { key: readKey(scope, chain) } : {}) }, cardinality: port.cardinality, identity: portIdentity(port), start: { result: chain[0], chain: new Set(chain), ops, end: fact } });
     } else if (!port && env.context.resolves(fact, fn)) {
-      found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, ...awaitedResult(scope, fact), certain: true }, cardinality: null, identity: [], start: { result: fact, end: fact, ops: handled && tryOp(handled) ? [tryOp(handled)] : [] } });
+      found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, ...awaitedResult(scope, fact), certain: true }, cardinality: null, identity: [], start: { result: fact, end: fact, ops: [...policy, ...passed] } });
     }
   }
   return found;
@@ -1089,10 +1350,12 @@ function conditionOf(fn, pos) {
 
 /**
  * The operations of a flow as reported: repeats in a row collapsed, each marked with the parameter whose test it is
- * done under, if any, and whether it is done when that parameter is truthy or falsy, when the test tells.
+ * done under, if any, and whether it is done when that parameter is truthy or falsy, when the test tells, and an error
+ * operation with the call it is done to, the source's own call or the sink's, when that is known.
  * @param {object} fn
  * @param {import('./taxonomy').Op[]} ops
- * @returns {{op: string, confidence: string, by?: string, conditionalOnParam?: number, conditionTruthy?: boolean}[]}
+ * @returns {{op: string, confidence: string, by?: string, edge?: 'source'|'sink', conditionalOnParam?: number,
+ *   conditionTruthy?: boolean}[]}
  */
 function reported(fn, ops) {
   const out = [];
@@ -1100,6 +1363,7 @@ function reported(fn, ops) {
     if (out.length && out[out.length - 1].op === item.op) continue;
     const shown = { op: item.op, confidence: item.confidence };
     if (item.by) shown.by = item.by;
+    if (item.edge) shown.edge = item.edge;
     const guard = conditionOf(fn, item.pos);
     if (guard) shown.conditionalOnParam = guard.conditionalOnParam;
     if (guard && typeof guard.paramTruthy === 'boolean') shown.conditionTruthy = guard.paramTruthy;
@@ -1125,10 +1389,14 @@ function walk(scope, run, start) {
  * The local flows of one function: every source it has, followed to every sink it reaches inside the function, one
  * flow per source and sink place. Of several ways from one source to one sink, the one with the most operations is
  * kept, since a way with fewer usually only reads the value in a test, like response.status in
- * `return response.status === 204 ? null : response.json()`, and leaves out what the value itself goes through.
+ * `return response.status === 204 ? null : response.json()`, and leaves out what the value itself goes through. With
+ * them, for an entry, the parameters that carry request data, as requestData tells, the identity keys each parameter's
+ * declared type and the declared return type give, as typed tells, and what the function's calls to code of the
+ * codebase hand on, as callsHanded tells.
  * @param {object} fn
  * @param {object} env
- * @returns {LocalFlow[]}
+ * @returns {{flows: LocalFlow[], request: number[], types: string[][], gives: string[], sites: Map<string, object>,
+ *   handed: object[], found: object[]}}
  */
 function localFlows(fn, env) {
   const scope = functionScope(fn, env);
@@ -1136,18 +1404,19 @@ function localFlows(fn, env) {
   const sources = [...paramSources(scope), ...callSources(scope), ...readSources(scope), ...heldSources(scope)];
   const kept = new Map();
   for (const { source, cardinality, identity, start } of sources) {
-    const run = { flows: [], seen: new Set(), chain: start.chain || null, end: start.end || null, bound: null, fallible: Boolean(source.port || source.callee) };
+    const run = { flows: [], seen: new Set(), chain: start.chain || null, end: start.end || null, bound: null, fallible: Boolean(source.port || source.callee), envelope: source.kind === 'net.in' || Boolean(source.sql) };
     walk(scope, run, start);
     for (const { ops, sink } of run.flows) {
       const { pos: sourcePos, ...sourceRest } = source;
       const { pos: sinkPos, ...sinkRest } = sink;
-      const unwrapped = ops.some((item) => item.op === UNWRAP);
-      const flow = { key: fn.key, function: fn.name, file: fn.file, source: { ...sourceRest, line: lineAt(sourcePos) }, ops: reported(fn, ops.filter((item) => item.op !== UNWRAP)), sink: { ...sinkRest, line: lineAt(sinkPos) }, cardinality, identity, ...(unwrapped ? { unwrapped: true } : {}) };
+      const marked = (mark) => ops.some((item) => item.op === mark);
+      const flow = { key: fn.key, function: fn.name, file: fn.file, source: { ...sourceRest, line: lineAt(sourcePos) }, ops: reported(fn, ops.filter((item) => ![UNWRAP, READS, NESTED].includes(item.op))), sink: { ...sinkRest, line: lineAt(sinkPos) }, cardinality, identity, ...(marked(UNWRAP) ? { unwrapped: true } : {}), ...(marked(READS) ? { reads: true } : {}), ...(marked(NESTED) ? { nested: true } : {}) };
       const place = `${source.kind}@${sourcePos}>${sink.kind}@${sinkPos}`;
       if (!kept.has(place) || kept.get(place).ops.length < flow.ops.length) kept.set(place, flow);
     }
   }
-  return [...kept.values()];
+  const request = scope.entry ? fn.params.map((param, index) => index).filter((index) => !scope.handles.has(fn.params[index].name)) : [];
+  return { flows: [...kept.values()], request, types: fn.params.map((param) => typed(param.type, scope).identity), gives: typed(fn.returnType, scope).identity, ...callsHanded(scope) };
 }
 
 /**
@@ -1229,6 +1498,283 @@ function stableId(fn, entry, repeated) {
 }
 
 /**
+ * Where a function shows by itself that it runs: on the server when a route string binds it or it reads the command
+ * line, in the client when it puts data into markup or keeps it in a holder obtained from a call that comes with a
+ * setter or a selector, like useState; null when it shows neither.
+ * @param {{entry: object|null, flows: LocalFlow[]}} record
+ * @returns {'client'|'server'|null}
+ */
+function ownSide(record) {
+  if (record.entry || record.flows.some((flow) => flow.source.kind === 'external.cli')) return 'server';
+  const holds = (end) => end.kind === 'held' && end.holder && !/^(instance|module) /.test(end.holder);
+  return record.flows.some((flow) => flow.sink.kind === 'ui' || holds(flow.source) || holds(flow.sink)) ? 'client' : null;
+}
+
+/**
+ * The functions each function calls: through linked calls it makes itself, components it puts into markup, and the
+ * functions written inside it.
+ * @param {object[]} functions the functions of the codebase as the adapters give them
+ * @param {object[]} records the functions of buildFlows, in the same order
+ * @param {{links: object, owners: Map<string, object>}} env
+ * @param {(record: object, end: object) => object|null} linkOf
+ * @returns {Map<string, Set<string>>} by function key
+ */
+function calleesOf(functions, records, env, linkOf) {
+  const callees = new Map(records.map((record) => [record.key, new Set()]));
+  const add = (from, to) => to !== from && callees.has(to) && callees.get(from).add(to);
+  const byName = new Map(functions.map((fn) => [`${fn.file}\n${fn.name}`, fn.key]));
+  functions.forEach((fn, index) => {
+    for (const fact of fn.calls) {
+      if (env.owners.get(`${fn.file}#${placeKey(fact.call)}`) !== fn) continue;
+      const link = env.links.at(fn.file, placeKey(fact.call));
+      if (link && link.kind !== 'unresolved') for (const target of link.targets) add(fn.key, target.key);
+    }
+    for (const flow of records[index].flows) {
+      const link = flow.sink.tag ? linkOf(records[index], flow.sink) : null;
+      if (link && link.kind !== 'unresolved') for (const target of link.targets) add(fn.key, target.key);
+    }
+    const parent = fn.name.includes(' > ') ? byName.get(`${fn.file}\n${fn.name.slice(0, fn.name.lastIndexOf(' > '))}`) : null;
+    if (parent) add(parent, fn.key);
+  });
+  return callees;
+}
+
+/**
+ * The files of the codebase another file loads, by an import, a use path or a module declaration, as the file's
+ * language resolves it, a module imported by name from its package included, like a0 in `from app.api import a0`, and
+ * an import written inside a function, like a command that imports its jobs when it runs. A file no other file can name
+ * as a module, like any C# file, whose files share namespaces, counts as loaded. So does a file that offers code to
+ * others, which can load it from files the check does not read, like a package entry point or a component of another
+ * format: one that exports a name, or declares a class that extends a class another file of the codebase declares, like
+ * a plugin. A file nothing loads is run by a tool on its own, like a migration or a command-line script.
+ * @param {object[]} parts the consistency input of every file
+ * @param {{links: object, declarations: Map<string, object[]>}} context
+ * @returns {Set<string>}
+ */
+function loadedFiles(parts, context) {
+  const loaded = new Set();
+  const elsewhere = (base, file) => (context.declarations.get(base.split(/[.:]/).pop().replace(/[<[(].*$/, '')) || []).some((declaration) => declaration.file !== file);
+  for (const part of parts) {
+    const facts = part.module || {};
+    if (languageOf(part.file).moduleOf(part.file) === null || (facts.exports || []).length || part.declarations.some((declaration) => declaration.bases.some((base) => elsewhere(base, part.file)))) loaded.add(part.file);
+    const { separator } = languageOf(part.file).scope;
+    const named = [...part.bindings, ...(facts.imports || [])].filter((item) => item.module && item.member && /^[A-Za-z_]\w*$/.test(item.member) && item.member !== 'default');
+    const members = named.map((item) => `${item.module}${separator}${item.member}`);
+    const specs = [...part.bindings.map((binding) => binding.module), ...members, ...(facts.imports || []).map((item) => item.module), ...(facts.mods || []).map((name) => `self::${name}`)];
+    for (const spec of specs.filter(Boolean)) {
+      const file = context.links.module(part.file, spec);
+      if (file && file !== part.file) loaded.add(file);
+    }
+  }
+  return loaded;
+}
+
+/**
+ * Where each function runs, told from evidence rather than framework names: a function that shows it, as ownSide
+ * tells, starts its side, and every function it calls, as calleesOf tells, runs there too. A function reached from
+ * both sides runs on neither alone. A function no side reaches takes the one side the functions it calls run on, when
+ * they agree.
+ * @param {object[]} records the functions of buildFlows
+ * @param {Map<string, Set<string>>} callees
+ * @returns {Map<string, 'client'|'server'|null>} by function key
+ */
+function sidesOf(records, callees) {
+  const reached = new Map(records.map((record) => [record.key, new Set()]));
+  for (const record of records) {
+    const side = ownSide(record);
+    if (!side) continue;
+    const queue = [record.key];
+    while (queue.length) {
+      const key = queue.pop();
+      if (reached.get(key).has(side)) continue;
+      reached.get(key).add(side);
+      queue.push(...callees.get(key));
+    }
+  }
+  const sides = new Map([...reached].map(([key, set]) => [key, set.size === 1 ? [...set][0] : null]));
+  const open = records.filter((record) => !reached.get(record.key).size);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const record of open) {
+      if (sides.get(record.key)) continue;
+      const below = new Set([...callees.get(record.key)].map((key) => sides.get(key)).filter(Boolean));
+      if (below.size !== 1) continue;
+      sides.set(record.key, [...below][0]);
+      changed = true;
+    }
+  }
+  return sides;
+}
+
+/**
+ * The kind of work each function runs under, told from where work starts: request for an entry a route binds, which
+ * answers a request from outside; task for a function handed by name to a call that runs it, like a background task;
+ * handler for any other function work starts at (root or dispatched, as buildFlows tells), like an event handler a
+ * framework calls, a scheduled job or a store action; ui for a function that puts data into markup. Every function a
+ * start calls, as calleesOf tells, runs under it too; a function reached from several kinds runs under all of them,
+ * joined in name order, like handler+request; null when no start reaches it.
+ * @param {object[]} records the functions of buildFlows, with root, dispatched and presents set
+ * @param {Map<string, Set<string>>} callees
+ * @param {Map<string, {from: string, given: object}[]>} incoming the known calls into each function, as outsideParams
+ *   tells; one that hands the function by name has a ref
+ * @returns {Map<string, string|null>} by function key
+ */
+function startsOf(records, callees, incoming) {
+  const reached = new Map(records.map((record) => [record.key, new Set()]));
+  const own = (record) => {
+    if (record.entry) return 'request';
+    if (incoming.get(record.key).some((call) => call.given.ref)) return 'task';
+    if (record.root || record.dispatched) return 'handler';
+    return record.presents ? 'ui' : null;
+  };
+  for (const record of records) {
+    const kind = own(record);
+    const queue = kind ? [record.key] : [];
+    while (queue.length) {
+      const key = queue.pop();
+      if (reached.get(key).has(kind)) continue;
+      reached.get(key).add(kind);
+      queue.push(...callees.get(key));
+    }
+  }
+  return new Map([...reached].map(([key, set]) => [key, set.size ? [...set].sort().join('+') : null]));
+}
+
+/**
+ * The parameters of each function that can carry data from outside the process: the parameters of an entry that carry
+ * request data, every parameter of any other function no call of the codebase is known to reach, like a handler a
+ * framework calls or a function called only by name, and a parameter a known call hands a value that comes from such a
+ * parameter of its caller, as originOf tells. A value an entry's caller resolves for it, like a record a dependency
+ * loads, is no request data.
+ * A call reaches a function by a link, or by handing the function by name to a call with the arguments it runs it
+ * with, as callsHanded tells.
+ * @param {object[]} records the functions of buildFlows
+ * @param {Map<string, {request: number[], sites: Map<string, object>, handed: object[]}>} handing what each function's
+ *   calls hand on, and an entry's parameters that carry request data
+ * @param {{links: object}} context
+ * @param {Map<string, object>} raw the functions as the adapters give them, by key
+ * @returns {{outside: Map<string, Set<number>>, incoming: Map<string, {from: string, given: object}[]>}} the
+ *   parameters by function key, and the known calls into each function, with what each hands on, as handedAt tells
+ */
+function outsideParams(records, handing, context, raw) {
+  const incoming = new Map(records.map((record) => [record.key, []]));
+  const add = (link, from, given) => {
+    if (link && link.kind !== 'unresolved') for (const target of link.targets) if (incoming.has(target.key)) incoming.get(target.key).push({ from, given });
+  };
+  for (const record of records) {
+    const { sites, handed } = handing.get(record.key);
+    for (const [site, given] of sites) add(context.links.at(record.file, site), record.key, given);
+    for (const item of handed) add(context.links.path(item.ref.split(/::|\./), raw.get(record.key), record.file), record.key, item);
+  }
+  const first = (record) => {
+    if (record.entry) return handing.get(record.key).request;
+    return incoming.get(record.key).length ? [] : record.summary.params.map((param, index) => index);
+  };
+  const outside = new Map(records.map((record) => [record.key, new Set(first(record))]));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const record of records) {
+      const own = outside.get(record.key);
+      for (const call of incoming.get(record.key)) {
+        for (const arg of call.given.args) {
+          const index = paramIndex(record, { keyword: arg.keyword, argIndex: arg.index });
+          if (index < 0 || own.has(index) || !arg.params.some((param) => outside.get(call.from).has(param))) continue;
+          own.add(index);
+          changed = true;
+        }
+      }
+    }
+  }
+  return { outside, incoming };
+}
+
+/**
+ * The identity keys of the records each function of the codebase gives back, from the traced flows whose data it
+ * returns, so a value held from a call to it can be told by the record it is.
+ * @param {import('./trace').TracedFlow[]} traced
+ * @returns {Map<string, Set<string>>}
+ */
+function returnedRecords(traced) {
+  const records = new Map();
+  for (const flow of traced) {
+    for (const hop of flow.via.filter((item) => item.returns)) {
+      if (!records.has(hop.key)) records.set(hop.key, new Set());
+      flow.identity.forEach((id) => records.get(hop.key).add(id));
+    }
+  }
+  return records;
+}
+
+/**
+ * Where the key a traced flow's one-record port read is made by comes from: outside when it can come from outside the
+ * process, followed from the read's parameters up through each caller the record is handed back to, to the parameters
+ * of the last one, as outsideParams tells, through a call of that one's that hands it such a value; inside when the
+ * read finds again a record the code already holds: part of the key is a record held from a port call that names the
+ * same record, a value held from a call to a function that gives back that record, as returnedRecords or its declared
+ * return type tells, or a parameter whose declared type is that record, found where the read is made, in each function the record is handed
+ * back to and in every caller above them that hands such a value; when the read is made only after an earlier call
+ * handed the same values found what it looked for, as checksAt tells, so the read finds what that call found; when the
+ * caller, the one the record is handed back to or the one that calls the last of them, already read it with the same
+ * function and the same values before (found, as callsHanded tells); or when the key is only fixed in the code, like a
+ * literal. held when the key comes from inside the code but from no such record, like a field of a held value used to
+ * look up another table (an individual by creator.email and project.id); null when the flow starts at no such read or
+ * the key cannot be told.
+ * @param {object} flow
+ * @param {Map<string, {sites: Map<string, object>, types: string[][], gives: string[], found: object[]}>} handing
+ * @param {ReturnType<typeof outsideParams>} known
+ * @param {Map<string, object>} byKey the functions of buildFlows by key
+ * @param {Map<string, Set<string>>} returned the records each function gives back, as returnedRecords tells
+ * @returns {'outside'|'inside'|'held'|null}
+ */
+function keyFrom(flow, handing, known, byKey, returned) {
+  const { key } = flow.source;
+  if (!key || flow.cardinality !== 'one') return null;
+  const covered = (names, checks) => names.length > 0 && checks.some((given) => names.every((name) => given.includes(name)));
+  const found = (from, given, names) => names.length > 0 && (covered(names, given.checks) || handing.get(from).found.some((call) => call.pos < given.pos && call.targets.includes(flow.via[0].key) && names.every((name) => call.names.includes(name))));
+  const passedAt = (target, given, params) => params.map((param) => given.args.find((arg) => paramIndex(target, { keyword: arg.keyword, argIndex: arg.index }) === param)).filter(Boolean);
+  const typesAt = (fnKey, params) => params.map((param) => ({ identity: handing.get(fnKey).types[param] || [], targets: [] })).filter((part) => part.identity.length);
+  const same = (part) => [...part.identity, ...part.targets.flatMap((target) => [...(returned.get(target) || []), ...(handing.has(target) ? handing.get(target).gives : [])])].some((id) => flow.identity.includes(id));
+  const above = (fnKey, params, seen) => {
+    if (seen.has(fnKey) || !params.length) return [];
+    seen.add(fnKey);
+    return known.incoming.get(fnKey).flatMap(({ from, given }) => {
+      const passed = passedAt(byKey.get(fnKey), given, params);
+      const up = [...new Set(passed.flatMap((arg) => arg.params))];
+      return [...passed.flatMap((arg) => arg.held), ...typesAt(from, up), ...above(from, up, seen)];
+    });
+  };
+  const judge = (parts, fixed) => (parts.some(same) || (!parts.length && fixed) ? 'inside' : 'held');
+  if (covered(key.names, key.checks)) return 'inside';
+  const parts = [...key.held, ...typesAt(flow.via[0].key, key.params)];
+  let { fixed } = key;
+  if (!key.params.length) return parts.length || fixed ? judge(parts, fixed) : null;
+  let { params } = key;
+  let at = 0;
+  while (at + 1 < flow.via.length && flow.via[at].returns) {
+    const caller = flow.via[at + 1];
+    const target = byKey.get(flow.via[at].key);
+    const given = caller.site && handing.has(caller.key) ? handing.get(caller.key).sites.get(caller.site) : null;
+    if (!given || !target) return null;
+    const passed = passedAt(target, given, params);
+    if (found(caller.key, given, passed.flatMap((arg) => arg.names))) return 'inside';
+    params = [...new Set(passed.flatMap((arg) => arg.params))];
+    parts.push(...passed.flatMap((arg) => arg.held), ...typesAt(caller.key, params));
+    fixed = fixed || passed.some((arg) => arg.fixed);
+    if (!params.length) return judge(parts, fixed);
+    at += 1;
+  }
+  const last = byKey.get(flow.via[at].key);
+  if (!last) return null;
+  if (!params.some((param) => known.outside.get(last.key).has(param))) return judge([...parts, ...above(last.key, params, new Set())], fixed);
+  const callers = known.incoming.get(last.key);
+  if (last.entry || !callers.length) return 'outside';
+  return callers.some(({ from, given }) => {
+    const passed = passedAt(last, given, params);
+    return passed.some((arg) => arg.params.some((param) => known.outside.get(from).has(param))) && !found(from, given, passed.flatMap((arg) => arg.names));
+  }) ? 'outside' : 'inside';
+}
+
+/**
  * What is written around a function that can say who may call it, as text: its decorators or attributes, those of its
  * class, the other plain names the call that registers it as an entry is given, and the types and defaults of its
  * parameters.
@@ -1251,22 +1797,37 @@ function marksOf(fn, entry, context) {
  * the call that registers it as an entry; ignoredData holds the identity key of each record type an ignore comment
  * leaves out, with that comment's reason. Ignored code is still read, so data is followed through it. A function's id
  * tells it from the others across two versions of the code, where its key holds a count of same-named functions; its
- * marks are what marksOf reads around it, and its label what a recognizer that is on calls it, like hook or component.
- * dataRecords are the data records the codebase declares, outside ignored code, with their field names, and those the
+ * marks are what marksOf reads around it, its label what a recognizer that is on calls it, like hook or component,
+ * its side where it runs, client or server, as sidesOf tells, or null when that cannot be told, and root whether work
+ * starts at it: no function of the codebase calls it, by a link, by a call of its name that could not be linked or by
+ * its name handed to a call as a string, the last part of a path, like dispatch('tag/fetchTags'), it
+ * is not a plain top-level function with no decorator or attribute, which no one calls and nothing registers, unless
+ * its name is handed to a call as a value, which registers it, like `app.command(name)(handler)`, and its
+ * file is one the codebase loads, as loadedFiles tells, like a scheduled job, a handler class's method or a store
+ * action, unlike a migration or a script a tool runs; dispatched whether it would be a root but for its name handed to
+ * a call as a string, like a store action another action dispatches; script whether its file is one nothing loads; presents
+ * whether it, or a function it is written inside, puts data into markup, like the effect callback of a component; and
+ * start the kind of work it runs under, as startsOf tells.
+ * dataRecords are the data records the codebase declares, outside ignored code, with their field names and the types
+ * written for them, and those the
  * recognizers find, like the initial state of a Redux slice, each with its role. recognizers holds the names of the
  * recognizers that are on, the more names they give the ideas of field-vocabulary by record role, and the steps they
- * find the startup code does for every request. crossStack holds the traced flows that make an HTTP request joined
+ * find the startup code does for every request. A traced flow that starts at a one-record port read carries keyFrom,
+ * where the key it reads by comes from (outside, inside or held), as keyFrom tells. crossStack holds the traced flows that make an HTTP request joined
  * with those of the entry function of the codebase that serves it, as joinStacks tells; a joined request flow that
  * names no endpoint itself carries the endpoint key of the route it joins.
  * @param {object[]} parts the consistency input of every file, as fingerprint returns it in flow
  * @param {FlowOptions} [options] what the configuration says about ports, boundaries, operations and recognizers
  * @returns {{functions: {key: string, id: string, name: string, file: string, line: number, ignored: boolean,
  *   ignoreReason: string|null, entry: {verb: string|null, path: string}|null, marks: string[], label?: string,
- *   flows: LocalFlow[], summary: object}[], traced: import('./trace').TracedFlow[],
+ *   side: 'client'|'server'|null, root: boolean, dispatched: boolean, script: boolean, presents: boolean,
+ *   start: string|null, flows: LocalFlow[],
+ *   summary: object}[],
+ *   traced: import('./trace').TracedFlow[],
  *   crossStack: import('./join').CrossFlow[],
  *   resolution: import('./trace').Resolution, ports: Map<string, object>, portCalls: object[],
  *   ignoredData: Map<string, string|null>, dataRecords: {name: string, file: string, line: number, fields: string[],
- *   role?: string}[], recognizers: {names: string[], ideas: Object<string, Object<string, string[]>>,
+ *   types?: Object<string, string>, role?: string}[], recognizers: {names: string[], ideas: Object<string, Object<string, string[]>>,
  *   assumed: Object<string, string[]>}}}
  */
 function buildFlows(parts, options = {}) {
@@ -1287,8 +1848,10 @@ function buildFlows(parts, options = {}) {
   const raw = new Map(functions.map((fn) => [fn.key, fn]));
   const named = new Map();
   for (const fn of functions) named.set(`${fn.file}\n${fn.name}`, (named.get(`${fn.file}\n${fn.name}`) || 0) + 1);
+  const handing = new Map();
   const records = functions.map((fn) => {
-    const flows = localFlows(fn, env);
+    const { flows, request, types, gives, sites, handed, found } = localFlows(fn, env);
+    handing.set(fn.key, { request, types, gives, sites, handed, found });
     const entry = entries.get(fn.key);
     const left = fn.ignored ? { reason: fn.ignoreReason } : entry && entry.ignored;
     const label = context.recognized.label(fn);
@@ -1296,13 +1859,47 @@ function buildFlows(parts, options = {}) {
   });
   const declared = live.flatMap((part) => part.declarations);
   const ignoredData = new Map(declared.filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));
-  const dataRecords = [...declared.filter((declaration) => !declaration.ignored && isRecord(declaration.name, context)).map((declaration) => ({ name: declaration.name, file: declaration.file, line: declaration.line, fields: declaration.fields.map((field) => field.name) })), ...context.recognized.records];
+  const dataRecords = [...declared.filter((declaration) => !declaration.ignored && isRecord(declaration.name, context)).map((declaration) => ({ name: declaration.name, file: declaration.file, line: declaration.line, fields: declaration.fields.map((field) => field.name), types: Object.fromEntries(declaration.fields.filter((field) => field.type).map((field) => [field.name, field.type])) })), ...context.recognized.records];
   const linkOf = (record, end) => {
     if (end.site) return context.links.at(record.file, end.site);
     return end.tag ? context.links.path(end.tag.split('.'), raw.get(record.key), record.file) : null;
   };
+  const callees = calleesOf(functions, records, { links: context.links, owners: env.owners }, linkOf);
+  const sides = sidesOf(records, callees);
+  const called = new Set([...callees.values()].flatMap((set) => [...set]));
+  const byCall = new Map();
+  const byString = new Map();
+  const byValue = new Map();
+  for (const fn of functions) {
+    for (const fact of fn.calls) {
+      byCall.set(fact.call.name, (byCall.get(fact.call.name) || new Set()).add(fn.key));
+      for (const arg of fact.args.filter((item) => item.ref && item.kind !== 'function' && env.functionNames.has(simpleName(item.ref)))) byValue.set(simpleName(arg.ref), (byValue.get(simpleName(arg.ref)) || new Set()).add(fn.key));
+      const named = fact.args.map((arg) => (arg.parts && arg.parts.length === 1 && typeof arg.parts[0].text === 'string' ? arg.parts[0].text.split('/').pop() : null)).filter((text) => text && /^[A-Za-z_]\w*$/.test(text));
+      for (const name of named) byString.set(name, (byString.get(name) || new Set()).add(fn.key));
+    }
+  }
+  const loaded = loadedFiles(live, context);
+  const reached = (by, record) => [...(by.get(simpleName(record.name)) || [])].some((key) => key !== record.key);
+  const rootOf = (record, index) => {
+    const top = !called.has(record.key) && !reached(byCall, record) && !(plain(functions[index]) && !reached(byValue, record)) && loaded.has(record.file);
+    return { root: top && !reached(byString, record), dispatched: top && reached(byString, record) };
+  };
+  const plain = (fn) => !fn.attachments.length && Boolean((context.bindings.get(fn.file) || new Map()).get(fn.name)) && !context.bindings.get(fn.file).get(fn.name).module;
+  const byPlace = new Map(records.map((record) => [`${record.file}\n${record.name}`, record]));
+  const parentOf = (record) => (record.name.includes(' > ') ? byPlace.get(`${record.file}\n${record.name.slice(0, record.name.lastIndexOf(' > '))}`) || null : null);
+  const presents = (record) => record.flows.some((flow) => flow.sink.kind === 'ui') || Boolean(parentOf(record) && presents(parentOf(record)));
+  records.forEach((record, index) => Object.assign(record, { side: sides.get(record.key) || null, ...rootOf(record, index), script: !loaded.has(record.file), presents: presents(record) }));
   const followed = traceFlows(records, linkOf);
   const { crossStack, traced } = joinStacks({ records, traced: followed.flows, portCalls: calls, parts: live, context, raw });
+  const known = outsideParams(records, handing, context, raw);
+  const starts = startsOf(records, callees, known.incoming);
+  records.forEach((record) => Object.assign(record, { start: starts.get(record.key) }));
+  const byKey = new Map(records.map((record) => [record.key, record]));
+  const returned = returnedRecords(traced);
+  for (const flow of traced) {
+    const from = keyFrom(flow, handing, known, byKey, returned);
+    if (from) flow.keyFrom = from;
+  }
   const { resolution } = followed;
   const { names, ideas, assumed } = context.recognized;
   return { functions: records, traced, crossStack, resolution, ports, portCalls: calls, ignoredData, dataRecords, recognizers: { names, ideas, assumed } };

@@ -1,7 +1,7 @@
 const path = require('path');
 const ts = require('typescript');
 const { KNOWN, GLOBAL_OBJECTS } = require('./javascript-known');
-const { pathOf, mergeParts, joinParts, callFact, testKind, valueRanges } = require('./treesitter');
+const { pathOf, mergeParts, joinParts, callFact, testKind, nullNames, valueRanges } = require('./treesitter');
 const { TRANSACTION_CALL } = require('../core');
 
 const SCRIPT_KINDS = {
@@ -42,6 +42,9 @@ const VOCAB = {
     'test', 'exec', 'match', 'flat', 'fill', 'at', 'apply', 'call', 'bind', 'toFixed', 'toISOString', 'getTime', 'text', 'append',
   ]),
   bareFields: false,
+  errorValues: false,
+  textMethods: new Set(['startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf', 'replace', 'replaceAll', 'split', 'match', 'matchAll', 'search', 'concat', 'padStart', 'padEnd', 'localeCompare', 'test']),
+  memoryTypes: new Set(['Array', 'Map', 'Set', 'WeakMap', 'WeakSet', 'ReadonlyArray', 'ReadonlyMap', 'ReadonlySet', 'Record']),
   continuations: new Set(['then']),
 };
 const TESTS = { type: /\btypeof\b|\binstanceof\b|\bArray\.isArray\s*\(/, null: /[!=]==?\s*(null|undefined)\b|\b(null|undefined)\s*[!=]==?/, joins: ['||', '&&'] };
@@ -390,7 +393,7 @@ function declaredConstants(node) {
 
 /**
  * Every named interface, object type alias and class in a file, with its bases, decorators, fields, methods and the
- * string values it keeps.
+ * string values it keeps; an interface or a type alias is marked typeOnly, since it is no value when the code runs.
  * @param {ts.SourceFile} root
  * @returns {import('../core').Declaration[]}
  */
@@ -400,7 +403,7 @@ function declarations(root) {
     const fields = node.name ? declaredFields(node) : null;
     if (fields) {
       const bases = (node.heritageClauses || []).flatMap((clause) => clause.types.map((type) => type.getText()));
-      found.push({ name: node.name.text, fields, bases, marks: decoratorsOf(node), methods: declaredMethods(node), constants: declaredConstants(node), start: node.getStart() });
+      found.push({ name: node.name.text, fields, bases, marks: decoratorsOf(node), methods: declaredMethods(node), constants: declaredConstants(node), start: node.getStart(), ...(ts.isClassDeclaration(node) ? {} : { typeOnly: true }) });
     }
     ts.forEachChild(node, visit);
   };
@@ -536,6 +539,10 @@ function bindings(root, file) {
 /**
  * The file a module specifier points at, or null for a package. A specifier that starts with an alias, like @/lib/db,
  * is read from src/ at the repo root, or, when no file is there, from the one src/ folder deeper down that holds it.
+ * A specifier that starts with any other path alias the project's compiler settings may name, like ~/hooks/x or
+ * @server/models/user, is read as the folder its alias names, like server/models/user, or else, for ~ or a path of two
+ * or more parts after the alias, as the one file of the codebase whose path ends with that path, like app/hooks/x; a
+ * package name, like @scope/package, names no file and stays a package.
  * @param {string} fromFile repo-relative path of the importing file
  * @param {string} spec
  * @param {Set<string>} files
@@ -543,14 +550,20 @@ function bindings(root, file) {
  */
 function resolveModule(fromFile, spec, files) {
   const alias = ALIASES.find(([prefix]) => spec.startsWith(prefix));
-  let base;
-  if (spec.startsWith('.')) base = path.posix.join(path.posix.dirname(fromFile), spec);
-  else if (alias) base = alias[1] + spec.slice(alias[0].length);
-  else return null;
-  const found = MODULE_SUFFIXES.map((suffix) => base + suffix).find((candidate) => files.has(candidate));
-  if (found || !alias) return found || null;
-  const nested = [...files].filter((file) => MODULE_SUFFIXES.some((suffix) => file.endsWith(`/${base}${suffix}`)));
-  return nested.length === 1 ? nested[0] : null;
+  const named = /^(~|@[\w.-]+)\/(.+)$/.exec(spec);
+  const exact = (base) => MODULE_SUFFIXES.map((suffix) => base + suffix).find((candidate) => files.has(candidate));
+  const nested = (base) => {
+    const list = [...files].filter((file) => MODULE_SUFFIXES.some((suffix) => file.endsWith(`/${base}${suffix}`)));
+    return list.length === 1 ? list[0] : null;
+  };
+  if (spec.startsWith('.')) return exact(path.posix.join(path.posix.dirname(fromFile), spec)) || null;
+  if (alias) {
+    const base = alias[1] + spec.slice(alias[0].length);
+    const found = exact(base) || nested(base);
+    if (found) return found;
+  }
+  if (!named) return null;
+  return exact(`${named[1].replace(/^[~@]/, '')}/${named[2]}`) || (named[1] === '~' || named[2].includes('/') ? nested(named[2]) : null);
 }
 
 /**
@@ -966,13 +979,35 @@ function paramTest(test) {
 }
 
 /**
- * The code a transaction call runs inside: the function it is given, or the rest of the block when its result is
- * kept in a variable.
+ * The function a name stands for where a call is written: the nearest function declared by that name, or the function
+ * a variable of that name is bound to, in a block or file around the call.
+ * @param {ts.Node} at
+ * @param {string} name
+ * @returns {ts.Node|null}
+ */
+function localFunction(at, name) {
+  for (let holder = at.parent; holder; holder = holder.parent) {
+    if (!ts.isBlock(holder) && !ts.isSourceFile(holder)) continue;
+    for (const statement of holder.statements) {
+      if (ts.isFunctionDeclaration(statement) && statement.name && statement.name.text === name) return statement;
+      if (!ts.isVariableStatement(statement)) continue;
+      const found = statement.declarationList.declarations.find((item) => ts.isIdentifier(item.name) && item.name.text === name && item.initializer);
+      const value = found ? unwrap(found.initializer) : null;
+      if (value && (ts.isArrowFunction(value) || ts.isFunctionExpression(value))) return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * The code a transaction call runs inside: the function it is given, written in place or by the name of one declared
+ * around the call, or the rest of the block when its result is kept in a variable.
  * @param {ts.CallExpression} call
  * @returns {{start: number, end: number}|null}
  */
 function transactionScope(call) {
-  const body = call.arguments.map(unwrap).find((arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
+  const args = call.arguments.map(unwrap);
+  const body = args.find((arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) || args.filter(ts.isIdentifier).map((arg) => localFunction(call, arg.text)).find(Boolean);
   if (body) return { start: body.pos, end: body.end };
   let { parent } = outerOf(call);
   while (parent && ts.isAwaitExpression(parent)) parent = outerOf(parent).parent;
@@ -1090,7 +1125,8 @@ function isReturned(node) {
 /**
  * The guards, error handlers, transaction scopes, returns, sites, parameters and decorators of a function. A returned
  * choice, like `return user ? res.json(user) : res.status(404).end()`, is a guard when only one branch reads what its
- * test reads: the other branch is the way out.
+ * test reads: the other branch is the way out. Any other choice, like `user ? user.name : ''`, is a guard whose branches
+ * go on.
  * @param {ts.Node} fn
  * @returns {import('../core').FlowFacts}
  */
@@ -1120,7 +1156,7 @@ function flowFacts(fn) {
   const guard = (node, test, exits, runsWhen) => {
     const subject = paramTest(test);
     const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
-    facts.guards.push({ pos: node.pos, end: node.end, test: [test.pos, test.end], kind: testKind(test.getText(), TESTS), tests: names(test), values: valueRanges(test.getFullText(), test.pos), binds: false, exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: index === -1 ? null : subject.truthy === runsWhen, node });
+    facts.guards.push({ pos: node.pos, end: node.end, test: [test.pos, test.end], kind: testKind(test.getText(), TESTS), nulls: nullNames(test.getText(), TESTS), tests: names(test), values: valueRanges(test.getFullText(), test.pos), binds: false, exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: index === -1 ? null : subject.truthy === runsWhen, node });
   };
   if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, end: fn.body.end, node: fn.body });
   const visit = (node, own) => {
@@ -1134,6 +1170,8 @@ function flowFacts(fn) {
       const tested = new Set(names(node.condition));
       const [whenTrue, whenFalse] = [node.whenTrue, node.whenFalse].map((branch) => names(branch).some((name) => tested.has(name)));
       if (whenTrue !== whenFalse) guard(node, node.condition, 'return', !whenTrue);
+    } else if (ts.isConditionalExpression(node)) {
+      guard(node, node.condition, null, true);
     } else if (ts.isTryStatement(node)) {
       const clause = node.catchClause;
       const declared = clause && clause.variableDeclaration && clause.variableDeclaration.type;
@@ -1314,7 +1352,7 @@ module.exports = {
   name: 'JavaScript/TypeScript',
   pattern: /\.(m|c)?[jt]sx?$/,
   skipped: /(^|\/)(node_modules|dist|build|coverage|\.next|out|vendor|bin|obj)\/|(^|\/)wwwroot\/(lib|libs|plugins|vendor|assets)\/|\.d\.[cm]?ts$|\.(min|bundle|slim)\.js$|(-vsdoc|\.intellisense)\.js$|[-.]\d+\.\d+(\.\d+)?\.js$/,
-  tests: /(^|\/)(__tests__|__mocks__|tests?|testing|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/,
+  tests: /(^|\/)(__tests__|__mocks__|tests?|e2e)\/|(^|\/)src\/testing\/|^testing\/|\.(test|spec)\.[cm]?[jt]sx?$/,
   parse: (file, text) => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, SCRIPT_KINDS[path.extname(file)] || ts.ScriptKind.JS),
   all,
   tree: all,

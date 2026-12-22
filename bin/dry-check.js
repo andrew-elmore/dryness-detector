@@ -8,6 +8,7 @@ const { buildFlows } = require('../src/flow/flows');
 const { OPS } = require('../src/flow/taxonomy');
 const { commonSteps } = require('../src/sequence');
 const { analyzeConsistency, diffFindings, RULES } = require('../src/consistency');
+const { groupWhere } = require('../src/flow/compare');
 const { NAMES: RECOGNIZERS } = require('../src/flow/recognizers');
 
 const MIN_GROWTH = 1;
@@ -903,7 +904,7 @@ function groupLines(groups) {
   const out = [`Groups: ${groups.length}, ${judged} judged. A group is judged when it has enough flows from enough functions and files; its usual way is what most of its flows do.`];
   for (const group of groups) {
     const { usual } = group;
-    out.push('', `${group.key}${group.language ? ` (${group.language})` : ''}: ${group.size} flows, ${group.functions} functions, ${group.files} files${group.judged ? '' : ', not judged'}`);
+    out.push('', `${group.key}${groupWhere(group) ? ` (${groupWhere(group)})` : ''}: ${group.size} flows, ${group.functions} functions, ${group.files} files${group.judged ? '' : ', not judged'}`);
     out.push(`   operations: ${Object.entries(group.counts).map(([op, count]) => `${op} ${count}`).join(', ') || '(none)'}`);
     out.push(`   usual way: ${usual.sequence.join(' > ') || usual.ops.join(', ') || '(nothing)'}`);
     const by = Object.entries(usual.by).filter(([, name]) => name).map(([op, name]) => `${op} by ${name}`);

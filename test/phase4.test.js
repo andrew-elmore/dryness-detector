@@ -130,7 +130,7 @@ module.exports = {
     assert.strictEqual(csharp.resolveModule('A.cs', 'Api.Data', new Set(['Api/Data.cs'])), null, 'C# reaches types through namespaces, not files');
   },
 
-  async 'module facts give javascript imports and exports, csharp namespaces and usings, and rust mods'() {
+  async 'module facts give javascript imports and exports, csharp namespaces and usings, rust mods and python imports inside functions'() {
     const js = await moduleFacts(javascript, 'm.js', "import a, { b as c } from './x';\nimport * as ns from './y';\nconst d = require('./z');\nconst { e } = require('./w');\nexport * from './v';\nexport { f as g } from './u';\nexport function h() {}\nexport const api = { list() {}, get: (id) => id, h };\nmodule.exports.k = function () {};\nmodule.exports = { h, m: () => 1 };\n");
     assert.deepStrictEqual(js.imports.map((item) => `${item.name}<${item.module}#${item.member}${item.commonjs ? ' cjs' : ''}`), ['a<./x#default', 'c<./x#b', 'ns<./y#*', 'd<./z#* cjs', 'e<./w#e cjs']);
     assert.deepStrictEqual(js.stars, ['./v']);
@@ -140,7 +140,7 @@ module.exports = {
     const cs = await moduleFacts(csharp, 'N.cs', 'using System;\nusing static Api.Validation.Validators;\nusing Db = Dapper.SqlMapper;\nnamespace Api { namespace Data { class X {} } }\n');
     assert.deepStrictEqual(cs, { namespaces: ['Api', 'Api.Data'], usings: ['System'], statics: ['Api.Validation.Validators'] });
     assert.deepStrictEqual(await moduleFacts(rust, 'src/main.rs', 'mod handlers;\npub mod repo;\nmod inline {\n    fn f() {}\n}\n#[cfg(test)]\nmod tests {}\nfn main() {}\n'), { mods: ['handlers', 'repo', 'inline'] });
-    assert.strictEqual(await moduleFacts(python, 'm.py', 'import os\n'), null, 'Python files reach each other through their bindings alone');
+    assert.deepStrictEqual(await moduleFacts(python, 'app/m.py', 'import os\n\ndef run():\n    from .jobs.scheduled import daily as d\n    import app.sig.flows\n    d()\n'), { imports: [{ name: 'd', module: 'app.jobs.scheduled', member: 'daily' }, { name: 'app.sig.flows', module: 'app.sig.flows', member: null }] }, 'Python names only the imports written inside functions; the top-level ones are bindings');
   },
 
   async 'javascript module resolution lives in javascript.js'() {
@@ -222,7 +222,7 @@ module.exports = {
     const fixture = await fixtureFlows('rs');
     holdsAll(fixture.traced.map(tracedText), [
       'external.body rs/src/handlers/orders.rs:31 -> VALIDATE > CONVERT > PROPAGATE > TRANSACTION > PROPAGATE -> store.write.create rs/src/repo.rs:22 via create_order > insert_order',
-      'store.read rs/src/repo.rs:14 -> CRASH > NULL_GUARD > MAP -> response rs/src/handlers/orders.rs:28 via find_order > get_order > <OrderView as From>::from > get_order',
+      'store.read rs/src/repo.rs:14 -> PROPAGATE > CRASH > NULL_GUARD > MAP -> response rs/src/handlers/orders.rs:28 via find_order > get_order > <OrderView as From>::from > get_order',
     ], 'rs fixture');
     const result = await sourceFlows([
       { file: 'shop/src/main.rs', text: 'mod handlers;\nmod repo;\nmod models;\n\nuse axum::{routing::post, Router};\n\nfn app() -> Router {\n    Router::new().route("/orders", post(handlers::orders::create_order))\n}\n' },

@@ -152,7 +152,14 @@ A flow is one value followed from where it enters, through what is done to it, t
 | Where it leaves (sink) | a store write (`store.write.create`, `.update`, `.delete`), an outgoing call (`net.out`), a response from an entry function, markup (`ui`), held state, a log, an error, a cache, file or queue write, or a return to the caller |
 
 Operations come from structure first and names last. A guard whose test reads the value and whose branch throws,
-raises or returns an error is a validation (a null test is a `NULL_GUARD`). A field read put into an object, dict,
+raises or returns an error is a validation (a null test is a `NULL_GUARD`). A guard whose branch goes on, like
+`if plugin:` with the code that uses `plugin` inside it, or a choice like `service.name if service else None`,
+guards the uses written inside it. A test of several parts guards each name one part checks for presence
+(`user and user.verify_password(p)` is a null guard of `user`), a check of a field the value was just put in guards
+the value (`box.order = order` then `if box.order:`), and a call named like a null guard, such as
+`Guard.Against.Null(order)`, is one, as a guess. A transaction call handed a function, written in place or declared by
+the name it is handed (`sequelize.transaction(run)`, `conn.transaction(run)`), runs that function in the
+transaction. A Rust `match` on a name a `let` binds from a call handles what that call gives back. A field read put into an object, dict,
 struct or initializer of another shape is a `MAP`. `filter`/`Where`/comprehension `if`/`.filter()`, `sort`/`OrderBy`,
 `slice`/`Skip`/`Take`/`LIMIT` and the like come from tables each language already has. A step only a name suggests,
 like a call named `validateOrder`, is marked as a guess and never makes a finding that counts.
@@ -180,7 +187,7 @@ and whether it is one record or many, comes from how the data and the result are
 ### Following data across functions and files
 
 Calls are linked to the function they reach through imports and modules (JavaScript and TypeScript modules with `@/`
-and `~/` aliases, Python imports, C# fields and constructor parameters typed by an interface with one implementer,
+and `~/` aliases or a project alias like `@server/` that names a folder or ends a unique path, Python imports, C# fields and constructor parameters typed by an interface with one implementer,
 `using` directives, Rust `use` and `mod`), through the type a value evidently has, and, when nothing else tells, by
 name and number of arguments (a weak link). Each function's effect on its parameters and its returned value is worked
 out once and composed, up to 8 functions deep. A flow that passes a call whose function cannot be told is unresolved:
@@ -189,17 +196,54 @@ never makes a finding that counts.
 
 ### Groups and the usual way
 
-Flows with the same source kind, sink kind and number of records form a group, per language. A group is judged when it
-has at least `minGroup` (6) resolved flows from at least `minFunctions` (3) functions in at least `minFiles` (2)
-files. An operation that at least `usualShare` (80%) of the group's flows do is part of the usual way; an order of two
-usual operations that at least `orderShare` (90%) of the flows doing both follow is the usual order; an error policy
-at most `rareShare` (10%) of the flows use is rare. A flow differs only when at most the larger of 2 and 20% of its
-group differ. When two ways each take between 20% and 80% of a group, the group has no usual way: it is listed once as
-a split, and no flow is flagged.
+Flows with the same source kind, sink kind and number of records form a group, per language and per side: client code
+and server code are never compared with each other. The side is told from evidence, not framework names: a function a
+route binds, or one that reads the command line, runs on the server; one that puts data into markup or keeps it in a
+holder that comes with a setter, like `useState`, runs in the client; every function they call runs on the same side,
+and a function reached from both sides belongs to neither. Flows that end only in an error or a log, or that start or
+end at a port no call shows the kind of (known only because its calls are awaited), are not grouped, and neither are
+flows of a script a tool runs: a function in a file nothing in the codebase loads, like a migration, that is neither an
+entry nor puts data into markup. A file counts as loaded when another file imports it, also inside a function (a
+command that imports its jobs when it runs) or through an import of all names (`from .v1 import *`), and when it
+offers code to files the check does not read, like a package entry point or a component of another format: it exports
+a name, or declares a class that extends a class another file of the codebase declares, like a plugin.
+
+A group is judged when it has at least `minGroup` (6) resolved flows from at least `minFunctions` (3) functions in at
+least `minFiles` (2) files. An operation that at least `usualShare` (80%) of the group's flows do is part of the usual
+way; an order of two usual operations that at least `orderShare` (90%) of the flows doing both follow is the usual
+order; an error policy at most `rareShare` (10%) of the flows use, or used by one flow alone, is rare. A flow differs
+only when at most the larger of 2 and 20% of its group differ. When two ways each take between 20% and 80% of a group,
+the group has no usual way: it is listed once as a split, and no flow is flagged.
+
+A step is asked of a flow only when it is what the step is for: validation of data from outside the process (a request
+or what an HTTP call gives back); projection of data that leaves the process (a response or a port write; a count or
+a sum counts as projection; a row read and then deleted or updated through the same port does not leave); a null guard on a read known to give one record, when the flow uses the record itself
+(it reads a field or calls a method of it with no guard before, or hands it on as it is), not when it only puts it
+into a field of another value or into a new record, where a missing one stays a missing value, and only when the key
+it reads by can come from outside the process: a request value, or a parameter of a function no call of the codebase
+reaches, like a handler a framework calls, followed up through the callers, or from a value the code holds that is not
+the record read. A read finds a record the code already knows, and is not asked for a null guard, only when its key is
+that same record: the id of a record a caller holds of the same type (`refresh(session, order.id)` where `order` came
+from a read of orders, from a function declared to return an `Order`, or is a parameter typed `Order`), a key a caller
+already read the same record by with the same function, or a key an earlier call was handed whose result a guard
+around the read tests (`if inactivate(email, incident): get_participant(incident.id, email)`). A field of a held value
+used to look up another table is no such key: `get_by_email_and_project(creator.email, project.id)` can find no
+individual even though `creator` and `project` are known. Nor is a null guard asked of a read made inside a `try` whose
+handler handles the failure. A function handed by name to a call with the arguments it runs with, like
+`add_task(update_flow, incident_id=incident.id)`, is called with them and runs as a background task; one handed with no
+other arguments, like `app.command("/update")(handle_update)`, is registered and is where work starts; paging of a many-record
+read; and error handling in JavaScript, TypeScript, Python and C#, where a failure goes up by itself (in Rust the
+compiler makes every caller handle a `Result`). Filtering is compared among the flows of a group that carry the same
+data. A null guard, paging or filtering is not asked of a flow that only returns what it read to code out of view,
+and missing error handling only of a flow compared where work starts (an entry, a component, or a function nothing
+calls that the codebase loads, like a scheduled job or a store action), since a function others call hands its
+failures to them; a function reached by its name handed to a call as a string, like a store action another action
+dispatches with `dispatch('tags/fetchTypes')`, has a caller. Each step is usual or not among the flows it is asked
+of, so a flow it is not asked of neither counts for it nor against it.
 
 A step is not missing when it is done out of view: every resolved caller does it before the call, the type or route
-declares it (through a recognizer), the config `assume` covers it for that kind of source, or the flow passes code an
-ignore comment leaves out.
+declares it (through a recognizer), the config `assume` covers it for that kind of source (authorization the startup
+code does for every request covers every entry), or the flow passes code an ignore comment leaves out.
 
 ### The rules
 
@@ -214,10 +258,10 @@ code, `review` findings are listed but never count, `off` turns the rule off. Th
 | `step-order` | gate | two usual steps done in the other order | pages before filtering, where 11 of 12 others filter first |
 | `conditional-step` | gate | a shared function does a usual step only under a flag, and a caller passes the literal that turns it off | `saveOrder(req.body, false)` skips the validation `saveOrder` does when its flag is true |
 | `drifted-copy` | gate | two near-copies handle the same kind of data, and one does a step the other does not | `createCreditNote` never validates, which its 91% near-copy `createInvoice` does |
-| `layer-skip` | review | an entry or component makes the port call itself where most flows of its kind go through another function | a handler runs `session.query(Order)` where 18 of 20 go through `OrderRepository.save` |
-| `edge-handling` | review | calls on one port treat what comes back differently: error policy, awaited or not, null check, field read like `.data`, reshaping, failure recorded | one HTTP client call swallows errors where 9 of 10 on the same client log and rethrow |
-| `same-data-different-route` | review | one table, type or endpoint is read or written by more than one route | `orders` is read through `OrderRepository` in 7 places and with raw SQL in one |
-| `data-owner` | review | read results of one data identity kept in a different owner than usual | 6 screens keep `GET /orders` in the Redux store, one in component state |
+| `layer-skip` | review | an entry, a component or a function nothing calls (a job, a store action) makes the port call itself where most such flows of its kind go through another function; those flows must come from enough functions and files to have a usual way of their own | a handler runs `session.query(Order)` where 18 of 20 go through `OrderRepository.save` |
+| `edge-handling` | review | calls on one port treat what comes back differently: a crash or a swallowed error, no error handling where work starts while the others handle it, awaited or not, null check, field read like `.data` from an HTTP call, reshaping, failure recorded. A null check, reshaping or parsing is judged one read at a time, among the reads of work of the same kind: answering a request, a background task, a handler or job, or the UI | one HTTP client call swallows errors where 9 of 10 on the same client log and rethrow |
+| `same-data-different-route` | review | one table, type or endpoint is read or written by more than one route: through a function of the codebase, or by its own port call on a port, with or without SQL text (which access function, or which key it reads by, is no route of its own) | `orders` is read through `OrderRepository` in 7 places and with raw SQL in one |
+| `data-owner` | review | read results of one data identity kept by the function that reads them in a different owner than usual | 6 screens keep `GET /orders` in the Redux store, one in component state |
 | `shape-drift` | review | the same data leaves with fields no other flow of it sends, or without fields all others send | a user response that adds `passwordHash` |
 | `field-vocabulary` | review | records of one role name the same idea differently | 12 entities use `CreatedAt`, one uses `DateCreated` |
 | `missing-authorization` | review | an entry that writes, or reads one record by id, shows no authorization where its group does | a `DELETE` action with no `[Authorize]` where 23 of 24 write endpoints have it |
@@ -226,7 +270,13 @@ code, `review` findings are listed but never count, `off` turns the rule off. Th
 With the default level, a finding counts only when its flow starts at outside input, a store, an outgoing call, a
 file, a cache, a queue, a process or config (not at a held value or a port whose kind no call shows) and does not end
 only in an error or a log; such flows mix unrelated data. A level you set in the config file applies to every flow, so
-`"rules": { "layer-skip": "gate" }` makes every layer-skip finding count.
+`"rules": { "layer-skip": "gate" }` makes every layer-skip finding count. After four calibration rounds (fixes to
+how flows are read, then the same 13 repos judged again against the code), no rule other than those the plan gates
+was right on 90% or more of 10 or more findings, so every other rule stays review: `edge-handling:NULL_GUARD` (2 of 3
+right in the last round; it gated after round 2 and has been review since round 3), `missing-step:NULL_GUARD` (4 of
+4), `edge-handling:HANDLE` (5 of 5), `missing-step:HANDLE` (2 of 2) and `layer-skip` (1 of 1). Each step left out of
+a read is reported once: a missing null check by `edge-handling` at the function that uses the read, not again by
+`missing-step`; a missing projection by `missing-step` where the data leaves, not again by `edge-handling`.
 
 Every finding names its group, the data and the boundary it enters by (like `POST /api/orders` or table `orders`),
 the flow as the functions it passes through with the steps done in each, how many flows of its group do it the usual
@@ -430,13 +480,14 @@ Anything git ignores, plus generated and third-party code:
 Test files and test-support code are skipped unless `--include-tests` is given or the config file sets
 `includeTests`:
 
-- **JavaScript/TypeScript:** `*.test.*`, `*.spec.*`, and `__tests__/`, `__mocks__/`, `test/`, `tests/`, `testing/`
-  and `e2e/` folders.
+- **JavaScript/TypeScript:** `*.test.*`, `*.spec.*`, and `__tests__/`, `__mocks__/`, `test/`, `tests/` and `e2e/`
+  folders, and a `testing/` folder at the root or right under `src/`.
 - **Python:** `test_*.py`, `*_test.py`, `*_tests.py`, `conftest.py`, and `test/`, `tests/` and `testing/` folders.
 - **C#:** test projects (`*.Tests/`, `*.Test/`, `*.UnitTests/`, `*.IntegrationTests/`, `*.Specs/`), `Tests/` folders
   and files ending in `Tests.cs`, `Test.cs`, `Specs.cs` or `Spec.cs`.
 - **Rust:** items under `#[cfg(test)]` or `#[test]`, files marked `#![cfg(test)]`, `test/`, `tests/`, `benches/` and
-  `testing/` folders, crates and folders whose name has a `_test` or `-testing` part (like `app_test_utils/`),
+  `testing/` folders, crates under `crates/` whose name has a `_test` or `-testing` part (like
+  `crates/app_test_utils/`), folders whose name ends in `_testing` or `-testing`,
   `test.rs`, `tests.rs`, `testing.rs`, `*_test.rs`, and `test_helpers.rs`-style support files.
 
 ## Parsers

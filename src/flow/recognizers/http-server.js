@@ -160,7 +160,8 @@ function setsFallbackPolicy(part, calls) {
  * The steps the startup code of a web framework does for every request, so a flow that leaves them out does them out
  * of view: AUTHORIZE for an ASP.NET AuthorizeFilter, RequireAuthorization() on MapControllers(), or UseAuthorization()
  * with a fallback policy that requires something of the caller, a NestJS
- * useGlobalGuards handed a guard that checks the caller, as checksCaller tells, a FastAPI app given dependencies that
+ * useGlobalGuards handed a guard that checks the caller, as checksCaller tells, a FastAPI app or included router given
+ * dependencies that
  * check the user, an Express or Koa use() on an app or router with no route given a middleware that checks the user
  * and no router of routes, as mountsRoutes tells, or an axum layer() that does; VALIDATE for FluentValidation's automatic validation
  * or a NestJS global ValidationPipe. Each is assumed for every source of outside input.
@@ -184,7 +185,7 @@ function assumed(codebase) {
       if (name === 'useGlobalPipes' && inner.some((item) => simpleName(item.call.name) === 'ValidationPipe')) found.add('VALIDATE');
       if (name === 'use' && fact.call.path.length > 1 && !fact.call.literals.some((item) => item.kind === 'string') && !mountsRoutes(fact) && handsAuth(calls, fact)) found.add('AUTHORIZE');
       if (['layer', 'route_layer'].includes(name) && languageName(part.file) === RUST && handsAuth(calls, fact)) found.add('AUTHORIZE');
-      const dependencies = name === 'FastAPI' ? fact.args.find((arg) => arg.keyword === 'dependencies' && arg.span) : null;
+      const dependencies = ['FastAPI', 'include_router'].includes(name) ? fact.args.find((arg) => arg.keyword === 'dependencies' && arg.span) : null;
       if (dependencies && calls.some((item) => ['Depends', 'Security'].includes(simpleName(item.call.name)) && item.call.pos >= dependencies.span[0] && item.call.end <= dependencies.span[1] && item.args.some((arg) => arg.ref && saysAuth(arg.ref)))) found.add('AUTHORIZE');
     }
   }

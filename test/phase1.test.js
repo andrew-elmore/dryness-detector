@@ -430,7 +430,7 @@ module.exports = {
     const cases = [
       [python, 'h.py', 'def f(a):\n    try:\n        a()\n    except KeyError:\n        pass\n    except Exception as e:\n        raise\n', 'f', [['KeyError', 'empty'], ['Exception', 'rethrow']]],
       [csharp, 'H.cs', 'class A { void F(O a) { try { a.M(); } catch (KeyNotFoundException) { } catch (Exception) { throw; } } }', 'A.F', [['KeyNotFoundException', 'empty'], ['Exception', 'rethrow']]],
-      [rust, 'h.rs', 'fn f(a: A) -> Result<(), E> {\n    match a.m() {\n        Ok(v) => v,\n        Err(E::Missing) => {}\n        Err(e) => return Err(e),\n    }\n    Ok(())\n}\n', 'f', [['Err(E::Missing)', 'empty'], ['Err(e)', 'return']]],
+      [rust, 'h.rs', 'fn f(a: A) -> Result<(), E> {\n    match a.m() {\n        Ok(v) => v,\n        Err(E::Missing) => {}\n        Err(e) => return Err(e),\n    }\n    Ok(())\n}\n', 'f', [['Err(E::Missing)', 'empty'], ['Err(e)', 'rethrow']]],
     ];
     for (const [lang, file, source, name, handlers] of cases) {
       const root = await parsed(lang, file, source);

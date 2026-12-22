@@ -270,19 +270,30 @@ class Identities {
  * The identity keys of a codebase: every declared type, every store and endpoint, and the joins a port call shows
  * when it names one store or endpoint and one record type: a SQL table and the type it is read into, an entity set
  * member and its type, or a URL and the type of its body. A call that names several tables or types, like a join
- * query, joins none of them.
+ * query, joins none of them, and neither does a pair whose type the codebase pairs with other places of the same kind
+ * too, or whose place it pairs with other types too, like a plain type read from several tables, since that type is a
+ * related record or a value, not the data of one place; a record kept in one table and sent through one endpoint joins
+ * both.
  * @param {{declarations: import('../core').Declaration[], portCalls: object[], routes: {path: string}[]}} input
  * @returns {Identities}
  */
 function buildIdentities({ declarations, portCalls, routes }) {
   const identities = new Identities();
   for (const declaration of declarations) identities.add(`type:${declaration.name}`);
+  const partners = new Map();
+  const pairs = [];
+  const pair = (from, to) => partners.set(from, new Set([...(partners.get(from) || []), to]));
   for (const call of portCalls) {
     const places = [...call.tables.map((table) => `store:${table}`), ...(call.endpoint ? [`endpoint:${call.endpoint}`] : [])];
     const types = call.entities.map((name) => `type:${name}`);
     [...places, ...types].forEach((key) => identities.add(key));
-    if (places.length === 1 && types.length === 1) identities.union(types[0], places[0]);
+    if (places.length !== 1 || types.length !== 1) continue;
+    pair(types[0], places[0]);
+    pair(places[0], types[0]);
+    pairs.push([types[0], places[0]]);
   }
+  const alone = (type, kind) => [...partners.get(type)].filter((place) => place.startsWith(kind)).length === 1;
+  for (const [type, place] of pairs) if (alone(type, place.split(':')[0]) && partners.get(place).size === 1) identities.union(type, place);
   for (const route of routes) identities.add(`endpoint:${route.path}`);
   return identities;
 }

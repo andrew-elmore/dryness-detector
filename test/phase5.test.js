@@ -90,22 +90,23 @@ function routeFiles(count, body) {
 }
 
 /**
- * Nine jobs with no entry over three files, each reading a table, mapping the rows and posting them; all but sync4
- * post through the shared sendOrders. With shared, each job gets its rows back from the shared loadOrders instead of
- * reading the store itself.
+ * Nine jobs with no entry over three files, each a method of a job table a scheduler file loads, reading a table,
+ * mapping the rows and posting them; all but sync4 post through the shared sendOrders. With shared, each job gets its
+ * rows back from the shared loadOrders instead of reading the store itself.
  * @param {boolean} shared
  * @returns {{file: string, text: string}[]}
  */
 function jobFiles(shared) {
-  const read = (i) => (shared ? `  const rows = await loadOrders('orders${i}');` : `  const result = await pool.query('SELECT id, total FROM orders${i}');\n  const rows = result.rows;`);
+  const read = (i) => (shared ? `    const rows = await loadOrders('orders${i}');` : `    const result = await pool.query('SELECT id, total FROM orders${i}');\n    const rows = result.rows;`);
   const files = ['a', 'b', 'c'].map((name, k) => ({
     file: `jobs/sync_${name}.js`,
-    text: `const axios = require('axios');\nconst { pool } = require('./db');\nconst { loadOrders } = require('./read');\nconst { sendOrders } = require('./hook');\n\n${[k, k + 3, k + 6].map((i) => `async function sync${i}() {\n${read(i)}\n  const out = rows.map((row) => ({ id: row.id, total: row.total }));\n  ${i === 4 ? "await axios.post('https://hooks.example.com/orders', out);" : 'await sendOrders(out);'}\n}\n`).join('\n')}\nmodule.exports = {};\n`,
+    text: `const axios = require('axios');\nconst { pool } = require('./db');\nconst { loadOrders } = require('./read');\nconst { sendOrders } = require('./hook');\n\nmodule.exports = {\n${[k, k + 3, k + 6].map((i) => `  async sync${i}() {\n${read(i)}\n    const out = rows.map((row) => ({ id: row.id, total: row.total }));\n    ${i === 4 ? "await axios.post('https://hooks.example.com/orders', out);" : 'await sendOrders(out);'}\n  },\n`).join('\n')}};\n`,
   }));
   return [
     { file: 'jobs/db.js', text: "const { Pool } = require('pg');\n\nconst pool = new Pool();\n\nmodule.exports = { pool };\n" },
     { file: 'jobs/read.js', text: "const { pool } = require('./db');\n\nasync function loadOrders(table) {\n  const result = await pool.query(`SELECT id, total FROM ${table}`);\n  return result.rows;\n}\n\nmodule.exports = { loadOrders };\n" },
     { file: 'jobs/hook.js', text: "const axios = require('axios');\n\nasync function sendOrders(rows) {\n  await axios.post('https://hooks.example.com/orders', rows);\n}\n\nmodule.exports = { sendOrders };\n" },
+    { file: 'jobs/schedule.js', text: "const a = require('./sync_a');\nconst b = require('./sync_b');\nconst c = require('./sync_c');\n\nmodule.exports = [a, b, c];\n" },
     ...files,
   ];
 }
@@ -262,7 +263,7 @@ module.exports = {
       : "  if (typeof req.body.total !== 'number') throw new Error('total');\n  await repo.saveOrder(req.body);\n  res.status(201).end();")), repo];
     const result = analyzeConsistency({ flows: await sourceFlows(sources) });
     assert.deepStrictEqual(result.findings.map(findingText), ['gate missing-step VALIDATE (callback to router.post) server/routes/c.js']);
-    assert.deepStrictEqual(result.review.map(findingText), ['review layer-skip port call in place (callback to router.post) server/routes/c.js'], 'layer-skip is for review by default');
+    assert.deepStrictEqual(result.review.map(findingText), ['review layer-skip port call in place (callback to router.post) server/routes/c.js', 'review same-data-different-route by its own port call on server/db.js#pool with SQL text (callback to router.post) server/routes/c.js'], 'layer-skip is for review by default, and the write it makes itself reaches the orders table by another route than the others');
     const skip = result.review.find((finding) => finding.rule === 'layer-skip');
     assert.ok(skip.text.some((line) => line.includes('8 of 9 flows of this kind reach the port through another function, usually saveOrder')), skip.text.join('\n'));
     const gated = analyzeConsistency({ flows: await sourceFlows(sources), options: { rules: { 'layer-skip': 'gate' } } });
@@ -270,7 +271,7 @@ module.exports = {
     const assumed = analyzeConsistency({ flows: await sourceFlows(sources), options: { assume: { VALIDATE: ['external'] } } });
     assert.deepStrictEqual(assumed.findings.map(findingText), [], 'assume covers a step for a source kind');
     const off = analyzeConsistency({ flows: await sourceFlows(sources), options: { rules: { 'layer-skip': 'off', 'missing-step:VALIDATE': 'review' } } });
-    assert.deepStrictEqual([off.findings.length, off.review.map(findingText)], [0, ['review missing-step VALIDATE (callback to router.post) server/routes/c.js']], 'rule levels come from the options');
+    assert.deepStrictEqual([off.findings.length, off.review.filter((finding) => finding.rule !== 'same-data-different-route').map(findingText)], [0, ['review missing-step VALIDATE (callback to router.post) server/routes/c.js']], 'rule levels come from the options');
   },
 
   async 'a flow linked by name only never makes a gated finding'() {
@@ -279,8 +280,8 @@ module.exports = {
       ? '  const svc = repo.make();\n  await svc.keep(req.body);\n  res.status(201).end();'
       : "  if (typeof req.body.total !== 'number') throw new Error('total');\n  await repo.saveOrder(req.body);\n  res.status(201).end();")), repo];
     const result = analyzeConsistency({ flows: await sourceFlows(sources) });
-    assert.deepStrictEqual([result.findings.length, result.review.map(findingText)], [0, ['review missing-step VALIDATE (callback to router.post) server/routes/c.js']]);
-    assert.strictEqual(result.review[0].weak, true);
+    assert.deepStrictEqual([result.findings.length, result.review.map(findingText)], [0, ['review missing-step VALIDATE (callback to router.post) server/routes/c.js']], 'going through Store.keep rather than saveOrder is the same route, through a function of the codebase');
+    assert.ok(result.review.every((finding) => finding.weak), 'the finding is on the flow linked by name only');
   },
 
   async 'split-convention: a group whose flows validate half the time is reported once and no flow is flagged'() {
@@ -309,12 +310,12 @@ module.exports = {
       assert.strictEqual(text.status, 0, text.stderr);
       const listing = text.stdout.slice(text.stdout.indexOf('\nGroups: '));
       assert.ok(/^\nGroups: \d+, \d+ judged\./.test(listing), listing.slice(0, 200));
-      assert.ok(listing.includes('\nnet.in -> return (JavaScript/TypeScript): 6 flows, 6 functions, 2 files\n   operations: NULL_GUARD 6, PARSE 6, VALIDATE 6\n   usual way: NULL_GUARD > VALIDATE > PARSE\n   done by: NULL_GUARD by request, VALIDATE by request, PARSE by request\n   port call in another function: 6 of 6, usually request\n'), listing);
-      assert.ok(listing.includes('\nexternal.body -> store.write.create (JavaScript/TypeScript): 4 flows, 3 functions, 3 files, not judged\n   operations: HANDLE 4, VALIDATE 3, TRANSACTION 2\n'), listing);
+      assert.ok(listing.includes('\nnet.in -> return (JavaScript/TypeScript, client side): 6 flows, 6 functions, 2 files\n   operations: NULL_GUARD 6, PARSE 6, VALIDATE 6\n   usual way: NULL_GUARD > VALIDATE > PARSE\n   done by: NULL_GUARD by request, VALIDATE by request, PARSE by request\n   port call in another function: 3 of 3, usually request\n'), listing);
+      assert.ok(listing.includes('\nexternal.body -> store.write.create (JavaScript/TypeScript, server side): 4 flows, 3 functions, 3 files, not judged\n   operations: HANDLE 4, VALIDATE 3, TRANSACTION 2\n'), listing);
       assert.ok(listing.includes('   no usual way: FILTER (4 do, 4 do not), PAGINATE (2 do, 6 do not), PARSE (6 do, 2 do not)\n'), listing);
       const json = JSON.parse(spawnSync(process.execPath, [CLI, '--flows', '--json'], { cwd: dir, encoding: 'utf8' }).stdout);
       const group = json.groups.find((item) => item.key === 'net.in -> return');
-      assert.deepStrictEqual([group.size, group.judged, group.usual.ops, group.usual.route], [6, true, ['NULL_GUARD', 'VALIDATE', 'PARSE'], { through: 6, flows: 6, by: 'request' }]);
+      assert.deepStrictEqual([group.size, group.judged, group.usual.ops, group.usual.route], [6, true, ['NULL_GUARD', 'VALIDATE', 'PARSE'], { through: 3, flows: 3, by: 'request' }]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

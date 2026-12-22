@@ -242,16 +242,16 @@ function clientFunction(lang, i, form) {
 }
 
 /**
- * Eight client functions of one language over three files, written by clientFunction, with the shared client or pool
- * and the files the language needs.
+ * Eight client functions of one language over three files, written by clientFunction, with the shared client or pool,
+ * the files the language needs and, where a file can go unloaded, one that loads the three, as the rest of an app would.
  * @param {string} lang
  * @param {string} form
  * @returns {{file: string, text: string}[]}
  */
 function clientFiles(lang, form) {
   const bodies = [0, 1, 2].map((k) => [0, 1, 2, 3, 4, 5, 6, 7].filter((i) => i % 3 === k).map((i) => clientFunction(lang, i, form)).join('\n'));
-  if (lang === 'js') return [...bodies.map((body, k) => ({ file: `client/src/api/a${k}.js`, text: `import { http } from './http';\n\n${body}` })), { file: 'client/src/api/http.js', text: "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/api' });\n" }];
-  if (lang === 'py') return [...bodies.map((body, k) => ({ file: `app/api/a${k}.py`, text: `from app.http import client\n\n\n${body}` })), { file: 'app/__init__.py', text: '' }, { file: 'app/api/__init__.py', text: '' }, { file: 'app/http.py', text: 'import httpx\n\nclient = httpx.AsyncClient()\n' }];
+  if (lang === 'js') return [...bodies.map((body, k) => ({ file: `client/src/api/a${k}.js`, text: `import { http } from './http';\n\n${body}` })), { file: 'client/src/api/http.js', text: "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/api' });\n" }, { file: 'client/src/api/index.js', text: "import * as a0 from './a0';\nimport * as a1 from './a1';\nimport * as a2 from './a2';\n\nexport default { a0, a1, a2 };\n" }];
+  if (lang === 'py') return [...bodies.map((body, k) => ({ file: `app/api/a${k}.py`, text: `from app.http import client\n\n\n${body}` })), { file: 'app/__init__.py', text: '' }, { file: 'app/api/__init__.py', text: 'from app.api.a0 import get_0\nfrom app.api.a1 import get_1\nfrom app.api.a2 import get_2\n' }, { file: 'app/http.py', text: 'import httpx\n\nclient = httpx.AsyncClient()\n' }];
   if (lang === 'cs') return bodies.map((body, k) => ({ file: `Api/Client${k}.cs`, text: `using System.Net.Http;\nusing System.Threading.Tasks;\n\npublic class Client${k}\n{\n  private readonly HttpClient _http;\n  public Client${k}(HttpClient http) { _http = http; }\n\n${body}}\n` }));
   return [...bodies.map((body, k) => ({ file: `src/a${k}.rs`, text: `use sqlx::PgPool;\n\nuse crate::models::Thing;\n\n${body}` })), { file: 'src/models.rs', text: 'pub struct Thing {\n    pub id: i64,\n    pub name: String,\n}\n' }, { file: 'src/main.rs', text: 'mod a0;\nmod a1;\nmod a2;\nmod models;\n\nfn main() {}\n' }];
 }
@@ -416,9 +416,10 @@ module.exports = {
     }
   },
 
-  async 'edge-handling: the one function that handles errors from a port differently from the others, for review, in every language'() {
-    const expected = { js: 'review (callback to router.get) HANDLE', py: 'review list_6 PROPAGATE', cs: 'review C0Controller.List6 HANDLE', rs: 'review list_6 CONVERT' };
-    for (const lang of LANGUAGES) {
+  async 'edge-handling: the one entry that shows no error handling on a port where the others handle errors, for review, and none for a Rust entry that hands its failure on with ? where the others also convert it'() {
+    const expected = { js: 'review (callback to router.get) HANDLE', py: 'review list_6 PROPAGATE', cs: 'review C0Controller.List6 HANDLE' };
+    assert.deepStrictEqual(ruleTexts(await check(app('rs', 8, (i) => edgeHandler('rs', i, i === 6))), 'edge-handling'), [], 'rs: any way of handling a failure counts');
+    for (const lang of LANGUAGES.filter((name) => name !== 'rs')) {
       const result = await check(app(lang, 8, (i) => edgeHandler(lang, i, i === 6)));
       const found = ruleTexts(result, 'edge-handling');
       assert.deepStrictEqual(found, [expected[lang]], lang);
@@ -429,9 +430,10 @@ module.exports = {
     }
   },
 
-  async 'edge-handling: the one client function that returns the whole result of the call where the others read a field from it, in every language'() {
-    const expected = { js: 'review get4 unwrap', py: 'review get_4 unwrap', cs: 'review Client1.Get4 unwrap', rs: 'review get_4 unwrap' };
-    for (const lang of LANGUAGES) {
+  async 'edge-handling: the one client function that returns the whole result of an HTTP call where the others read a field from it, and none for a store read, whose result is the record itself'() {
+    const expected = { js: 'review get4 unwrap', py: 'review get_4 unwrap', cs: 'review Client1.Get4 unwrap' };
+    for (const form of UNWRAP_FORMS.rs) assert.deepStrictEqual(ruleTexts(await check(clientFiles('rs', form)), 'edge-handling'), [], `rs ${form}: a field of a record read from the store is no envelope`);
+    for (const lang of LANGUAGES.filter((name) => name !== 'rs')) {
       for (const form of UNWRAP_FORMS[lang]) {
         const result = await check(clientFiles(lang, form));
         assert.deepStrictEqual(ruleTexts(result, 'edge-handling'), [expected[lang]], `${lang} ${form}`);
@@ -450,7 +452,8 @@ module.exports = {
       const edges = [...json.consistency.findings, ...json.consistency.review].filter((finding) => finding.rule === 'edge-handling').map((finding) => `${finding.function} ${[...finding.missing, ...finding.extra].join()}`).sort();
       assert.ok(!edges.includes('request PARSE'), `request parses what comes back in the flows it returns to its callers: ${edges}`);
       assert.ok(!edges.includes('(callback to router.get) await'), `GET /customers awaits listCustomers, which returns the query promise: ${edges}`);
-      assert.deepStrictEqual(edges, ['(callback to router.get) MAP', 'OrderHistory > (callback to useEffect) NULL_GUARD', 'OrderHistory > (callback to useEffect) await']);
+      assert.deepStrictEqual(edges, ['(callback to router.delete) SWALLOW', 'OrderHistory > (callback to useEffect) await'], 'a null guard is asked only of a read known to give one record, the one handler that swallows the failure of its delete is rare in any group, and the customer read sent with no projection is reported once, by missing-step');
+      assert.ok([...json.consistency.findings, ...json.consistency.review].some((finding) => finding.rule === 'missing-step' && finding.missing.includes('MAP') && finding.function === '(callback to router.get)'), 'missing-step reports the unprojected customer read');
     });
   },
 
@@ -554,7 +557,7 @@ module.exports = {
       assert.deepStrictEqual([missingMap.related, missingMap.text[missingMap.text.length - 1]], [{ duplicationGroup: 1 }, 'The usual handling is copied in 2 places (duplication group 1): extract it and call it here.']);
       const text = run(dir, ['--all', ...SMALL_ARGS]).stdout;
       assert.ok(text.includes('\n   consistency: consistent but copied: NULL_GUARD, part of the usual way of store.read -> response, is done by near-copies OrdersController.Get, SuppliersController.Get; extract the shared handling.\n'), text);
-      assert.ok(text.includes('\n   consistency: matches the usual handling of store.read -> response (C#): NULL_GUARD > MAP.\n'), text);
+      assert.ok(text.includes('\n   consistency: matches the usual handling of store.read -> response (C#, server side): NULL_GUARD > MAP.\n'), text);
       const only = JSON.parse(run(dir, ['--all', '--json', '--only', 'duplication']).stdout);
       assert.ok(!('consistency' in only) && !run(dir, ['--all', '--only', 'duplication']).stdout.includes('consistency:'), 'a duplication-only run shows no tags');
     });

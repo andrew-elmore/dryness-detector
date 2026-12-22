@@ -25,6 +25,8 @@ const LOG_ROOTS = new Set(['console', 'log', 'logger', 'logging', 'tracing']);
 const LOG_METHODS = new Set(['log', 'info', 'warn', 'warning', 'error', 'debug', 'trace', 'exception', 'critical', 'fatal']);
 const ERROR_RESULTS = new Set(['Err']);
 const VALIDATE_WORDS = new Set(['validate', 'check', 'ensure', 'assert', 'verify']);
+const GUARD_WORDS = new Set(['validate', 'check', 'ensure', 'assert', 'verify', 'guard', 'against', 'throw', 'require', 'expect']);
+const NULL_WORDS = new Set(['null', 'none', 'nil']);
 const VALIDATE_NAMES = new Set(['safeParse', 'is_valid', 'IsValid', 'ValidateAsync', 'validate']);
 const AUTHORIZE_NAMES = new Set(['hasPermission', 'has_permission', 'HasPermission', 'authorize', 'Authorize', 'AuthorizeAsync']);
 const SITE_OPS = { spread: 'MERGE', slice: 'PAGINATE', propagate: 'PROPAGATE', swallow: 'SWALLOW' };
@@ -58,7 +60,8 @@ function isLog(call) {
 }
 
 /**
- * The operation a name alone says a call does, as a heuristic: VALIDATE for names that start with validate, check,
+ * The operation a name alone says a call does, as a heuristic: NULL_GUARD for a name about null, none or nil in a path
+ * that says it guards, checks or throws, like Guard.Against.Null or assert_not_none; VALIDATE for names that start with validate, check,
  * ensure, assert or verify, like validateOrder or ensure_valid, for safeParse, is_valid or ValidateAsync, or for parse
  * on a receiver named like a schema; AUTHORIZE for authorize, hasPermission and names that start with can, like
  * canEdit.
@@ -68,6 +71,8 @@ function isLog(call) {
 function namedOp(call) {
   const method = call.path[call.path.length - 1];
   const list = words(method);
+  const said = call.path.flatMap(words);
+  if (list.some((word) => NULL_WORDS.has(word)) && said.some((word) => GUARD_WORDS.has(word))) return 'NULL_GUARD';
   if (VALIDATE_NAMES.has(method) || VALIDATE_WORDS.has(list[0])) return 'VALIDATE';
   if (method === 'parse' && call.receiver && words(call.receiver).includes('schema')) return 'VALIDATE';
   if (AUTHORIZE_NAMES.has(method) || (list[0] === 'can' && list.length > 1)) return 'AUTHORIZE';

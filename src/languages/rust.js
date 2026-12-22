@@ -65,6 +65,9 @@ const VOCAB = {
     'entry', 'or_insert', 'starts_with', 'ends_with', 'to_lowercase', 'to_uppercase', 'replace', 'eq', 'cmp', 'fmt',
   ]),
   bareFields: false,
+  errorValues: true,
+  textMethods: new Set(['starts_with', 'ends_with', 'contains', 'replace', 'replacen', 'split', 'strip_prefix', 'strip_suffix', 'trim_start_matches', 'trim_end_matches', 'find', 'rfind', 'matches', 'join', 'push_str']),
+  memoryTypes: new Set(['Vec', 'VecDeque', 'HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'LinkedList', 'BinaryHeap', 'String']),
   continuations: new Set(),
 };
 const TESTS = { type: /(?!)/, null: /\.is_none\s*\(\s*\)|\.is_some\s*\(\s*\)|\bNone\b|\bSome\s*\(/, joins: ['||', '&&'] };
@@ -834,6 +837,24 @@ function exitOf(node) {
 }
 
 /**
+ * What the code that handles an Err does with it: 'rethrow' when it ends by giving back an Err, as the value of the
+ * arm or block or through return, like `Err(e) => { error!(..); return Err(e.into()) }`, since the failure goes on to
+ * the caller; otherwise what catchKind tells.
+ * @param {object|null} handler
+ * @returns {string}
+ */
+function errorArmKind(handler) {
+  let last = handler;
+  while (last && ['block', 'expression_statement', 'return_expression'].includes(last.type)) {
+    const inner = last.namedNodes.filter((child) => !child.type.endsWith('comment'));
+    last = inner[inner.length - 1];
+  }
+  const called = last && last.type === 'call_expression' ? last.get('function') : null;
+  if (called && lastName(called) === 'Err') return 'rethrow';
+  return handler ? catchKind(handler, exitOf) : 'other';
+}
+
+/**
  * The value a function returns by its last expression, when node is that expression.
  * @param {object} node
  * @returns {object|null}
@@ -1025,6 +1046,22 @@ function isCallResult(node) {
 }
 
 /**
+ * The value a match or an if let tests, or, when it tests a name a let statement before it in the same block binds, like
+ * r in `let r = call.await; match r { Err(e) => .. }`, that let's value, so its arms handle what the call gives back.
+ * @param {object} node the match or if expression
+ * @param {object|null} value
+ * @returns {object|null}
+ */
+function testedValue(node, value) {
+  if (!value || value.type !== 'identifier') return value;
+  let statement = node;
+  while (statement.parent && statement.parent.type !== 'block') statement = statement.parent;
+  const block = statement.parent;
+  const bound = block ? block.namedNodes.filter((child) => child.type === 'let_declaration' && child.end <= statement.start && child.get('pattern') && child.get('pattern').text.replace(/^mut\s+/, '') === value.text).pop() : null;
+  return bound && bound.get('value') ? bound.get('value') : value;
+}
+
+/**
  * The guards, Err handlers, transaction scopes, returns, sites, parameters and attributes of a function.
  * @param {object} fn
  * @param {Function} unwrap
@@ -1065,11 +1102,11 @@ function flowFacts(fn, unwrap) {
       if (node.type === 'match_expression') {
         const value = node.get('value');
         const arms = (node.get('body') || { namedNodes: [] }).namedNodes.filter((item) => item.type === 'match_arm' && isErrPattern(item.get('pattern')));
-        return arms.length && value ? tryFact(node, value, arms.map((arm) => ({ type: arm.get('pattern').text, kind: catchKind(arm.get('value'), exitOf) }))) : null;
+        return arms.length && value ? tryFact(node, testedValue(node, value), arms.map((arm) => ({ type: arm.get('pattern').text, kind: errorArmKind(arm.get('value')) }))) : null;
       }
       const condition = node.type === 'if_expression' ? node.get('condition') : null;
       if (!condition || condition.type !== 'let_condition' || !isErrPattern(condition.get('pattern'))) return null;
-      return tryFact(node, condition.get('value'), [{ type: condition.get('pattern').text, kind: catchKind(node.get('consequence'), exitOf) }]);
+      return tryFact(node, testedValue(node, condition.get('value')), [{ type: condition.get('pattern').text, kind: errorArmKind(node.get('consequence')) }]);
     },
     scopeOf: (node) => {
       let value = node.type === 'let_declaration' ? node.get('value') : null;
@@ -1282,7 +1319,7 @@ const rust = adapter({
   name: 'Rust',
   pattern: /\.rs$/,
   skipped: /(^|\/)target\//,
-  tests: /(^|\/)(tests?|benches|testing)\/|(^|\/)[^/]*[_-](tests?|testing)([_-][^/]*)?\/|(^|\/)(tests?|testing)\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
+  tests: /(^|\/)(tests?|benches|testing)\/|(^|\/)crates\/[^/]*[_-](tests?|testing)([_-][^/]*)?\/|(^|\/)[^/]*[_-]testing\/|(^|\/)(tests?|testing)\.rs$|_tests?\.rs$|(^|\/)test_?(helpers?|utils?|support|fixtures?)\.rs$/,
   grammar: 'tree-sitter-rust.wasm',
   known: KNOWN,
   identifiers: LABEL_IDENTIFIERS,

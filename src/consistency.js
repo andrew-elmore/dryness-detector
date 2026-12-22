@@ -1,4 +1,4 @@
-const { compareFlows, flowId, RULES } = require('./flow/compare');
+const { compareFlows, flowId, groupWhere, RULES } = require('./flow/compare');
 const { simpleName } = require('./flow/identity');
 
 const DEFAULTS = {
@@ -107,7 +107,7 @@ function crossLinks(groups, findings, handling) {
         const copied = doers.filter(isMember);
         if (copied.length >= 2 && copied.length * 2 >= doers.length) tag('consistent but copied', usual, `consistent but copied: ${op}, part of the usual way of ${usual.key}, is done by near-copies ${copied.join(', ')}; extract the shared handling.`);
       }
-      if (usual.usual.length && places.every((place) => usual.functions.includes(place) && !usual.flagged.includes(place))) tag('matches the usual handling', usual, `matches the usual handling of ${usual.key}${usual.language ? ` (${usual.language})` : ''}: ${usual.usual.join(' > ')}.`);
+      if (usual.usual.length && places.every((place) => usual.functions.includes(place) && !usual.flagged.includes(place))) tag('matches the usual handling', usual, `matches the usual handling of ${usual.key}${groupWhere(usual) ? ` (${groupWhere(usual)})` : ''}: ${usual.usual.join(' > ')}.`);
     }
   });
   return tags;
@@ -142,18 +142,26 @@ function wayText(way) {
  * @returns {object[]}
  */
 function shiftsOf(baseGroups, branchGroups) {
-  const id = (group) => `${group.language}\n${group.key}`;
-  const before = new Map(baseGroups.map((group) => [id(group), group]));
-  const after = new Map(branchGroups.map((group) => [id(group), group]));
+  const before = new Map(baseGroups.map((group) => [groupOf(group), group]));
+  const after = new Map(branchGroups.map((group) => [groupOf(group), group]));
   const shifts = [];
   for (const key of new Set([...before.keys(), ...after.keys()])) {
     const was = usualWay(before.get(key));
     const now = usualWay(after.get(key));
     if (JSON.stringify(was) === JSON.stringify(now)) continue;
     const group = after.get(key) || before.get(key);
-    shifts.push({ key: ['split-convention', group.language, group.key, 'shifted'].join(' | '), rule: 'split-convention', level: 'review', group: group.key, language: group.language, base: was, branch: now, findings: [] });
+    shifts.push({ key: ['split-convention', groupWhere(group), group.key, 'shifted'].join(' | '), rule: 'split-convention', level: 'review', group: group.key, language: group.language, side: group.side || null, base: was, branch: now, findings: [] });
   }
   return shifts;
+}
+
+/**
+ * What tells one group from another, for a group, a shift or a finding: its language, side and key.
+ * @param {{language: string, side?: string|null, key?: string, group?: string}} item
+ * @returns {string}
+ */
+function groupOf(item) {
+  return `${item.language}\n${item.side || ''}\n${item.group || item.key}`;
 }
 
 /**
@@ -164,7 +172,7 @@ function shiftsOf(baseGroups, branchGroups) {
  */
 function shiftText(shift) {
   return [
-    `${shift.group}${shift.language ? ` (${shift.language})` : ''}: the usual way was ${wayText(shift.base)} and is now ${wayText(shift.branch)}.`,
+    `${shift.group}${groupWhere(shift) ? ` (${groupWhere(shift)})` : ''}: the usual way was ${wayText(shift.base)} and is now ${wayText(shift.branch)}.`,
     ...shift.findings.map((item) => `${item.rule} at ${item.function} (${item.file}:${item.line}) comes only from this shift; that flow is handled as before.`),
   ];
 }
@@ -220,11 +228,11 @@ function diffFindings(base, branch, touched) {
   const known = matched([...all.filter((finding) => !reaches.has(finding)), ...all.filter((finding) => reaches.has(finding))], tally(counted(base)));
   const kept = matched(counted(base), tally([...all, ...branch.suppressed]));
   const shifts = shiftsOf(base.groups, branch.groups);
-  const byGroup = new Map(shifts.map((shift) => [`${shift.language}\n${shift.group}`, shift]));
+  const byGroup = new Map(shifts.map((shift) => [groupOf(shift), shift]));
   const handled = new Set(base.compared.map((flow) => `${flow.key}\n${flow.ops}`));
   const mark = (finding) => {
     if (known.has(finding) || !finding.flow) return { ...finding, new: false };
-    const shift = byGroup.get(`${finding.language}\n${finding.group}`);
+    const shift = byGroup.get(groupOf(finding));
     if (shift && handled.has(`${finding.flowKey}\n${finding.flow.ops.join('>')}`)) {
       shift.findings.push({ rule: finding.rule, key: finding.key, function: finding.function, file: finding.file, line: finding.line });
       return { ...finding, new: false, shifted: true };

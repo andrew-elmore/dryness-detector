@@ -4,7 +4,7 @@ const { tailNames, globMatch } = require('./taxonomy');
 const { languageName } = require('../extract');
 
 const PORT_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'store', context: 'store', session: 'store', store: 'store', client: 'http', api: 'http', cache: 'cache', queue: 'queue' };
-const CALLED_NOUNS = { ...PORT_NOUNS, fetch: 'http', request: 'http', ajax: 'http' };
+const CALLED_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'store', client: 'http', api: 'http', cache: 'cache', queue: 'queue', fetch: 'http', request: 'http', ajax: 'http' };
 const CERTAIN = new Set(['awaited', 'sql', 'url', 'entity', 'stdlib', 'config', 'known']);
 const IN_MEMORY = new Set(['PARSE', 'SERIALIZE']);
 const MAX_IMPORT_HOPS = 8;
@@ -406,7 +406,8 @@ function holdsData(field, vocab, context, seen) {
  * Whether the codebase declares a name as a data record: a type with fields that either has no methods and extends no
  * declared type with methods, or holds data in most of its fields, like an entity with a Close() method whose fields
  * are ids, text and other records. A service, a validator or a database context, whose fields hold collaborators like
- * a client or a database context, is not one, and neither is an enum, whose values are plain values.
+ * a client or a database context, is not one, and neither is an enum, whose values are plain values. A type with no
+ * fields or methods of its own that extends a record, like `class FeedbackCreate(FeedbackBase): pass`, is one.
  * @param {string} name
  * @param {PortContext} context
  * @param {Set<string>} [seen] the names already asked about, so a cycle of field types ends
@@ -415,7 +416,8 @@ function holdsData(field, vocab, context, seen) {
 function isRecord(name, context, seen = new Set()) {
   if (seen.has(name)) return false;
   seen.add(name);
-  if (!(context.declarations.get(name) || []).some((declaration) => declaration.fields.length > 0 && !declaration.enum)) return false;
+  const declared = context.declarations.get(name) || [];
+  if (!declared.some((declaration) => declaration.fields.length > 0 && !declaration.enum)) return declared.some((declaration) => !declaration.fields.length && !declaration.enum && !declaration.methods.length && declaration.bases.some((base) => isRecord(base.split(/[.:]/).pop().replace(/[<[(].*$/, ''), context, seen)));
   return !hasBehavior(name, context) || mostlyData(name, context, seen);
 }
 
@@ -449,22 +451,29 @@ function recordName(text, vocab, context) {
 /**
  * The data record an argument hands a call as a type, like Order in session.query(Order) or sqlx::query_as!(Order,
  * ...). Only a language whose class names are values, or a macro, takes a type as an argument; and an argument whose
- * first name is a local, a parameter or the receiver, like message.Tag, reads a field rather than naming a type.
+ * first name is a local, a parameter or the receiver, like message.Tag, reads a field rather than naming a type, and so
+ * does one whose first name is a value a file of the codebase defines at its top level, like a TypeScript
+ * `const OrderContext = createContext(...)`; a name only a type declares, like a TypeScript interface, is no value, so
+ * a name handed to a call is a record only when a class or another declaration that exists at run time has it.
  * @param {import('../core').ArgumentFact} arg
  * @param {import('../core').CallDescriptor} call
  * @param {object} fn
  * @param {import('../core').TypeVocabulary} vocab
  * @param {PortContext} context
+ * @param {ModuleIndex} modules
  * @returns {string|null}
  */
-function recordArgument(arg, call, fn, vocab, context) {
+function recordArgument(arg, call, fn, vocab, context, modules) {
   if (!arg.ref || !(vocab.classValues || call.macro)) return null;
   const segments = arg.ref.split(/::|\./);
   const head = segments[0];
   const receiver = fn.facts.receiver ? fn.facts.receiver.name : null;
   if (['this', 'self', receiver].includes(head) || defsOf(fn, head).length || fn.params.some((param) => param.name === head)) return null;
+  const found = definitionOf(fn.file, head, null, context, modules);
+  if (found && !found.binding.module && ['at', 'from', 'type', 'parts', 'shape'].some((key) => found.binding[key])) return null;
   const name = segments[segments.length - 1];
-  return isRecord(name, context) ? name : null;
+  const valued = (context.declarations.get(name) || []).some((declaration) => !declaration.typeOnly);
+  return valued && isRecord(name, context) ? name : null;
 }
 
 /**
@@ -774,7 +783,8 @@ function heldRecords(field, vocab, context) {
 
 /**
  * What a chain shows about the I/O it does: awaited, a SQL text and its tables given to any call that does not only
- * build or print text (format! only builds the SQL that the call it is handed to runs), a URL given to any call that
+ * build or print text (format! only builds the SQL that the call it is handed to runs, and a chain that ends in a
+ * method of text, like url.startsWith('https://'), only reads text), a URL given to any call that
  * does not only build or print text, as url when something comes back from the chain and as locator
  * when its result is dropped (the URL is kept as the chain's endpoint either way, and both say HTTP, but only url
  * shows on its own that the root is I/O, since a dropped res.redirect('/login') or navigate('/orders') only points
@@ -797,7 +807,9 @@ function heldRecords(field, vocab, context) {
  * A record named as the type argument of a call in an awaited chain that shows none of this,
  * like Order in client.get(url).send().await?.json::<Vec<Order>>(), is kept among the entities as a hint of the data
  * that comes back, but is no evidence of a store. Also a standard-library port, or, as a heuristic
- * only, a root named like a repository, a client or a requester. A call given a function along with a type
+ * only, a root named like a repository, a client or a requester; a function called by itself counts only when its
+ * name says a repository, a database, a client or a request, not a context, a session or a store, which a function
+ * gives from memory, like useContext() or useStore(). A call given a function along with a type
  * configures that type, like Configure<Options>(o => ...), so the type it names is not data it moves. A SQL text or
  * URL kept in a variable or const before the call, or in a const or class attribute at module or class level, counts
  * as if it were written in the call. So does a SQL text, URL or HTTP method given to the constructor call that made
@@ -829,7 +841,7 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
   const params = fn.params.map((param) => param.name);
   const names = rootNames(root, typed);
   const stdlib = names.find((name) => vocab.stdlibPorts.has(name));
-  const text = names.some((name) => vocab.textCalls.has(name));
+  const text = names.some((name) => vocab.textCalls.has(name)) || vocab.textMethods.has(chain[chain.length - 1].call.name);
   found.waits = [...names, ...qualifiedNames(root), root.type].some((name) => vocab.asyncCalls.has(name));
   if (stdlib) {
     found.kinds.add('stdlib');
@@ -846,7 +858,7 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
     if (fact.call.awaited) found.kinds.add('awaited');
     const configures = fact.args.some((arg) => arg.kind === 'function');
     const args = fact.args.map((arg) => heldString(arg, fact, fn, binders, context, modules));
-    const records = configures ? [] : args.map((arg) => recordArgument(arg, fact.call, fn, vocab, context));
+    const records = configures ? [] : args.map((arg) => recordArgument(arg, fact.call, fn, vocab, context, modules));
     const naming = root.object || args.every((arg, at) => arg.parts || records[at]);
     if (!configures) fact.call.typeArgs.forEach((arg) => typeArgs.push({ arg, handle: naming && index < chain.length - 1 }));
     for (const arg of [...args, ...lent[index]]) {
@@ -1466,7 +1478,8 @@ function knownCall(found, known) {
 
 /**
  * A chain worth looking at as a possible port call: its root, the root's type and the evidence it shows, or null for
- * a chain that does not start on plain names, calls a parameter, calls a declared record, starts by wrapping a value
+ * a chain that does not start on plain names, calls a parameter, calls a declared record, is made on a value of one of
+ * the language's in-memory types, like a Rust HashMap or a C# Dictionary, starts by wrapping a value
  * the way the language does, like Some(x) or Ok(x) in Rust, starts with a qualified call the language's operation
  * table names as parsing or serializing in memory, like JSON.parse or serde_json::from_str, or goes to code in the
  * codebase. A call with a SQL text is a port call whatever it goes to, and so is one linked to code in the codebase
@@ -1505,6 +1518,8 @@ function candidateOf(chain, fn, binders, context, modules) {
   const known = context.recognized ? context.recognized.classifyCall(chain, root, fn) : null;
   if (known && known.skip) return null;
   if (!named && !known && ((root.path.length === 1 && fn.params.some((param) => param.name === root.root)) || context.declarations.has(head))) return null;
+  const written = root.type ? readType(root.type) : null;
+  if (!named && !known && written && vocab.memoryTypes.has(written.name.split(/::|\./).pop())) return null;
   const type = typeName(root.type, vocab);
   const typed = type && type.name;
   const own = member ? `${fn.file}#${root.root}` : binder && `${binder.key}#${root.root}`;
@@ -1656,6 +1671,7 @@ function heldData(own, fn) {
  * @param {object[]} functions the functions of the consistency input
  * @param {PortContext} context
  * @returns {{ports: Map<string, {id: string, class: string, certain: boolean, evidence: string[]}>, calls: PortCall[]}}
+ *   ports are by id, or by id and language, like "Path (Rust)", when ports of that id are in several languages
  */
 function findPorts(functions, context) {
   const owner = innermostOwners(functions);
@@ -1685,7 +1701,8 @@ function findPorts(functions, context) {
     const certain = [...port.evidence].some((kind) => CERTAIN.has(kind));
     if (certain || port.nouns.size) kept.set(key, { id: port.id, class: portClass(port.votes, port.nouns), certain, evidence: [...port.evidence].sort() });
   }
-  const ports = new Map([...kept.values()].map((port) => [port.id, port]));
+  const shared = new Set([...kept.values()].map((port) => port.id).filter((id, index, ids) => ids.indexOf(id) !== index));
+  const ports = new Map([...kept].map(([key, port]) => [shared.has(port.id) ? `${port.id} (${key.split('\n')[0]})` : port.id, port]));
   const calls = [];
   functions.forEach((fn, index) => {
     const own = byFunction[index].filter((candidate) => kept.has(keyOf(candidate)));

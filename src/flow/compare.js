@@ -1,7 +1,7 @@
-const { languageName } = require('../extract');
+const { languageName, languageOf } = require('../extract');
 const { commonSteps } = require('../sequence');
 const { isErrorOp } = require('./taxonomy');
-const { words, saysAuth, stemOf, buildIdentities } = require('./identity');
+const { words, saysAuth, stemOf, buildIdentities, readType } = require('./identity');
 
 const SAME_AS = { TYPE_CHECK: 'VALIDATE' };
 const FAILING = ['CRASH', 'SWALLOW'];
@@ -15,9 +15,9 @@ const SYNONYMS = [['error', 'message', 'detail', 'error_message'], ['items', 'da
 const MIN_SYNONYM_OBJECTS = 8;
 const TIME_WORDS = ['at', 'on', 'date', 'time', 'timestamp', 'utc', 'dt', 'when'];
 const IDEAS = [
-  ['created timestamp', (list) => timestamp(list, ['created', 'creation'])],
-  ['updated timestamp', (list) => timestamp(list, ['updated', 'modified', 'modification'])],
-  ['deleted timestamp', (list) => timestamp(list, ['deleted', 'deletion'])],
+  ['created timestamp', (list, stem) => timestamp(list, ['created', 'creation'], stem)],
+  ['updated timestamp', (list, stem) => timestamp(list, ['updated', 'modified', 'modification'], stem)],
+  ['deleted timestamp', (list, stem) => timestamp(list, ['deleted', 'deletion'], stem)],
   ['loading flag', (list) => list.some((word) => ['loading', 'fetching', 'pending', 'busy', 'saving', 'submitting'].includes(word))],
   ['error', (list) => list.some((word) => ['error', 'errors', 'failure', 'err'].includes(word))],
   ['id', (list, stem) => (list.length === 1 && ['id', 'uuid', 'guid'].includes(list[0])) || (list.length === 2 && list[0] === stem && list[1] === 'id')],
@@ -158,8 +158,17 @@ function isQuietRead(flow) {
 }
 
 /**
- * The facts of one flow the comparison reads: where it is compared, the operations it does under their compared
- * names, each once, in the order it first does them, which of them a name alone says and which the code shows for certain, the function that does each,
+ * The facts of one flow the comparison reads: where it is compared, where that function runs (side) and the kind of
+ * work it runs under (start: request, task, handler or ui, as buildFlows tells), whether that
+ * function is where work starts (starts: an entry a route binds, a function that puts data into markup or is written
+ * inside one, or a root of
+ * the calls in a file the codebase loads, as buildFlows tells), whether it is in the layer work starts in (layer: one
+ * of those, or a function reached only by its name handed to a call, like a store action another dispatches), whether
+ * it is part of a script a tool runs (script: a
+ * function in a file nothing loads that is neither an entry nor puts data into markup, like a migration), the
+ * operations it does under their compared names, each once, in the order it first does them, leaving out a null guard
+ * done after a step that put the value into a field of another value, which checks that value instead, which of them a
+ * name alone says and which the code shows for certain, the function that does each,
  * the operations a caller turns off, where it crosses the process edge and whether that is in the function it is
  * compared at, whether it is left out of the comparison, whether it passes other ignored code, and what is written
  * around the function it is compared at that can say who may call it (marks). A flow is left out,
@@ -173,8 +182,10 @@ function isQuietRead(flow) {
 function itemOf(flow, records, ignoredData) {
   const skipped = skippedOps(flow, records);
   const present = new Set();
+  const nestedAt = flow.via.findIndex((hop) => hop.nested);
   flow.via.forEach((hop, index) => {
-    for (const op of hop.ops) if (!skipped.some((item) => item.hop === index && item.op === canonical(op))) present.add(canonical(op));
+    const container = nestedAt >= 0 && index > nestedAt;
+    for (const op of hop.ops) if (!skipped.some((item) => item.hop === index && item.op === canonical(op)) && !(container && op === 'NULL_GUARD')) present.add(canonical(op));
   });
   const ops = [...new Set(flow.ops.map((item) => canonical(item.op)))].filter((op) => present.has(op));
   const certain = new Set(flow.ops.filter((item) => item.confidence === 'certain').map((item) => canonical(item.op)));
@@ -191,9 +202,15 @@ function itemOf(flow, records, ignoredData) {
   const anchorHop = flow.via[anchor.index];
   const leftAt = [anchorHop, portHop].find(ignored);
   const data = flow.identity.find((key) => ignoredData.has(key));
+  const record = records.get(anchor.key);
   return {
     flow,
     language: languageName(anchor.file),
+    side: record ? record.side || null : null,
+    start: record ? record.start || null : null,
+    starts:Boolean(anchor.entry) || Boolean(record && (record.root || record.presents)),
+    layer: Boolean(anchor.entry) || Boolean(record && (record.root || record.dispatched || record.presents)),
+    script: !anchor.entry && Boolean(record && record.script && !record.presents),
     anchor,
     ops,
     present,
@@ -223,11 +240,13 @@ function kindOf(flow) {
 }
 
 /**
- * Items gathered into groups by a key; items of different languages stay apart unless crossLanguage is set.
+ * Items gathered into groups by a key; items of different languages stay apart unless crossLanguage is set, and items
+ * compared at functions that run on different sides, client and server, always stay apart, as do those whose side
+ * cannot be told.
  * @param {object[]} items
  * @param {(item: object) => string|null} keyOf
  * @param {object} options
- * @returns {{key: string, language: string, items: object[]}[]}
+ * @returns {{key: string, language: string, side: string|null, items: object[]}[]}
  */
 function groupBy(items, keyOf, options) {
   const groups = new Map();
@@ -235,15 +254,36 @@ function groupBy(items, keyOf, options) {
     const key = keyOf(item);
     if (key === null) continue;
     const language = options.crossLanguage ? '' : item.language;
-    const id = `${language}\n${key}`;
-    if (!groups.has(id)) groups.set(id, { key, language, items: [] });
+    const id = groupId(language, item.side, key);
+    if (!groups.has(id)) groups.set(id, { key, language, side: item.side, items: [] });
     groups.get(id).items.push(item);
   }
   return [...groups.values()];
 }
 
 /**
- * Groups with the items left out of the comparison that share each one's key and language, as left; they are judged
+ * What tells one group from another: its language, side and key.
+ * @param {string} language
+ * @param {string|null} side
+ * @param {string} key
+ * @returns {string}
+ */
+function groupId(language, side, key) {
+  return `${language}\n${side || ''}\n${key}`;
+}
+
+/**
+ * Where a group's flows are compared, as a report names it: its language and side, like
+ * "JavaScript/TypeScript, client side".
+ * @param {{language: string, side?: string|null}} group
+ * @returns {string}
+ */
+function groupWhere(group) {
+  return [group.language, group.side ? `${group.side} side` : ''].filter(Boolean).join(', ');
+}
+
+/**
+ * Groups with the items left out of the comparison that share each one's key, language and side, as left; they are judged
  * against a group's usual way but never count in it.
  * @param {{key: string, language: string, items: object[]}[]} groups
  * @param {object[]} left
@@ -252,8 +292,8 @@ function groupBy(items, keyOf, options) {
  * @returns {{key: string, language: string, items: object[], left: object[]}[]}
  */
 function withLeft(groups, left, keyOf, options) {
-  const byId = new Map(groupBy(left, keyOf, options).map((group) => [`${group.language}\n${group.key}`, group.items]));
-  return groups.map((group) => ({ ...group, left: byId.get(`${group.language}\n${group.key}`) || [] }));
+  const byId = new Map(groupBy(left, keyOf, options).map((group) => [groupId(group.language, group.side, group.key), group.items]));
+  return groups.map((group) => ({ ...group, left: byId.get(groupId(group.language, group.side, group.key)) || [] }));
 }
 
 /**
@@ -356,8 +396,8 @@ function placeOf(item) {
 
 /**
  * The statistics and usual way of one group: how many flows do each operation, which operations are usual and in what
- * order, the function most flows use for each usual operation, where flows usually cross the process edge, the most
- * common sequence and its shortest flow, and the dimensions split between two ways.
+ * order, the function most flows use for each usual operation, where flows that start at an entry usually cross the
+ * process edge, the most common sequence and its shortest flow, and the dimensions split between two ways.
  * @param {{key: string, language: string, items: object[]}} group
  * @param {object} options
  * @returns {object}
@@ -378,7 +418,7 @@ function statsOf(group, options) {
   const rank = (op) => (sequence.includes(op) ? sequence.indexOf(op) : sequence.length);
   const usual = [...common].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
   const by = Object.fromEntries(usual.map((op) => [op, mostCommon(items.map((item) => item.by.get(op)))]));
-  const routed = items.filter((item) => item.direct !== null);
+  const routed = items.filter((item) => item.starts && item.direct !== null);
   const indirect = routed.filter((item) => !item.direct);
   const stores = items.filter((item) => item.store);
   const exemplar = items.filter((item) => item.ops.filter((op) => common.has(op)).join('>') === sequence.join('>')).sort((a, b) => a.flow.via.length - b.flow.via.length || a.ops.length - b.ops.length)[0];
@@ -498,14 +538,25 @@ function flowKey(group, item) {
 
 /**
  * Whether a flow starts and ends at kinds of place the code shows for what they are, on the main path of the data:
- * it starts neither at a value the code holds, like a field or a module-level value, nor at a port whose kind no call
- * shows, like one known only because its calls are awaited, and it ends neither at such a port nor only in an error
- * or a log. Flows of those kinds mix unrelated data, so what they differ in is listed for review only.
+ * it neither starts nor ends at a port whose kind no call shows, like one known only because its calls are awaited,
+ * and it does not end only in an error or a log, which is the failure path or a note rather than where the data goes.
+ * Flows of those kinds mix unrelated data, so they are not put into groups of a kind.
+ * @param {object} flow
+ * @returns {boolean}
+ */
+function placed(flow) {
+  return !flow.source.kind.startsWith('port.') && !flow.sink.kind.startsWith('port.') && !QUIET_ENDS.has(flow.sink.kind);
+}
+
+/**
+ * Whether a flow is placed, as placed tells, and does not start at a value the code holds, like a field, a
+ * module-level value or UI state, which can hold data of any origin; what rules find on other flows is listed for
+ * review only.
  * @param {object} flow
  * @returns {boolean}
  */
 function settled(flow) {
-  return !/^(held|port\.)/.test(flow.source.kind) && !flow.sink.kind.startsWith('port.') && !QUIET_ENDS.has(flow.sink.kind);
+  return placed(flow) && !flow.source.kind.startsWith('held');
 }
 
 /**
@@ -515,14 +566,14 @@ function settled(flow) {
  * explanation as sentences. key tells the finding from others across two versions of the code: the rule, the flow's
  * key and the operation, with no line numbers; flowKey is the flow's key alone. A finding gates only when its rule's
  * level is gate, what differs is certain and the flow is linked by more than names; with the default level it must
- * also be a case the rule does not keep for review (reviewOnly) on a settled flow, as settled tells, while a level the
+ * also be on a settled flow, as settled tells, while a level the
  * config file sets for the rule or the rule and operation applies to every flow. Otherwise it is for review.
  * @param {string} rule
  * @param {object} item
  * @param {object} group
  * @param {object} stats
  * @param {{op?: string|null, certain: boolean, missing?: string[], extra?: string[], order?: string[], share: string,
- *   examples: object[], says: string[], reviewOnly?: boolean}} detail
+ *   examples: object[], says: string[]}} detail
  * @param {object} options
  * @returns {object|null} null when the rule is off
  */
@@ -532,11 +583,11 @@ function findingOf(rule, item, group, stats, detail, options) {
   const { flow, anchor } = item;
   const rules = options.rules || {};
   const chosen = Boolean(rules[rule] || (detail.op && rules[`${rule}:${detail.op}`]));
-  const level = configured === 'gate' && detail.certain && !flow.weak && (chosen || (!detail.reviewOnly && settled(flow))) ? 'gate' : 'review';
+  const level = configured === 'gate' && detail.certain && !flow.weak && (chosen || settled(flow)) ? 'gate' : 'review';
   const boundary = anchor.entry ? `${anchor.entry.verb || 'ANY'} ${anchor.entry.path}` : null;
   const end = (point) => ({ kind: point.kind, function: point.function, file: point.file, line: point.line });
   const text = [
-    `${group.key}: ${stats.n} flows compared${group.language ? ` (${group.language})` : ''}.`,
+    `${group.key}: ${stats.n} flows compared${groupWhere(group) ? ` (${groupWhere(group)})` : ''}.`,
     ...(flow.identity.length || boundary ? [`Data: ${[flow.identity[0], boundary].filter(Boolean).join(' at ')}.`] : []),
     `This flow: ${hopsText(flow)}.`,
     ...detail.says,
@@ -551,6 +602,7 @@ function findingOf(rule, item, group, stats, detail, options) {
     confidence: detail.certain ? 'certain' : 'heuristic',
     group: group.key,
     language: group.language,
+    side: group.side || null,
     ...placeOf(item),
     data: { identity: flow.identity[0] || null, boundary },
     flow: { source: end(flow.source), ops: item.ops, sink: end(flow.sink), via: flow.via.map((hop) => ({ key: hop.key, function: hop.function, file: hop.file, line: hop.line, ops: hop.ops })) },
@@ -565,8 +617,9 @@ function findingOf(rule, item, group, stats, detail, options) {
 }
 
 /**
- * Whether a missing step is covered out of view: the config assumes it for the flow's source kind, or the flow passes
- * ignored code, which may do it.
+ * Whether a missing step is covered out of view: the config assumes it for the flow's source kind, or, for
+ * authorization assumed for outside input, the flow is compared at an entry, which every request reaches from outside;
+ * or the flow passes ignored code, which may do it.
  * @param {object} item
  * @param {string} op
  * @param {object} options
@@ -575,7 +628,8 @@ function findingOf(rule, item, group, stats, detail, options) {
 function cleared(item, op, options) {
   const kinds = (options.assume && options.assume[op]) || [];
   const source = item.flow.source.kind;
-  return kinds.some((kind) => source === kind || source.startsWith(`${kind}.`)) || item.passesIgnored;
+  const requested = op === 'AUTHORIZE' && Boolean(item.anchor.entry) && kinds.includes('external');
+  return requested || kinds.some((kind) => source === kind || source.startsWith(`${kind}.`)) || item.passesIgnored;
 }
 
 /**
@@ -588,12 +642,80 @@ function handlesErrors(item) {
 }
 
 /**
- * The missing-step and conditional-step findings of a judged group: for each usual step (validation, a null guard,
- * projection, error handling, a transaction, and paging or filtering of a many-record read), the flows that leave it
- * out, when they are at most the minority cap. An error operation counts as left out only by a flow that does no error
- * handling at all; one that a caller turns off with a literal argument is a conditional step. A usual operation only a
- * name says is review only, and only in a group of heuristicMinGroup flows or more. Left-out flows of the group that
- * leave the step out get the same findings, suppressed.
+ * Whether a flow leaves the process at its sink: a response, or a port call that writes, like a store write or an
+ * outgoing request.
+ * @param {object} flow
+ * @returns {boolean}
+ */
+function leavesProcess(flow) {
+  return flow.sink.kind === 'response' || Boolean(flow.sink.port);
+}
+
+/**
+ * Whether a flow uses the value it started with as itself: it does not put it into a field of another value before it
+ * reads a field or calls a method of it, since a missing record kept in a field, like a related record that may be
+ * none, stays a missing value there rather than breaking the flow.
+ * @param {object} flow
+ * @returns {boolean}
+ */
+function usedItself(flow) {
+  for (const hop of flow.via) {
+    if (hop.reads) return true;
+    if (hop.nested) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether the read a flow starts at is made inside a try whose handler handles the failure, in the function that makes
+ * the port call or in one it hands what it read back to, so a missing or broken value that breaks a later use there
+ * is handled.
+ * @param {object} flow
+ * @returns {boolean}
+ */
+function caught(flow) {
+  return flow.ops.some((op) => op.edge === 'source' && canonical(op.op) === 'HANDLE');
+}
+
+/**
+ * Whether a step is one a flow of a kind can be expected to do, from what the step is for: validation for data that
+ * comes from outside the process, a request or what an HTTP call gives back; projection for data that leaves the
+ * process, since inside it a value is shaped by what each use needs, but not for a record written back to the port it
+ * was read from, like a row read and then deleted or updated, which does not leave; a null guard for a read of a port known to give
+ * one record, which can find nothing, when the flow uses the record itself, as usedItself tells, unless the key it reads
+ * by comes from inside the code (keyFrom, as buildFlows tells), like the id of a record a caller already holds, which
+ * the read finds again, or the read is made inside a try whose handler handles the failure, as caught tells; paging
+ * and filtering for a read of many records; error handling only in a language whose failures go up by themselves, since
+ * where a failure is a value, like a Rust Result, the compiler makes every caller do something with it, so a flow that
+ * shows no error handling there either cannot fail or deals with it in a way read as a guard; a transaction and the
+ * rest for any flow. A null guard, paging or filtering is not expected of a flow that only hands what it read back to
+ * code out of view, since that code can still do it.
+ * @param {string} op
+ * @param {object} flow
+ * @returns {boolean}
+ */
+function expected(op, flow) {
+  const open = flow.sink.kind === 'return';
+  if (HANDLING.includes(op)) return !languageOf(flow.source.file).vocab.errorValues;
+  if (op === 'VALIDATE') return flow.source.kind.startsWith('external') || flow.source.kind === 'net.in';
+  if (op === 'MAP') return leavesProcess(flow) && !(flow.source.port && flow.sink.port === flow.source.port);
+  if (op === 'NULL_GUARD') return Boolean(flow.source.port) && flow.cardinality === 'one' && !open && usedItself(flow) && flow.keyFrom !== 'inside' && !caught(flow);
+  if (LIST_STEPS.has(op)) return flow.cardinality === 'many' && !open;
+  return true;
+}
+
+/**
+ * The missing-step and conditional-step findings of a judged group: for each usual step flows of the group can be
+ * expected to do, as expected tells (validation, a null guard, projection, error handling, a transaction, and paging of
+ * a many-record read), the flows expected to do it that leave it out, when they are at most the minority cap. An aggregate, like a count
+ * or a sum, sends a new value rather than the records, so it counts as projection. An error operation counts
+ * as left out only by a flow that does no error handling at all and is compared where work starts, as itemOf tells,
+ * since a function others call hands a failure it does not handle to them; each step is usual or not among the flows
+ * it is asked of, as askedParts tells; such a flow gets one finding for the first usual error operation, not one for each. A step that a caller turns off with a literal argument is a conditional
+ * step. A usual operation only a name says is review only, and only in a group of heuristicMinGroup
+ * flows or more. Filtering depends on the data more than on the kind of flow, so it is compared among the flows of the
+ * group that carry the same data, as filteringOf tells. Left-out flows of the group that leave the step out get the
+ * same findings, suppressed.
  * @param {object} group
  * @param {object} stats
  * @param {object} options
@@ -601,50 +723,111 @@ function handlesErrors(item) {
  */
 function missingSteps(group, stats, options) {
   const found = [];
-  for (const op of stats.usual) {
-    if (!STEPS.has(op)) continue;
-    const lacks = (item) => !item.present.has(op) && !(isErrorOp(op) && handlesErrors(item)) && (!LIST_STEPS.has(op) || item.flow.cardinality === 'many');
-    const lacking = group.items.filter(lacks);
-    if (lacking.length > minorityCap(stats.n)) continue;
-    const certain = (stats.certainCounts.get(op) || 0) / stats.n >= options.usualShare;
-    if (!certain && stats.n < options.heuristicMinGroup) continue;
-    const doing = group.items.filter((item) => item.present.has(op));
+  const lists = [...askedParts(group, stats, options)];
+  if (group.items.some((item) => expected('FILTER', item.flow))) lists.push(...filteringOf(group, options));
+  const unhandled = new Set();
+  for (const { op, items, left, stats: own, says: what } of lists) {
+    const does = (item) => item.present.has(op) || (op === 'MAP' && item.present.has('AGGREGATE'));
+    const lacks = (item) => !does(item) && expected(op, item.flow) && !(isErrorOp(op) && (handlesErrors(item) || !item.starts));
+    const lacking = items.filter(lacks);
+    if (lacking.length > minorityCap(own.n)) continue;
+    const certain = (own.certainCounts.get(op) || 0) / own.n >= options.usualShare;
+    if (!certain && own.n < options.heuristicMinGroup) continue;
+    const doing = items.filter(does);
     const examples = examplesOf(doing, (item) => item.by.get(op));
-    const share = `${doing.length}/${stats.n}`;
-    for (const item of [...lacking, ...group.left.filter(lacks)]) {
-      if (cleared(item, op, options)) continue;
+    const share = `${doing.length}/${own.n}`;
+    for (const item of [...lacking, ...left.filter(lacks)]) {
+      if (cleared(item, op, options) || (isErrorOp(op) && unhandled.has(item))) continue;
+      if (isErrorOp(op)) unhandled.add(item);
       const turnedOff = item.skipped.find((skip) => skip.op === op);
       if (turnedOff) {
         const at = item.flow.via[turnedOff.hop];
         const caller = item.flow.via[turnedOff.hop - 1];
-        const says = [`${at.function} (${at.file}) does ${op} only under a test of a parameter, and ${caller.function} (${caller.file}:${caller.line}) passes a literal that turns it off.`, `${doing.length} of ${stats.n} flows of this kind do ${op}.`];
+        const says = [`${at.function} (${at.file}) does ${op} only under a test of a parameter, and ${caller.function} (${caller.file}:${caller.line}) passes a literal that turns it off.`, `${doing.length} of ${own.n} ${what} do ${op}.`];
         found.push(findingOf('conditional-step', item, group, stats, { op, certain, missing: [op], share, examples, says }, options));
         continue;
       }
-      const says = [`${doing.length} of ${stats.n} flows of this kind do ${op}; this one does not.`, ...missingText(item.ops, stats.sequence, item.flow.sink.kind).filter((line) => line.op === op).map((line) => line.text)];
-      const reviewOnly = op === 'VALIDATE' && !item.flow.source.kind.startsWith('external');
-      found.push(findingOf('missing-step', item, group, stats, { op, certain, missing: [op], share, examples, says, reviewOnly }, options));
+      const says = [`${doing.length} of ${own.n} ${what} do ${op}; this one does not.`, ...missingText(item.ops, own.sequence, item.flow.sink.kind).filter((line) => line.op === op).map((line) => line.text)];
+      found.push(findingOf('missing-step', item, group, stats, { op, certain, missing: [op], share, examples, says }, options));
     }
   }
   return found;
 }
 
 /**
- * The flows of a group that crash or swallow errors where the group does not: an operation of CRASH or SWALLOW that at
- * most rareShare of the flows do, while at least usualShare of them do neither, within the minority cap. The left-out
- * flows of the group that do the operation are listed with them.
+ * The parts of a group each step other than filtering is compared in: the flows the step is asked of, as expected tells,
+ * and for error handling only those compared where work starts, as itemOf tells, with the left-out flows it is asked
+ * of. A step is usual or not among the flows it is asked of, so flows that are not, like one that only puts a record
+ * into another value or a helper that hands its failures to its callers, neither count for nor against it. A part that
+ * is not the whole group must be large and spread enough to have a usual way, as isJudged tells.
+ * @param {object} group
+ * @param {object} stats the whole group's statistics
+ * @param {object} options
+ * @returns {{op: string, items: object[], left: object[], stats: object, says: string}[]}
+ */
+function askedParts(group, stats, options) {
+  const parts = [];
+  for (const op of [...STEPS].filter((step) => step !== 'FILTER')) {
+    const asked = (item) => expected(op, item.flow) && !(isErrorOp(op) && !item.starts);
+    const items = group.items.filter(asked);
+    const whole = items.length === group.items.length;
+    const part = { ...group, items, left: group.left.filter(asked) };
+    const own = whole ? stats : items.length && isJudged(part, options) ? statsOf(part, options) : null;
+    if (own && own.usual.includes(op)) parts.push({ op, items, left: part.left, stats: own, says: whole ? 'flows of this kind' : `flows of this kind ${isErrorOp(op) ? 'where work starts' : `${op} is asked of`}` });
+  }
+  return parts;
+}
+
+/**
+ * The parts of a group filtering is compared in: for each data identity, the group's flows that carry it, when they
+ * are large and spread enough to have a usual way, as isJudged tells, and filter usually, with the left-out flows that
+ * carry it.
+ * @param {object} group
+ * @param {object} options
+ * @returns {{op: string, items: object[], left: object[], stats: object, says: string}[]}
+ */
+function filteringOf(group, options) {
+  const parts = [];
+  for (const data of new Set(group.items.map((item) => item.data).filter(Boolean))) {
+    const part = { ...group, items: group.items.filter((item) => item.data === data), left: group.left.filter((item) => item.data === data) };
+    if (!isJudged(part, options)) continue;
+    const stats = statsOf(part, options);
+    if (stats.usual.includes('FILTER')) parts.push({ op: 'FILTER', items: part.items, left: part.left, stats, says: `flows of this kind that carry ${data}` });
+  }
+  return parts;
+}
+
+/**
+ * Whether a few of some items are rare among them: at most rareShare of them, and never fewer than one, so a single
+ * flow that differs counts as rare in a group of any judged size.
+ * @param {number} few
+ * @param {number} n
+ * @param {object} options
+ * @returns {boolean}
+ */
+function rare(few, n, options) {
+  return few <= Math.max(1, Math.floor(n * options.rareShare + 1e-9));
+}
+
+/**
+ * The flows of a group that crash or swallow errors where the group does not: an operation of CRASH or SWALLOW that
+ * rarely is done, as rare tells, while at least usualShare of the flows do neither. The left-out flows of the group that
+ * do the operation are listed with them. What a flow does to errors is read by errorsOf, all of its error operations
+ * unless told otherwise.
  * @param {{items: object[], left: object[]}} group
  * @param {object} options
+ * @param {(item: object) => Set<string>} [errorsOf]
  * @returns {{op: string, flows: object[], others: object[]}[]}
  */
-function rareFailures(group, options) {
+function rareFailures(group, options, errorsOf = (item) => item.present) {
   const { items } = group;
   const n = items.length;
-  const calm = items.filter((item) => !FAILING.some((op) => item.present.has(op)));
+  const calm = items.filter((item) => !FAILING.some((op) => errorsOf(item).has(op)));
   if (calm.length / n < options.usualShare) return [];
-  return FAILING.map((op) => ({ op, flows: items.filter((item) => item.present.has(op)), others: calm }))
-    .filter((entry) => entry.flows.length / n <= options.rareShare && entry.flows.length <= minorityCap(n))
-    .map((entry) => ({ ...entry, flows: [...entry.flows, ...group.left.filter((item) => item.present.has(entry.op))] }));
+  return FAILING.map((op) => ({ op, flows: items.filter((item) => errorsOf(item).has(op)), others: calm }))
+    .filter((entry) => rare(entry.flows.length, n, options))
+    .map((entry) => ({ ...entry, flows: [...entry.flows, ...group.left.filter((item) => errorsOf(item).has(entry.op))] }))
+    .filter((entry) => entry.flows.length);
 }
 
 /**
@@ -668,7 +851,7 @@ function extraSteps(group, stats, options) {
   const stores = group.items.filter((item) => item.store);
   const raw = stores.filter((item) => item.sql);
   const typed = stores.filter((item) => !item.sql);
-  if (stores.length && raw.length / stores.length <= options.rareShare && typed.length / stores.length >= options.usualShare && raw.length <= minorityCap(stores.length)) {
+  if (stores.length && rare(raw.length, stores.length, options) && typed.length / stores.length >= options.usualShare) {
     const examples = examplesOf(typed, (item) => item.portFunction);
     for (const item of [...raw, ...group.left.filter((other) => other.store && other.sql)]) {
       const says = [`It reaches the store with SQL text; ${typed.length} of ${stores.length} store flows of this kind reach it without.`];
@@ -704,22 +887,28 @@ function stepOrders(group, stats, options) {
 }
 
 /**
- * The layer-skip findings of a judged group: a flow whose own entry, or the function it is compared at, makes the port
- * call itself while at least usualShare of the group's flows that cross the process edge do it in another function,
- * within the minority cap. A flow linked by name only never makes this finding gate. Left-out flows of the group that
- * make the port call in place get the same findings, suppressed.
+ * The layer-skip findings of a judged group: a flow whose entry makes the port call itself while at least usualShare of
+ * the group's flows that start at an entry and cross the process edge do it in another function, within the minority
+ * cap. Only flows compared in the layer work starts in count, an entry a route binds, a function that puts data into
+ * markup, a root of the calls in a file the codebase loads, like a job or a store action, or a function reached only by
+ * its name handed to a call, like a store action another dispatches,
+ * since a helper the others call, or a script or a migration a tool runs, that calls a port itself is no layer
+ * skipped. Those flows must be large and spread enough to have a usual way of their own, as isJudged tells, so two
+ * jobs that each write in place and through a helper are not judged by each other. A flow linked by name
+ * only never makes this finding gate. Left-out flows of the group that make the port call in place get the same
+ * findings, suppressed.
  * @param {object} group
  * @param {object} stats
  * @param {object} options
  * @returns {object[]}
  */
 function layerSkips(group, stats, options) {
-  const routed = group.items.filter((item) => item.direct !== null);
+  const routed = group.items.filter((item) => item.layer && item.direct !== null);
   const direct = routed.filter((item) => item.direct);
   const through = routed.filter((item) => !item.direct);
-  if (!routed.length || through.length / routed.length < options.usualShare || direct.length > minorityCap(routed.length)) return [];
+  if (!routed.length || !isJudged({ items: routed }, options) || through.length / routed.length < options.usualShare || direct.length > minorityCap(routed.length)) return [];
   const examples = examplesOf(through, (item) => item.portFunction);
-  return [...direct, ...group.left.filter((item) => item.direct)].map((item) => {
+  return [...direct, ...group.left.filter((item) => item.layer && item.direct)].map((item) => {
     const says = [`${item.anchor.function} makes the port call itself; ${through.length} of ${routed.length} flows of this kind reach the port through another function${stats.route.by ? `, usually ${stats.route.by}` : ''}.`];
     return findingOf('layer-skip', item, group, stats, { op: null, certain: item.portCertain, extra: ['port call in place'], share: `${through.length}/${routed.length}`, examples, says }, options);
   });
@@ -755,41 +944,93 @@ function shownBack(flow, mark) {
 }
 
 /**
- * The flows that read from a port and pass through a function, on their way from the port call or back to it as a
- * call's result, other than those that end in an error, which are the failure path and not what comes back being used.
+ * The steps of a flow from the port call it reads at back to the function that takes what comes back: each function
+ * it is handed back to as a call's result, up to the first one that does not hand it back as it is.
+ * @param {object[]} via
+ * @returns {object[]}
+ */
+function takenPath(via) {
+  const end = via.findIndex((hop) => !hop.returns || hop.nested || hop.ops.includes('MAP'));
+  return end < 0 ? via : via.slice(0, end + 1);
+}
+
+/**
+ * The flows that read from a port and pass through a function on their way from the port call or back to it as a
+ * call's result, as takenPath tells, other than those that end in an error, which are the failure path and not what
+ * comes back being used. A function the data is handed to after the one that takes it gets something it did not read.
  * @param {object[]} items
  * @param {string} port
  * @param {string} key the function's key
  * @returns {object[]}
  */
 function readsThrough(items, port, key) {
-  return items.filter((item) => item.flow.source.port === port && item.flow.sink.kind !== 'error' && item.flow.via.some((hop) => hop.key === key));
+  return items.filter((item) => item.flow.source.port === port && item.flow.sink.kind !== 'error' && takenPath(item.flow.via).some((hop) => hop.key === key));
+}
+
+/**
+ * For each edge step a read can be asked to do (a null guard, reshaping, parsing), the reads of a port through a
+ * function one at a time, each with whether it does the step: a read is the port call with the calls it is handed back
+ * through to the function that takes it, as takenPath tells, so two reads of one function are judged apart, and it
+ * does the step when one of its flows does. A step is asked only where it is expected, as expected tells, and parsing
+ * only of what an HTTP request gives back outside a try whose handler handles the failure, as caught tells.
+ * @param {object[]} reads the items that read from the port through the function, as readsThrough gives them
+ * @returns {{op: string, read: string, has: boolean, items: object[]}[]}
+ */
+function readSteps(reads) {
+  const used = reads.filter((item) => !isQuietRead(item.flow));
+  const units = new Map();
+  for (const op of EDGE_OPS) {
+    for (const item of used.filter((each) => expected(op, each.flow) && (op !== 'PARSE' || (each.flow.source.kind === 'net.in' && !caught(each.flow))))) {
+      const read = takenPath(item.flow.via).map((hop) => `${hop.key}:${hop.line}:${hop.site || ''}`).join('>');
+      const id = `${op}\n${read}`;
+      if (!units.has(id)) units.set(id, { op, read, has: false, items: [] });
+      units.get(id).has = units.get(id).has || item.present.has(op);
+      units.get(id).items.push(item);
+    }
+  }
+  return [...units.values()];
 }
 
 /**
  * What the flows of one function on a port do with what comes back from the edge, one field at a time: which error
- * handling they do, unless they crash or swallow errors, which rareFailures compares, and whether a failure is
- * recorded into a holder; and, for the flows that read from the port through the function, whether they check what
- * comes back for null, reshape or parse it, whether the port call is awaited and whether a field is read from what
- * comes back, like .data, in the function that makes the call or in the callers it is handed back to. A flow that
- * only hands what comes back on as a returned value or to a log leaves its errors, the steps done to it and whether
- * it is awaited to code out of view, so it tells only whether a field is read from what comes back, which shapes what
- * it hands on.
+ * handling they do to what crosses the edge, as edgeErrors tells, unless they crash or swallow errors, which
+ * rareFailures compares, and whether a failure is recorded into a holder; and, for the flows that read from the port
+ * through the function, whether the port call is awaited,
+ * unless the flow hands what comes back to code out of view as a returned value or handles the call's failure itself,
+ * like a promise given a catch, and whether a field is read from what
+ * an HTTP request gives back, like .data, in the function that makes the call or in the callers it is handed back to.
+ * A flow that only hands what comes back on as a returned value or to a log leaves its errors and the steps done to it
+ * to code out of view, so it tells only whether a field is read from what comes back, which shapes what it hands on.
+ * The steps done to each read, like a null guard, are judged one read at a time, as readSteps tells.
  * @param {object[]} flows the items of one function on the port
  * @param {object[]} reads the items that read from the port through the function, as readsThrough gives them
  * @returns {Object<string, string>}
  */
 function edgeFields(flows, reads) {
-  const has = (op, list) => list.some((item) => item.present.has(op));
+  const handles = (op, list) => list.some((item) => edgeErrors(item).has(op));
   const handling = flows.filter((item) => !isQuietRead(item.flow));
   const used = reads.filter((item) => !isQuietRead(item.flow));
+  const kept = used.filter((item) => item.flow.sink.kind !== 'return' && !item.flow.ops.some((op) => op.edge === 'source' && isErrorOp(op.op)));
+  const requested = reads.filter((item) => item.flow.source.kind === 'net.in');
   return {
-    ...(!handling.length || FAILING.some((op) => has(op, handling)) ? {} : { 'error handling': HANDLING.filter((op) => has(op, handling)).join(' and ') || 'none' }),
-    ...(used.length ? Object.fromEntries(EDGE_OPS.map((op) => [op, has(op, used) ? 'yes' : 'no'])) : {}),
-    ...(used.length ? { awaited: used.some((item) => shownBack(item.flow, 'awaited')) ? 'yes' : 'no' } : {}),
-    ...(reads.length ? { 'result unwrapped': reads.some((item) => shownBack(item.flow, 'unwrapped')) ? 'yes' : 'no' } : {}),
+    ...(!handling.length || FAILING.some((op) => handles(op, handling)) ? {} : { 'error handling': HANDLING.filter((op) => handles(op, handling)).join(' and ') || 'none' }),
+    ...(kept.length ? { awaited: kept.some((item) => shownBack(item.flow, 'awaited')) ? 'yes' : 'no' } : {}),
+    ...(requested.length ? { 'result unwrapped': requested.some((item) => shownBack(item.flow, 'unwrapped')) ? 'yes' : 'no' } : {}),
     ...(handling.length ? { 'failure recorded': handling.some((item) => item.present.has('HANDLE') && item.flow.sink.kind === 'held') ? 'yes' : 'no' } : {}),
   };
+}
+
+/**
+ * The error operations of a flow that are done to what crosses the process edge at its port: every one on the way to a
+ * port call the flow leaves by, since a failure there goes back along the whole way, and, for a flow that only starts
+ * at a port call, those done to the call it starts at or to a call that hands back what it read, not those done
+ * around a later call the data is handed to, whose failures are that call's own.
+ * @param {object} item
+ * @returns {Set<string>}
+ */
+function edgeErrors(item) {
+  if (item.flow.sink.port) return item.present;
+  return new Set(item.flow.ops.filter((op) => op.edge === 'source' && isErrorOp(op.op)).map((op) => canonical(op.op)));
 }
 
 /**
@@ -804,6 +1045,17 @@ function edgeText(field, value) {
   if (field === 'result unwrapped') return value === 'yes' ? 'a field read from what comes back, like .data' : 'what comes back used whole, with no field read from it';
   if (field === 'failure recorded') return value === 'yes' ? 'a failure recorded into a holder' : 'no failure recorded into a holder';
   return value === 'yes' ? `${field} done on what comes back` : `no ${field} on what comes back`;
+}
+
+/**
+ * The kind of work a function runs under in words, as buildFlows tells it, like "a request" or "a request or a
+ * background task".
+ * @param {string|null} start
+ * @returns {string}
+ */
+function startText(start) {
+  const names = { request: 'a request', task: 'a background task', handler: 'a handler or job', ui: 'the UI' };
+  return start ? start.split('+').map((kind) => names[kind]).join(' or ') : 'nothing known';
 }
 
 /**
@@ -827,37 +1079,68 @@ function edgeDiff(field, usual, value) {
 /**
  * The edge-handling findings of one port's group beyond crashing and swallowing: for each field edgeFields reads, the
  * functions whose value differs from the one at least usualShare of the functions on the port have, within the
- * minority cap: other error handling where the others handle errors, or leaving out a step the others do. A function
- * that handles errors where the others show no handling does more than they do and is not listed. Each field is
- * compared alone, so one difference gives one finding. Left-out functions on the port that differ get the same
- * findings, suppressed.
+ * minority cap: no error handling where the others handle errors, or leaving out a step the others do. Error handling
+ * is compared only among functions where work starts, as itemOf tells, since a function others call hands a failure it
+ * does not handle to them, and any way of handling counts, so handling it differently, more or less, is not listed.
+ * Each field is compared alone, so one difference gives one finding. The steps done to each read, like a null guard,
+ * are compared one read at a time, as readSteps tells, among the reads of functions that run under the same kind of
+ * work (start, as itemOf tells), so reads that answer a request, which must tell a caller what was not found, are not
+ * judged by reads of handlers and background tasks; a function is listed when one of its reads leaves the step out
+ * where at least usualShare of those reads do it, within the minority cap, and the finding is shown on such a read, a
+ * settled one first, as settled tells. Left-out functions on the port that differ get the same findings, suppressed.
  * @param {object} group a port group, with its left-out items
  * @param {object} options
  * @returns {object[]}
  */
 function edgeDifferences(group, options) {
   const port = group.key.replace(/^port /, '');
-  const members = byAnchor(group.items).map((member) => ({ ...member, fields: edgeFields(member.items, readsThrough(group.items, port, member.key)) }));
-  const outside = byAnchor(group.left).map((member) => ({ ...member, fields: edgeFields(member.items, readsThrough([...group.items, ...group.left], port, member.key)) }));
+  const memberOf = (member, items) => {
+    const reads = readsThrough(items, port, member.key);
+    return { ...member, start: member.items[0].start, fields: edgeFields(member.items, reads), steps: readSteps(reads) };
+  };
+  const members = byAnchor(group.items).map((member) => memberOf(member, group.items));
+  const outside = byAnchor(group.left).map((member) => memberOf(member, [...group.items, ...group.left]));
   if (members.length < options.minFunctions) return [];
   const found = [];
+  const handled = (value) => (value === 'none' ? 'none' : 'handled');
   for (const field of new Set(members.flatMap((member) => Object.keys(member.fields)))) {
-    const valued = members.filter((member) => field in member.fields);
+    const errors = field === 'error handling';
+    const asked = (member) => field in member.fields && (!errors || member.items.some((item) => item.starts));
+    const valueOf = (member) => (errors ? handled(member.fields[field]) : member.fields[field]);
+    const valued = members.filter(asked);
     if (valued.length < options.minFunctions) continue;
-    const usual = mostCommon(valued.map((member) => member.fields[field]));
-    const doing = valued.filter((member) => member.fields[field] === usual);
-    const others = valued.filter((member) => member.fields[field] !== usual);
-    const differing = [...others, ...outside.filter((other) => field in other.fields && other.fields[field] !== usual)];
+    const usual = mostCommon(valued.map(valueOf));
+    const doing = valued.filter((member) => valueOf(member) === usual);
+    const others = valued.filter((member) => valueOf(member) !== usual);
+    const differing = [...others, ...outside.filter((other) => asked(other) && valueOf(other) !== usual)];
     if (!differing.length || doing.length / valued.length < options.usualShare || others.length > minorityCap(valued.length)) continue;
-    if (field === 'error handling' ? usual === 'none' : usual !== 'yes') continue;
+    if (usual !== (errors ? 'handled' : 'yes')) continue;
     const examples = examplesOf(doing.map((member) => member.items[0]), () => null);
+    const shown = errors ? mostCommon(doing.map((member) => member.fields[field])) : usual;
     for (const member of differing) {
       const item = member.items[0];
       const value = member.fields[field];
-      const diff = edgeDiff(field, usual, value);
-      const certain = !EDGE_OPS.includes(field) || member.items.some((each) => each.certain.has(field)) || doing.some((each) => each.items.some((one) => one.certain.has(field)));
-      const says = [`On port ${port}, ${doing.length} of ${valued.length} functions show ${edgeText(field, usual)}; ${item.anchor.function} shows ${edgeText(field, value)}.`];
-      found.push(findingOf('edge-handling', item, group, { n: group.items.length }, { ...diff, certain, share: `${doing.length}/${valued.length}`, examples, says }, options));
+      const says = [`On port ${port}, ${doing.length} of ${valued.length} functions show ${edgeText(field, shown)}; ${item.anchor.function} shows ${edgeText(field, value)}.`];
+      found.push(findingOf('edge-handling', item, group, { n: group.items.length }, { ...edgeDiff(field, shown, value), certain: true, share: `${doing.length}/${valued.length}`, examples, says }, options));
+    }
+  }
+  for (const op of EDGE_OPS) {
+    for (const start of new Set(members.map((member) => member.start))) {
+      const unitsOf = (member) => (member.start === start ? member.steps.filter((unit) => unit.op === op).map((unit) => ({ ...unit, member })) : []);
+      const units = members.flatMap(unitsOf);
+      if (new Set(units.map((unit) => unit.member.key)).size < options.minFunctions) continue;
+      const doing = units.filter((unit) => unit.has);
+      const others = units.filter((unit) => !unit.has);
+      const differing = [...new Set([...others, ...outside.flatMap(unitsOf).filter((unit) => !unit.has)].map((unit) => unit.member))];
+      if (!differing.length || doing.length / units.length < options.usualShare || others.length > minorityCap(units.length)) continue;
+      const examples = examplesOf(doing.map((unit) => unit.items[0]), () => null);
+      for (const member of differing) {
+        const lacking = unitsOf(member).filter((unit) => !unit.has).flatMap((unit) => unit.items);
+        const item = lacking.find((each) => settled(each.flow)) || lacking[0];
+        const certain = lacking.some((each) => each.certain.has(op)) || doing.some((unit) => unit.items.some((one) => one.certain.has(op)));
+        const says = [`On port ${port}, ${doing.length} of ${units.length} reads in work started by ${startText(start)} show ${edgeText(op, 'yes')}; this read in ${item.anchor.function} shows ${edgeText(op, 'no')}.`];
+        found.push(findingOf('edge-handling', item, group, { n: group.items.length }, { ...edgeDiff(op, 'yes', 'no'), certain, share: `${doing.length}/${units.length}`, examples, says }, options));
+      }
     }
   }
   return found;
@@ -865,7 +1148,8 @@ function edgeDifferences(group, options) {
 
 /**
  * The edge-handling findings of the groups of flows that cross the process edge at one port: a flow that crashes or
- * swallows errors where the other flows on the same port do not, and a function that treats what comes back from the
+ * swallows the errors of what crosses the edge there, as edgeErrors tells, where the other flows on the same port do
+ * not, and a function that treats what comes back from the
  * port differently from the others in one field, as edgeDifferences tells. Left-out flows on the port that do so get
  * the same findings, suppressed.
  * @param {object[]} items the grouped items and those of quiet port reads, as isQuietRead tells
@@ -881,7 +1165,7 @@ function edgeHandling(items, left, options) {
   for (const group of groups) {
     const n = group.items.length;
     const stats = { n };
-    for (const { op, flows, others } of rareFailures(group, options)) {
+    for (const { op, flows, others } of rareFailures(group, options, edgeErrors)) {
       const examples = examplesOf(others, () => null);
       for (const item of flows) {
         const says = [`It does ${op} with what comes back from ${item.port}; ${others.length} of ${n} flows on this port neither crash nor swallow errors.`];
@@ -895,13 +1179,17 @@ function edgeHandling(items, left, options) {
 
 /**
  * The data a flow carries, as one strong identity key: the set its first type, store or endpoint key is in, joined
- * with the keys a port call names together; null for a flow that names none.
+ * with the keys a port call names together; null for a flow that names none. A flow that writes at a port it did not
+ * read from carries what that port call names, like the table written, before what it started from, since what it
+ * started from can be a related record handed into the write.
  * @param {object} item
  * @param {import('./identity').Identities} identities
  * @returns {string|null}
  */
 function identityOf(item, identities) {
-  const key = item.flow.identity.find((each) => STRONG_KEY.test(each));
+  const { source, sink, identity } = item.flow;
+  const keys = !source.port && sink.port ? [...(sink.identity || []), ...identity] : identity;
+  const key = keys.find((each) => STRONG_KEY.test(each));
   return key ? identities.find(identities.add(key)) : null;
 }
 
@@ -960,10 +1248,13 @@ function minorityOf(members, outside, options) {
 
 /**
  * The same-data-different-route findings: one data identity, read or written, that most functions reach by one route
- * and a few by another. A route is the first function on the way to the port call that more than one of them passes
- * through, or else the function that makes the port call, or the function's own port call, with the port and whether
- * the call carries SQL text. Compared per function, among at least minGroup functions; left-out functions that take
- * another route get the same findings, suppressed.
+ * and a few by another. A route is a function of the codebase the function goes through, or its own port call, with
+ * the port and whether the call carries SQL text; which access function it goes through, and the port that one uses,
+ * is no route of its own, since reading the same record by another key, or a helper that calls the same access
+ * function, takes the same way to the store. A function that makes the port call itself is compared only where work
+ * starts, as itemOf tells, since an access function's own port call is the route the others take. Compared per
+ * function, among at least minGroup functions; left-out functions that take another route get the same findings,
+ * suppressed.
  * @param {object[]} items
  * @param {object[]} left
  * @param {object} options
@@ -973,18 +1264,15 @@ function differentRoutes(items, left, options) {
   const keyOf = (item) => (item.data && edgeOf(item) ? `${edgeOf(item).direction} ${item.data}` : null);
   const found = [];
   for (const group of withLeft(groupBy(items, keyOf, options), left, keyOf, options)) {
-    const members = byAnchor(group.items);
+    const compared = (item) => item.starts || stepsToPort(item).length > 0;
+    const members = byAnchor(group.items.filter(compared));
     if (!enoughMembers(members, options)) continue;
-    const uses = new Map();
-    for (const member of members) for (const key of new Set(stepsToPort(member.items[0]).map((hop) => hop.key))) uses.set(key, (uses.get(key) || 0) + 1);
     const routeOf = (item) => {
-      const steps = stepsToPort(item);
       const end = edgeOf(item);
-      const hop = steps.find((step) => uses.get(step.key) > 1) || steps[steps.length - 1];
-      return `${hop ? `through ${hop.function}` : 'by its own port call'} on ${end.port}${end.sql ? ' with SQL text' : ''}`;
+      return stepsToPort(item).length ? 'through a function of the codebase' : `by its own port call on ${end.port}${end.sql ? ' with SQL text' : ''}`;
     };
     const routed = (member) => ({ ...member, value: routeOf(member.items[0]) });
-    const split = minorityOf(members.map(routed), byAnchor(group.left).map(routed), options);
+    const split = minorityOf(members.map(routed), byAnchor(group.left.filter(compared)).map(routed), options);
     if (!split) continue;
     const direction = group.key.split(' ')[0];
     const examples = examplesOf(split.doing.map((member) => member.items[0]), () => null);
@@ -998,13 +1286,15 @@ function differentRoutes(items, left, options) {
 }
 
 /**
- * The owner a function keeps data it reads in: the holder of a flow of it that is kept, with a field of an instance or
- * a module-level value named by its kind, or else a local value.
+ * The owner a function keeps data it reads in: the holder of a flow of it that the function itself keeps, the record
+ * itself rather than a value it was put into on the way, with a field of an instance or a module-level value named by
+ * its kind, or else a local value. A holder a later function keeps it in, after the data was handed on, is that
+ * function's owner, not this one's.
  * @param {object[]} flows the items of one function for one data identity
  * @returns {string}
  */
 function ownerOf(flows) {
-  const kept = flows.find((item) => item.flow.sink.kind === 'held' && item.flow.sink.holder);
+  const kept = flows.find((item) => item.flow.sink.kind === 'held' && item.flow.sink.holder && item.flow.sink.file === item.anchor.file && item.flow.sink.function === item.anchor.function && !item.flow.via.some((hop) => hop.nested));
   if (!kept) return 'a local value';
   const { holder } = kept.flow.sink;
   if (holder.startsWith('instance ')) return 'a field of an instance';
@@ -1159,8 +1449,10 @@ function withinFunction(item, key) {
  * functions it calls, are compared, so a step a caller of one copy does is never put down to the copy. Each pair is
  * its own group and needs no minimum size; the finding is placed at the copy that differs and names the first
  * near-duplicate it differs from, once per copy and step, at the first kind of flow it differs on, kinds of settled
- * flows first, as settled tells, and says how many other near-copies it differs from in that step. Every item compared
- * this way counts as eligible. Block matches are left out.
+ * flows first, as settled tells, and says how many other near-copies it differs from in that step. A step the copy
+ * leaves out that is covered out of view for all its flows of the kind, as cleared tells, like authorization the
+ * startup code does for every request, is no drift. Every item compared this way counts as eligible. Block matches are
+ * left out.
  * @param {object[]} all the items, those left out of the comparison included
  * @param {object[]} matches the matches of analyze()
  * @param {Map<string, object>} records the functions of buildFlows by key
@@ -1191,6 +1483,7 @@ function driftedCopies(all, matches, records, options) {
       for (const [mine, theirs] of [[0, 1], [1, 0]]) {
         for (const drift of driftsOf({ items: owned[mine], marks: pair[mine].marks }, { items: owned[theirs], marks: pair[theirs].marks })) {
           const [copy, other] = [pair[mine], pair[theirs]];
+          if (drift.missing && lists[mine].every((item) => cleared(item, drift.op, options))) continue;
           const seen = `${copy.key}|${drift.op}`;
           if (reported.has(seen)) {
             reported.get(seen).add(other.key);
@@ -1226,22 +1519,39 @@ function fieldWords(field, stem) {
 }
 
 /**
- * Whether a field name, as its words, names when one event happened: a word for the event, like created, alone or
- * with a word for a time, like CreatedAt, DateCreated or created_on, but not who made it happen, like CreatedBy.
+ * Whether a field name, as its words, names when one event of the record itself happened: a word for the event, like
+ * created, alone or with a word for a time and the record's own name, like CreatedAt, DateCreated, created_on or
+ * OrderCreatedAt in Order, but not who made it happen, like CreatedBy, nor when something else's happened, like
+ * previous_comment_created_at.
  * @param {string[]} list
  * @param {string[]} events
+ * @param {string} [stem] the record's own name, as stemOf gives it
  * @returns {boolean}
  */
-function timestamp(list, events) {
-  return list.some((word) => events.includes(word)) && (list.length === 1 || list.some((word) => TIME_WORDS.includes(word)));
+function timestamp(list, events, stem) {
+  const own = list.every((word) => events.includes(word) || TIME_WORDS.includes(word) || word === stem);
+  return own && list.some((word) => events.includes(word)) && (list.length === 1 || list.some((word) => TIME_WORDS.includes(word)));
+}
+
+/**
+ * Whether a field's written type can hold a time: none written, or one that is no true-or-false value and holds no
+ * other values, like a list of modifications named modified.
+ * @param {string|undefined} type
+ * @returns {boolean}
+ */
+function timeType(type) {
+  const read = type ? readType(type) : null;
+  return !read || (!read.args.length && !/^(bool|boolean)$/i.test(read.name));
 }
 
 /**
  * The shape-drift findings: the same data identity leaving through the same kind of sink with fields no other function
  * sends, or without fields every other function sends; and, across the literal objects one kind of sink is handed,
  * a name from a small table of synonyms, like message where the others use error, or data where the others use items.
- * Compared per function, among at least minGroup functions for one identity and at least eight for a synonym; left-out
- * functions that differ get the same findings, suppressed.
+ * The identity part compares only literal objects the flow builds from fields of its own data (MAP), since a value of
+ * a declared type always has that type's fields, and a literal the data is only one part of, like a new record that
+ * names a related one, has the shape of something else. Compared per function, among at least minGroup functions for
+ * one identity and at least eight for a synonym; left-out functions that differ get the same findings, suppressed.
  * @param {object[]} items
  * @param {object[]} left
  * @param {object} options
@@ -1249,7 +1559,7 @@ function timestamp(list, events) {
  */
 function shapeDrift(items, left, options) {
   const fieldsOf = (member) => ({ ...member, fields: member.items[0].flow.sink.fields });
-  const shaped = (item) => Boolean(item.flow.sink.fields && item.flow.sink.fields.length);
+  const shaped = (item) => Boolean(item.flow.sink.literal && item.flow.sink.fields && item.flow.sink.fields.length && item.present.has('MAP'));
   const keyOf = (item) => (shaped(item) && item.data ? `${item.flow.sink.kind} ${item.data}` : null);
   const found = [];
   for (const group of withLeft(groupBy(items, keyOf, options), left, keyOf, options)) {
@@ -1322,13 +1632,16 @@ function recordRole(record) {
 /**
  * The field-vocabulary findings: data records of the same role and language that name the same idea differently,
  * like CreatedAt where the others use DateCreated, isLoading where the others use loading, or OrderId where the others
- * use Id. Ideas are timestamps of creation, update and deletion, loading flags, errors and a record's own id. A name
+ * use Id. Ideas are timestamps of creation, update and deletion, loading flags, errors and a record's own id; a field
+ * whose written type cannot hold a time, as timeType tells, names no timestamp. A name
  * is compared once its case is set aside, among at least minGroup records that name the idea. The usual name is the
  * one most of those records use; a record that uses it names the idea the usual way, even when it also has related
  * fields, like CreatedBy beside CreatedAt or saving beside loading, and one that does not is listed with the names it
- * uses instead. A recognizer that is on can give more names for an idea in records of one role, like status as a
+ * uses instead, unless every one of them is a field some record that uses the usual name has beside it, like uuid beside
+ * id, which is then a field of its own rather than another name for the idea. A recognizer that is on can give more names for an idea in records of one role, like status as a
  * loading flag of a Redux slice. Names only, so these are never certain.
- * @param {{name: string, file: string, line: number, fields: string[], role?: string}[]} dataRecords
+ * @param {{name: string, file: string, line: number, fields: string[], types?: Object<string, string>, role?: string}[]}
+ *   dataRecords
  * @param {object} options
  * @param {Object<string, Object<string, string[]>>} [ideas] more names for an idea, by record role and idea
  * @returns {object[]}
@@ -1348,13 +1661,15 @@ function fieldVocabulary(dataRecords, options, ideas = {}) {
       const more = (ideas[role] && ideas[role][idea]) || [];
       const named = records.map((record) => {
         const { stem } = stemOf(record.name);
-        const hits = record.fields.filter((field) => test(words(field), stem) || more.includes(fieldWords(field)));
+        const typed = (field) => !idea.endsWith('timestamp') || timeType((record.types || {})[field]);
+        const hits = record.fields.filter((field) => typed(field) && (test(words(field), stem) || more.includes(fieldWords(field))));
         return hits.length ? { record, names: [...new Set(hits.map((field) => fieldWords(field, stem)))].sort() } : null;
       }).filter(Boolean);
       if (named.length < options.minGroup) continue;
       const usual = mostCommon(named.flatMap((member) => member.names));
       const doing = named.filter((member) => member.names.includes(usual));
-      const others = named.filter((member) => !member.names.includes(usual));
+      const beside = new Set(doing.flatMap((member) => member.names).filter((name) => name !== usual));
+      const others = named.filter((member) => !member.names.includes(usual) && !member.names.every((name) => beside.has(name)));
       if (!others.length || doing.length / named.length < options.usualShare || others.length > minorityCap(named.length)) continue;
       const examples = doing.slice(0, EXAMPLES).map(({ record }) => ({ ...recordPlace(record), by: null }));
       for (const { record, names } of others) {
@@ -1398,7 +1713,7 @@ function splitConvention(group, stats, options) {
   const level = levelOf('split-convention', null, options);
   if (!stats.splits.length || level === 'off') return null;
   return {
-    key: ['split-convention', group.language, group.key].join(' | '),
+    key: ['split-convention', groupWhere(group), group.key].join(' | '),
     rule: 'split-convention',
     level: 'review',
     confidence: 'certain',
@@ -1406,7 +1721,7 @@ function splitConvention(group, stats, options) {
     language: group.language,
     splits: stats.splits,
     suppressed: null,
-    text: [`${group.key}: ${stats.n} flows compared${group.language ? ` (${group.language})` : ''}, with no usual way for ${stats.splits.map((split) => `${split.dimension} (${split.with} do, ${split.without} do not)`).join(', ')}.`],
+    text: [`${group.key}: ${stats.n} flows compared${groupWhere(group) ? ` (${groupWhere(group)})` : ''}, with no usual way for ${stats.splits.map((split) => `${split.dimension} (${split.with} do, ${split.without} do not)`).join(', ')}.`],
   };
 }
 
@@ -1422,6 +1737,7 @@ function groupSummary(group, stats, judged) {
   return {
     key: group.key,
     language: group.language,
+    side: group.side || null,
     size: stats.n,
     functions: new Set(group.items.map((item) => item.anchor.key)).size,
     files: new Set(group.items.map((item) => item.anchor.file)).size,
@@ -1440,22 +1756,28 @@ function groupSummary(group, stats, judged) {
 }
 
 /**
- * Compares the traced flows of a codebase. Resolved flows that start where data enters and leave at a sink are put
- * into groups by kind; each group large and spread enough has a usual way, and the flows that differ from it in a few
+ * Compares the traced flows of a codebase. Resolved flows that start where data enters and leave at a sink, placed
+ * ones only, as placed tells, and none of a script a tool runs, are put into groups by kind, apart by language and by
+ * the side the function they are
+ * compared at runs on; each group large and spread enough has a usual way, and the flows that differ from it in a few
  * places are findings: a usual step left out (missing-step), or turned off by a caller's literal argument
  * (conditional-step); a crash, a swallowed error or SQL text where the group has none (extra-step); two usual steps in
  * the opposite order (step-order); a port call made in place where the group makes it in another function
  * (layer-skip); an entry that writes or reads one record by its route key with no authorization where the group's
  * entries show it (missing-authorization). Flows on one port, with the port reads that only reach a return or a log,
- * are compared for crashing and swallowing, and for each other field of how what comes back is treated
+ * none of a script a tool runs, are compared for crashing and swallowing, and for each other field of how what comes back is treated
  * (edge-handling). A dimension with no usual way is reported once per
  * group (split-convention). Two functions the duplication check matched where one leaves out a step the other does are
  * a drifted copy. One data identity reached by another route than usual (same-data-different-route), kept in another
  * owner than usual (data-owner) or sent with other fields than usual (shape-drift), and records of one role that name
- * one idea differently (field-vocabulary), are compared across groups. Flows whose entry or port call is in ignored
- * code, or that carry an ignored record type, are left out: they never count in a group or its usual way, but each one
+ * one idea differently (field-vocabulary), are compared across groups, the first three among placed flows outside scripts only.
+ * Flows whose entry or port call is in ignored code, or that carry an ignored record type, are left out: they never count in a group or its usual way, but each one
  * that differs from the usual way of its group gets the finding it would get, marked suppressed with the ignore
- * comment's reason. The steps done out of view are those the configuration assumes when it names any (an empty
+ * comment's reason. A read used with no null check that edge-handling reports at the function that uses it is not
+ * reported again by missing-step at a function the same flow passes on to, and a read sent on with no projection that
+ * missing-step reports where it leaves is not reported again by edge-handling, so each step left out of a read is
+ * reported once, where it belongs. The steps done out of view are those the
+ * configuration assumes when it names any (an empty
  * object assumes none), and otherwise those the recognizers find the startup code does for every request, so the
  * configuration overrides what the recognizers assume.
  * @param {ReturnType<import('./flows').buildFlows>} flows
@@ -1484,7 +1806,8 @@ function compareFlows(flows, given, matches = []) {
   const findings = [];
   const compared = [];
   const handling = [];
-  for (const group of withLeft(groupBy(items, (item) => kindOf(item.flow), options), left, (item) => kindOf(item.flow), options)) {
+  const kinded = (item) => (placed(item.flow) && !item.script ? kindOf(item.flow) : null);
+  for (const group of withLeft(groupBy(items, kinded, options), left, kinded, options)) {
     const stats = statsOf(group, options);
     const isOn = isJudged(group, options);
     groups.push(groupSummary(group, stats, isOn));
@@ -1497,11 +1820,19 @@ function compareFlows(flows, given, matches = []) {
     const split = splitConvention(group, stats, options);
     if (split) findings.push(split);
   }
-  const edges = edgeHandling([...items, ...quiet.filter((item) => !item.left)], [...left, ...quiet.filter((item) => item.left)], options);
+  const run = (item) => !item.script;
+  const edges = edgeHandling([...items, ...quiet.filter((item) => !item.left)].filter(run), [...left, ...quiet.filter((item) => item.left)].filter(run), options);
   judged.push(...edges.groups);
-  findings.push(...edges.findings);
+  const readAt = (finding, hop) => `${finding.flow.source.file}:${finding.flow.source.line}|${hop.key}`;
+  const toldBy = (list, rule, op) => new Set(list.filter((finding) => finding && finding.rule === rule && finding.missing.includes(op)).flatMap((finding) => finding.flow.via.filter((hop) => hop.function === finding.function && hop.file === finding.file).map((hop) => readAt(finding, hop))));
+  const guarded = toldBy(edges.findings, 'edge-handling', 'NULL_GUARD');
+  const mapped = toldBy(findings, 'missing-step', 'MAP');
+  const again = (finding, rule, op, told) => finding && finding.rule === rule && finding.missing.includes(op) && finding.flow.via.some((hop) => told.has(readAt(finding, hop)));
+  findings.splice(0, findings.length, ...findings.filter((finding) => !again(finding, 'missing-step', 'NULL_GUARD', guarded)), ...edges.findings.filter((finding) => !again(finding, 'edge-handling', 'MAP', mapped)));
   const drifted = driftedCopies(all, matches, records, options);
-  findings.push(...drifted.findings, ...differentRoutes(items, left, options), ...dataOwners(items, left, options), ...shapeDrift(items, left, options), ...fieldVocabulary(flows.dataRecords || [], options, recognized.ideas));
+  const known = items.filter((item) => placed(item.flow) && !item.script);
+  const knownLeft = left.filter((item) => placed(item.flow) && !item.script);
+  findings.push(...drifted.findings, ...differentRoutes(known, knownLeft, options), ...dataOwners(known, knownLeft, options), ...shapeDrift(known, knownLeft, options), ...fieldVocabulary(flows.dataRecords || [], options, recognized.ideas));
   return { candidates: candidates.length, resolved: resolved.length, groups, judged, paired: drifted.paired, compared, findings: findings.filter(Boolean), handling };
 }
 
@@ -1513,7 +1844,7 @@ function compareFlows(flows, given, matches = []) {
  * @param {object} stats
  * @param {object[]} found the group's findings
  * @param {Map<string, object>} records
- * @returns {{key: string, language: string, usual: string[], functions: string[], flagged: string[],
+ * @returns {{key: string, language: string, side: string|null, usual: string[], functions: string[], flagged: string[],
  *   doers: Object<string, string[]>}}
  */
 function usualHandling(group, stats, found, records) {
@@ -1522,6 +1853,7 @@ function usualHandling(group, stats, found, records) {
   return {
     key: group.key,
     language: group.language,
+    side: group.side || null,
     usual: stats.usual,
     functions: [...new Set(group.items.map((item) => placeOfKey(item.anchor.key)).filter(Boolean))],
     flagged: [...new Set(group.items.filter((item) => flagged.has(flowKey(group, item))).map((item) => placeOfKey(item.anchor.key)).filter(Boolean))],
@@ -1539,4 +1871,4 @@ function flowId(flow) {
   return `${end(flow.source)}>${end(flow.sink)}`;
 }
 
-module.exports = { compareFlows, flowId, RULES: Object.keys(LEVELS) };
+module.exports = { compareFlows, flowId, groupWhere, RULES: Object.keys(LEVELS) };

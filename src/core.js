@@ -176,6 +176,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   for it in the same file in Rust
  * @property {boolean} [enum] whether its values are a fixed set of names, like a Rust enum whose variants carry no
  *   data or a Python Enum subclass, so a value of it is a plain value rather than a record
+ * @property {boolean} [typeOnly] whether it is only a type, with no value when the code runs, like a TypeScript
+ *   interface or type alias, so a name handed to a call is never it
  * @property {number} start where it starts; in the consistency input, file and line take its place
  */
 
@@ -217,6 +219,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * - C#: namespaces, the namespaces the file declares, nested ones written in full; usings, the namespaces a plain
  *   using directive brings in; statics, the types a using static directive brings in.
  * - Rust: mods, the modules the file declares at its top level with mod.
+ * - Python: imports, those written inside its functions and those of all names (`from m import *`, named *), with
+ *   the module and the name imported from it (null for a module imported whole or all names).
  * @typedef {object} ModuleFacts
  * @property {{name: string, module: string, member: string, commonjs?: boolean}[]} [imports]
  * @property {{name: string, local?: string, module?: string, member?: string, commonjs?: boolean}[]} [exports]
@@ -255,6 +259,12 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   by its name
  * @property {boolean} bareFields whether a method reads and writes the fields of its class by their bare names, like
  *   _orders in C#, so a name it does not declare can be a field
+ * @property {boolean} errorValues whether a failure is a value a call gives back, like a Rust Result, rather than an
+ *   exception that goes up by itself, so returning what a call gives back hands its failure on
+ * @property {Set<string>} memoryTypes the language's own types whose values live in memory, like lists, maps and sets,
+ *   so a value of one is never a port
+ * @property {Set<string>} textMethods method names of the language's text values that only read or build text, like
+ *   startsWith or replace, so a path or URL handed to one, like url.startsWith('https://'), is no place called
  * @property {Set<string>} continuations method names of the language's built-in async values that hand what the work
  *   gave back to the function they are given, like then on a JavaScript promise
  */
@@ -262,12 +272,12 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
 /**
  * The control and shape facts of one function that its events do not hold. Positions match its events.
  * @typedef {object} FlowFacts
- * @property {{pos: number, end: number, test: [number, number], kind: 'null'|'type'|'value', tests: string[],
- *   values: [number, number][], binds: boolean, exits: string|null, conditionalOnParam: number|null,
+ * @property {{pos: number, end: number, test: [number, number], kind: 'null'|'type'|'value', nulls?: string[],
+ *   tests: string[], values: [number, number][], binds: boolean, exits: string|null, conditionalOnParam: number|null,
  *   paramTruthy: boolean|null, node: object}[]} guards conditions, where the condition is written, what it tests
  *   ('null' for a value alone, negated or compared with null, None or undefined, or a check like IsNullOrEmpty or
- *   is_none; 'type' for typeof, instanceof, isinstance or a type pattern; 'value' for anything else), the names it
- *   reads, the parts of it that are each one value read whole (the whole condition or each element of a tuple),
+ *   is_none; 'type' for typeof, instanceof, isinstance or a type pattern; 'value' for anything else), the plain names
+ *   one of its single tests checks for presence or null (nulls), the names it reads, the parts of it that are each one value read whole (the whole condition or each element of a tuple),
  *   whether the code goes on with the tested value itself (a match, let-else, if let or `?? throw`) rather than only
  *   reading it in a condition, how the guarded branch leaves
  *   ('throw', 'return', 'break', 'continue' or null), and, when the condition tests one parameter alone, negated, or

@@ -346,7 +346,7 @@ module.exports = {
       + 'fn convert(result: Result<i64, sqlx::Error>) -> Result<i64, AppError> {\n    match result {\n        Ok(value) => Ok(value),\n        Err(e) => Err(AppError::Db(e)),\n    }\n}\n';
     const result = await sourceFlows([{ file: 'src/main.rs', text: rs }]);
     for (const route of ['GET /a/:p', 'GET /d/:p']) assert.deepStrictEqual(flowsAt(result, 'src/main.rs', route), ['store.read -> CONVERT > PROPAGATE > NULL_GUARD -> response'], route);
-    assert.deepStrictEqual(flowsAt(result, 'src/main.rs', 'GET /b/:p'), ['store.read (one) -> CONVERT > PROPAGATE > NULL_GUARD > CRASH -> response']);
+    assert.deepStrictEqual(flowsAt(result, 'src/main.rs', 'GET /b/:p'), ['store.read (one) -> CONVERT > PROPAGATE > NULL_GUARD -> response'], 'an unwrap of a value a null guard checked cannot crash');
     assert.ok(functionAt(result, 'src/main.rs', 'convert').flows.every((flow) => !flow.ops.some((item) => item.op === 'NULL_GUARD')), `an Err arm that builds another Err converts, it does not guard: ${flowsAt(result, 'src/main.rs', 'convert').join(' | ')}`);
     const { facts: guards } = await factsOf(rust, 'm.rs', 'fn f(role: Role) -> Result<i32, E> {\n    let Some(x) = find() else { return Err(E::N); };\n    match role {\n        Role::Admin => Ok(x),\n        _ => Err(E::Forbidden),\n    }\n}\n', 'f');
     assert.deepStrictEqual(guards.guards.map((guard) => [guard.kind, guard.exits]), [['null', 'return'], ['value', 'return']], 'let-else on Some is a null test; a match arm on another pattern is a value test');
@@ -542,7 +542,7 @@ module.exports = {
     const choices = 'function f(a, b) {\n  return a ? a.y : a.x;\n}\nfunction g(a, b) {\n  const c = a ? b : 1;\n  return c;\n}\n';
     const shown = async (name) => (await factsOf(javascript, 'c.js', choices, name)).facts.guards.map((guard) => [guard.kind, guard.exits, guard.paramTruthy]);
     assert.deepStrictEqual(await shown('f'), [], 'a choice whose both branches read the tested value guards nothing');
-    assert.deepStrictEqual(await shown('g'), [], 'a choice that is not returned guards nothing');
+    assert.deepStrictEqual(await shown('g'), [['null', null, true]], 'a choice that is not returned guards the uses in its branches, which go on');
     const { facts: csFacts } = await factsOf(csharp, 'C.cs', 'class A { object F(Order a) => a == null ? null : a.Total; }', 'A.F');
     assert.deepStrictEqual(csFacts.guards.map((guard) => [guard.kind, guard.exits, guard.paramTruthy]), [['null', 'return', false]], 'C# expression body: the way out runs when a is null');
   },

@@ -251,7 +251,7 @@ module.exports = {
     withRepo('cs', { consistency: { minGroup: 3, usualShare: 0.6, rules: { 'edge-handling': 'off', 'missing-step:MAP': 'review' } } }, (dir) => {
       const { json } = runJson(dir, ['--all', '--max-inconsistency', '0']);
       assert.deepStrictEqual(json.consistency.findings, []);
-      assert.deepStrictEqual(json.consistency.review.map((finding) => `${finding.rule} ${finding.missing.join()} ${finding.function}`), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'field-vocabulary  Invoice']);
+      assert.deepStrictEqual(json.consistency.review.map((finding) => `${finding.rule} ${finding.missing.join()} ${finding.function}`), ['missing-step MAP CustomersController.Get', 'missing-step MAP InvoicesController.Create', 'extra-step  InvoicesController.Create', 'field-vocabulary  Invoice']);
       assert.deepStrictEqual([json.consistency.inconsistency, json.passed], [0, true]);
     });
   },
@@ -293,7 +293,7 @@ module.exports = {
     withRepo('js', { consistency: { minGroup: 7 } }, (dir) => {
       const result = run(dir, ['--flows']);
       assert.strictEqual(result.status, 0, result.stderr);
-      assert.ok(result.stdout.includes('\nnet.in -> return (JavaScript/TypeScript): 6 flows, 6 functions, 2 files, not judged\n'), result.stdout.slice(result.stdout.indexOf('\nGroups: ')));
+      assert.ok(result.stdout.includes('\nnet.in -> return (JavaScript/TypeScript, client side): 6 flows, 6 functions, 2 files, not judged\n'), result.stdout.slice(result.stdout.indexOf('\nGroups: ')));
     });
   },
 
@@ -304,7 +304,7 @@ module.exports = {
 
   async 'configured operations count as certain steps'() {
     const call = { name: 'AgainstNull', receiver: 'Guard', path: ['Guard', 'AgainstNull'], pos: 4 };
-    assert.strictEqual(callOp(call, javascript.vocab), null, 'without config the name says nothing');
+    assert.deepStrictEqual(callOp(call, javascript.vocab), { op: 'NULL_GUARD', confidence: 'heuristic', pos: 4 }, 'without config the name says a null guard, as a heuristic');
     assert.deepStrictEqual(callOp(call, javascript.vocab, { VALIDATE: ['Guard.Against*'] }), { op: 'VALIDATE', confidence: 'certain', pos: 4 });
     assert.deepStrictEqual(callOp({ name: 'check', receiver: 'v', path: ['v', 'check'], pos: 1 }, javascript.vocab, { AUTHORIZE: ['v.check'] }).op, 'AUTHORIZE', 'config wins over the name');
     const sources = [{ file: 'server/routes.js', text: "const express = require('express');\nconst { pool } = require('./db');\n\nconst router = express.Router();\n\nrouter.post('/orders', async (req, res) => {\n  const order = req.body;\n  Guard.AgainstMissing(order);\n  await pool.query('INSERT INTO orders (total) VALUES ($1)', [order.total]);\n  res.status(201).end();\n});\n\nmodule.exports = router;\n" }];
