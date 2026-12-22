@@ -13,13 +13,16 @@ const MAX_BASES = 4;
  * @property {Map<string, Map<string, import('../../core').Binding>>} bindings by file and name
  * @property {Map<string, object[]>} declarations by name
  * @property {(file: string) => string|null} moduleOf the module other files import a file's top-level names from
+ * @property {(file: string, spec: string) => string|null} resolveModule the file of the codebase a module written in a
+ *   file names, as the file's language reads it
  * @property {Map<string, *>} memo what a recognizer worked out once, by a key it picks
  */
 
 /**
  * The codebase as the recognizers read it, from what the core already read of it.
  * @param {{parts: object[], bindings: Map<string, Map<string, import('../../core').Binding>>,
- *   declarations: Map<string, object[]>, moduleOf: (file: string) => string|null}} read
+ *   declarations: Map<string, object[]>, moduleOf: (file: string) => string|null,
+ *   resolveModule: (file: string, spec: string) => string|null}} read
  * @returns {Codebase}
  */
 function codebaseOf(read) {

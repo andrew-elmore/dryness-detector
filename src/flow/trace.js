@@ -12,14 +12,16 @@ const MAX_FANOUT = 4;
  * @property {'one'|'many'|null} cardinality
  * @property {string[]} identity
  * @property {{function: string, key: string, file: string, line: number, ops: string[], conditions?: object[],
- *   literals?: object[], returns?: true, site?: string, awaited?: true, unwrapped?: true, reads?: true, nested?: true, label?: string}[]}
+ *   literals?: object[], returns?: true, site?: string, awaited?: true, unwrapped?: true, reads?: true, nested?: true, into?: true, label?: string}[]}
  *   via each function the
  *   data passes through, in order, with its key, the line it enters at and the operations done there, those done only
  *   under a test of a parameter ({op, param, truthy}), the true, false and null literal arguments of the call the data
  *   leaves it by, whether it leaves as the returned value, where the call whose result it starts at is (pos:end) and
  *   whether that call is awaited or
  *   unwrapped by a field read, whether the function reads a field or calls a method of the value itself and whether it
- *   puts the value into a field of another value, and what a recognizer calls the function, like hook; a function the
+ *   puts the value into a field of another value, and whether that value is a record the code got from outside its own
+ *   making (into), not one made fresh, and what a
+ *   recognizer calls the function, like hook; a function the
  *   data comes back to
  *   after a call is listed again
  * @property {number} outer the index in via of the first step in the function that calls the others, like a job that
@@ -44,15 +46,15 @@ const MAX_FANOUT = 4;
 
 /**
  * The step of a path through one local flow, marked awaited when the call whose result the flow starts at is awaited,
- * unwrapped when the flow goes on as a field read from that result, reads and nested as the local flow is, with the
+ * unwrapped when the flow goes on as a field read from that result, reads, nested and into as the local flow is, with the
  * function's label when it has one, and, for a flow that starts at a call's result, where that call is (site).
  * @param {object} record a function of buildFlows
  * @param {object} flow one of its local flows
  * @returns {{key: string, function: string, file: string, line: number, ops: object[], literals?: object[], returns:
- *   boolean, site?: string, awaited?: true, unwrapped?: true, reads?: true, nested?: true, label?: string}}
+ *   boolean, site?: string, awaited?: true, unwrapped?: true, reads?: true, nested?: true, into?: true, label?: string}}
  */
 function hopOf(record, flow) {
-  return { key: record.key, function: record.name, file: record.file, line: flow.source.line, ops: flow.ops, literals: flow.sink.literals, returns: flow.sink.kind === 'return', ...(flow.source.kind === 'callee' ? { site: flow.source.site } : {}), ...(flow.source.awaited ? { awaited: true } : {}), ...(flow.unwrapped ? { unwrapped: true } : {}), ...(flow.reads ? { reads: true } : {}), ...(flow.nested ? { nested: true } : {}), ...(record.label ? { label: record.label } : {}) };
+  return { key: record.key, function: record.name, file: record.file, line: flow.source.line, ops: flow.ops, literals: flow.sink.literals, returns: flow.sink.kind === 'return', ...(flow.source.kind === 'callee' ? { site: flow.source.site } : {}), ...(flow.source.awaited ? { awaited: true } : {}), ...(flow.unwrapped ? { unwrapped: true } : {}), ...(flow.reads ? { reads: true } : {}), ...(flow.nested ? { nested: true } : {}), ...(flow.into ? { into: true } : {}), ...(record.label ? { label: record.label } : {}) };
 }
 
 /**
@@ -358,6 +360,7 @@ function viaHop(hop) {
     ...(hop.unwrapped ? { unwrapped: true } : {}),
     ...(hop.reads ? { reads: true } : {}),
     ...(hop.nested ? { nested: true } : {}),
+    ...(hop.into ? { into: true } : {}),
     ...(hop.label ? { label: hop.label } : {}),
   };
 }

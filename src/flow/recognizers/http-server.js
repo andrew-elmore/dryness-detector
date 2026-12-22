@@ -1,7 +1,8 @@
-const { languageName } = require('../../extract');
+const { languageName, languageOf } = require('../../extract');
 const { readType, simpleName, saysAuth, words } = require('../identity');
 const { attachmentCalls } = require('../boundaries');
-const { fromPackage, codebaseUses, callsOf, argumentCalls } = require('./codebase');
+const { callOp } = require('../taxonomy');
+const { once, fromPackage, codebaseUses, callsOf, argumentCalls, definition } = require('./codebase');
 
 const PACKAGES = ['express', 'fastify', 'koa', '@koa/router', 'koa-router', '@nestjs', '@hapi/hapi', 'hapi', 'next', 'flask', 'fastapi', 'starlette', 'django', 'rest_framework', 'quart', 'sanic', 'bottle', 'Microsoft.AspNetCore', 'axum', 'actix_web', 'rocket', 'warp', 'poem'];
 const REQUEST_GLOBALS = ['flask', 'quart', 'bottle'];
@@ -12,6 +13,13 @@ const REQUEST_FIELDS = { json: 'body', get_json: 'body', data: 'body', get_data:
 const PREFIX_KEYWORDS = ['prefix', 'url_prefix'];
 const ROUTE_WORDS = ['route', 'routes', 'router', 'routers'];
 const RUST = 'Rust';
+const JAVASCRIPT = 'JavaScript/TypeScript';
+const KOA = ['koa', '@koa/router', 'koa-router'];
+const KOA_REQUEST = { body: 'body', query: 'query', querystring: 'query', params: 'route', headers: 'header', header: 'header', files: 'form' };
+const KOA_CONTEXT = { query: 'query', querystring: 'query', params: 'route', headers: 'header', header: 'header' };
+const MINIMAL_API = /^Map(Get|Post|Put|Patch|Delete)$/;
+const MOCKS = ['msw', 'openapi-msw', 'nock', 'miragejs'];
+const OPENAPI_PATH = /^#\[\s*utoipa::path\s*\(\s*(get|post|put|patch|delete|head)\s*,[\s\S]*?\bpath\s*=\s*"([^"]+)"/i;
 
 /**
  * Whether the codebase serves HTTP through a web framework: a file imports or uses Express, Fastify, Koa, NestJS,
@@ -81,6 +89,78 @@ function requestRead(names, fn, codebase) {
 }
 
 /**
+ * The Koa context of a function: its first parameter, in a JavaScript or TypeScript file of a codebase that uses Koa;
+ * null otherwise.
+ * @param {{file: string, params: {name: string}[]}} fn
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {string|null}
+ */
+function koaContext(fn, codebase) {
+  if (languageName(fn.file) !== JAVASCRIPT || !fn.params.length || !once(codebase, 'http-server:koa', () => codebaseUses(codebase, KOA))) return null;
+  return fn.params[0].name;
+}
+
+/**
+ * The fields of the Koa context that a middleware of the codebase sets from the request, like input in
+ * `ctx.input = { ...schema.parse(ctx.request) }`, each with the name of the call that validates the request on the way,
+ * or null when none does.
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {Map<string, string|null>}
+ */
+function requestFields(codebase) {
+  return once(codebase, 'http-server:koa-fields', () => {
+    const found = new Map();
+    for (const part of codebase.parts.filter((item) => languageName(item.file) === JAVASCRIPT)) {
+      for (const fn of part.functions.filter((item) => item.params.length)) {
+        const ctx = fn.params[0].name;
+        for (const site of fn.facts.sites.filter((item) => item.kind === 'write' && item.target && item.target.startsWith(`${ctx}.`))) {
+          const field = site.target.slice(ctx.length + 1);
+          const inside = fn.calls.filter((fact) => fact.call.pos >= site.start && fact.call.end <= site.end);
+          if (!/^\w+$/.test(field) || !inside.some((fact) => fact.args.some((arg) => arg.ref === `${ctx}.request`))) continue;
+          const check = inside.find((fact) => (callOp(fact.call, languageOf(part.file).vocab, {}) || {}).op === 'VALIDATE');
+          if (!found.get(field)) found.set(field, check ? check.call.name : null);
+        }
+      }
+    }
+    return found;
+  });
+}
+
+/**
+ * The request part a read of a field of a Koa entry's context gives, and of the field read from it: body, query,
+ * files or headers under ctx.request, the query, params and headers Koa and its router put on the context itself, or
+ * a part under a field a middleware of the codebase sets from the request, like body in ctx.input.body, with the name
+ * of the call that validates it there, as requestFields tells; null for any other read.
+ * @param {string[]} names the field read and the field read from it, like ['request', 'body']
+ * @param {{name: string}} param
+ * @param {{file: string, params: {name: string}[]}} fn
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {{part: string, by?: string}|null}
+ */
+function requestField(names, param, fn, codebase) {
+  if (koaContext(fn, codebase) !== param.name) return null;
+  const [field, inner] = names;
+  if (field === 'request') return KOA_REQUEST[inner] ? { part: KOA_REQUEST[inner] } : null;
+  if (KOA_CONTEXT[field]) return { part: KOA_CONTEXT[field] };
+  const set = requestFields(codebase);
+  if (!set.has(field) || !KOA_REQUEST[inner]) return null;
+  return set.get(field) ? { part: KOA_REQUEST[inner], by: set.get(field) } : { part: KOA_REQUEST[inner] };
+}
+
+/**
+ * Whether a value a Koa entry writes into a field of its context is its response: ctx.body or ctx.response.body.
+ * Null for any other write, so other recognizers can tell.
+ * @param {string} target the field written, as written
+ * @param {{file: string, params: {name: string}[]}} fn
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {true|null}
+ */
+function respondsWrite(target, fn, codebase) {
+  const ctx = koaContext(fn, codebase);
+  return ctx && (target === `${ctx}.body` || target === `${ctx}.response.body`) ? true : null;
+}
+
+/**
  * A route with the ASP.NET tokens written out: [controller] as the controller's name without Controller, and
  * [action] as the action's name, both lowercased.
  * @param {string} route
@@ -106,6 +186,51 @@ function routePrefix(fact) {
   if (named) return named.value;
   const option = fact.args.map((arg) => arg.shape && arg.shape.values.prefix).find((value) => typeof value === 'string');
   return option || null;
+}
+
+/**
+ * The route a call binds the handlers it is handed to when it carries no route literal: the route of the group it is
+ * made on, written as an empty path, for an ASP.NET minimal API call like groupBuilder.MapGet(GetTodos); null for any
+ * other call.
+ * @param {import('../../core').CallFact} fact
+ * @param {string} file the file the call is written in
+ * @returns {string|null}
+ */
+function boundRoute(fact, file) {
+  if (languageName(file) !== 'C#' || !MINIMAL_API.test(fact.call.name) || fact.call.path.length < 2) return null;
+  return fact.call.literals.some((item) => item.kind === 'string') ? null : '';
+}
+
+/**
+ * The route a Rust handler declares in its utoipa OpenAPI attribute, like GET /api/v1/crates for
+ * `#[utoipa::path(get, path = "/api/v1/crates")]`, which utoipa-axum binds it to through routes!(...); null for a
+ * function with none.
+ * @param {{file: string, attachments: string[]}} fn
+ * @returns {{verb: string, path: string}|null}
+ */
+function markedRoute(fn) {
+  if (languageName(fn.file) !== RUST) return null;
+  const found = fn.attachments.map((text) => OPENAPI_PATH.exec(text)).find(Boolean);
+  return found ? { verb: found[1].toUpperCase(), path: found[2] } : null;
+}
+
+/**
+ * Whether a call that binds a handler to a route only mocks an HTTP API for tests: one made on a value imported from a
+ * mocking library, MSW, openapi-msw, nock or Mirage, or on a value set from a call such a library gives, like http in
+ * `export const http = createOpenApiHttp()`. Null for any other call.
+ * @param {import('../../core').CallDescriptor} call the registering call
+ * @param {string} file the file the call is written in
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {true|null}
+ */
+function mocksRoute(call, file, codebase) {
+  if (languageName(file) !== JAVASCRIPT || call.path.length < 2) return null;
+  const found = definition(codebase, file, call.path[0]);
+  const home = found ? found.file : file;
+  const binding = found ? found.binding : (codebase.bindings.get(file) || new Map()).get(call.path[0]);
+  if (!binding) return null;
+  const maker = binding.from ? (codebase.bindings.get(home) || new Map()).get(binding.from) : null;
+  return fromPackage(binding.module, MOCKS) || (maker && fromPackage(maker.module, MOCKS)) ? true : null;
 }
 
 /**
@@ -193,4 +318,4 @@ function assumed(codebase) {
   return Object.fromEntries([...found].sort().map((op) => [op, ['external']]));
 }
 
-module.exports = { name: 'http-server', detect, classifyParam, requestRead, routeText, routePrefix, assumed };
+module.exports = { name: 'http-server', detect, classifyParam, requestRead, requestField, respondsWrite, routeText, routePrefix, boundRoute, mocksRoute, markedRoute, assumed };

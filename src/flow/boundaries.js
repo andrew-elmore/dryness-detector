@@ -274,29 +274,36 @@ function chainedHandlers(host, outer, handler) {
 /**
  * The handlers a function, or the top level of a file, binds to routes by name: in a call that carries a route
  * literal, each plain name or path passed to it, to a verb-named call nested in its arguments, like
- * get(list_orders).post(create_order) inside .route("/orders", ...), or to a verb-named call made on its result, like
+ * get(list_orders).post(create_order) inside .route("/orders", ...), or to a call made there on the result of a
+ * verb-named call given nothing, like to(home) in web::get().to(home), or to a verb-named call made on its result, like
  * app.route('/x').get(getX). Names and paths that hold data, like the function's parameters, the values of a function
  * it is written inside or the fields of its class, are not handlers and are left out. Targets are names as written,
  * for call linking to resolve; at is where the registering call is.
  * @param {import('../core').CallFact[]} calls the calls of one function, or those outside any function in a file
  * @param {(ref: string) => boolean} holds whether a name or path holds data; none does at the top level
+ * @param {(fact: import('../core').CallFact) => string|null} [bound] the route a call with no route literal binds its
+ *   handlers to, as a recognizer tells, like the group's route for MapGet(GetTodos); null for none
  * @returns {{verb: string|null, path: string, target: string, at: {pos: number, end: number}}[]}
  */
-function registrations(calls, holds) {
+function registrations(calls, holds, bound = () => null) {
   const byPlace = new Map(calls.map((fact) => [`${fact.call.pos}:${fact.call.end}`, fact]));
   const outer = (fact) => (fact.into ? byPlace.get(`${fact.into.pos}:${fact.into.end}`) || null : null);
   const handler = (arg) => Boolean(arg.ref) && !holds(arg.ref);
+  const madeOn = (fact) => calls.find((item) => item.into && item.into.argIndex === -1 && item.into.pos === fact.call.pos && item.into.end === fact.call.end && !item.args.length) || null;
+  const verbAt = (fact) => verbOf(fact.call.name) || (madeOn(fact) ? verbOf(madeOn(fact).call.name) : null);
   const found = [];
   for (const host of calls) {
     const verb = verbOf(host.call.name);
     const literal = routeLiteral(host);
-    if (!literal) continue;
-    const path = endpointPath(literal.value.startsWith('/') ? literal.value : `/${literal.value}`);
+    const given = literal ? null : bound(host);
+    if (!literal && given === null) continue;
+    const text = literal ? literal.value : given;
+    const path = endpointPath(text.startsWith('/') ? text : `/${text}`);
     const at = { pos: host.call.pos, end: host.call.end };
-    for (const arg of host.args) if (handler(arg) && arg.index !== literal.index) found.push({ verb, path, target: arg.ref, at });
+    for (const arg of host.args) if (handler(arg) && !(literal && arg.index === literal.index)) found.push({ verb, path, target: arg.ref, at });
     for (const item of chainedHandlers(host, outer, handler)) found.push({ ...item, path, at });
     for (const inner of calls) {
-      const named = verbOf(inner.call.name);
+      const named = verbAt(inner);
       let step = inner;
       let link = null;
       while (step && step !== host) {

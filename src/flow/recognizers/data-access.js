@@ -1,12 +1,20 @@
 const { languageName } = require('../../extract');
-const { readType, simpleName } = require('../identity');
-const { once, fromPackage, fileUses, codebaseUses, callsOf, extendsAny } = require('./codebase');
+const { readType, simpleName, words } = require('../identity');
+const { once, fromPackage, fileUses, codebaseUses, callsOf, extendsAny, ownerOf, definition } = require('./codebase');
 
-const PACKAGES = ['django', 'sqlalchemy', 'sqlmodel', '@prisma/client', 'typeorm', 'knex', 'firebase', 'firebase-admin', 'Dapper', 'Microsoft.EntityFrameworkCore', 'sqlx', 'diesel'];
+const PACKAGES = ['django', 'sqlalchemy', 'sqlmodel', '@prisma/client', 'typeorm', 'knex', 'firebase', 'firebase-admin', 'Dapper', 'Microsoft.EntityFrameworkCore', 'sqlx', 'diesel', 'sequelize', 'sequelize-typescript', 'aiosql'];
+const AIOSQL_VERBS = { create: 'create', insert: 'create', add: 'create', update: 'update', set: 'update', upsert: 'update', delete: 'delete', remove: 'delete' };
+const AIOSQL_READS = new Set(['get', 'select', 'list', 'find', 'count', 'fetch', 'search', 'filter', 'is', 'exists']);
+const SEQUELIZE = ['sequelize', 'sequelize-typescript'];
+const SEQUELIZE_VERBS = { create: 'create', bulkCreate: 'create', findOrCreate: 'create', upsert: 'update', update: 'update', increment: 'update', decrement: 'update', save: 'update', restore: 'update', destroy: 'delete', truncate: 'delete' };
+const SEQUELIZE_READS = new Set(['findAll', 'findOne', 'findByPk', 'findAndCountAll', 'count', 'max', 'min', 'sum', 'aggregate', 'reload']);
+const SEQUELIZE_BUILDS = new Set(['scope', 'unscoped', 'schema', 'build']);
+const SEQUELIZE_ONE = new Set(['findOne', 'findByPk', 'reload']);
 const DJANGO_VERBS = { create: 'create', bulk_create: 'create', get_or_create: 'create', update_or_create: 'update', update: 'update', bulk_update: 'update', delete: 'delete' };
 const DJANGO_READS = new Set(['get', 'filter', 'all', 'exclude', 'first', 'last', 'count', 'exists', 'values', 'values_list', 'order_by', 'aggregate', 'annotate']);
 const PRISMA_VERBS = { create: 'create', createMany: 'create', upsert: 'create', update: 'update', updateMany: 'update', delete: 'delete', deleteMany: 'delete' };
 const PRISMA_READS = new Set(['findMany', 'findFirst', 'findUnique', 'findFirstOrThrow', 'findUniqueOrThrow', 'count', 'aggregate', 'groupBy']);
+const PRISMA_THROWS = new Set(['findFirstOrThrow', 'findUniqueOrThrow']);
 const TYPEORM_VERBS = { save: null, insert: 'create', upsert: 'create', update: 'update', delete: 'delete', remove: 'delete', softDelete: 'delete' };
 const TYPEORM_READS = /^(find|count|exist)/;
 const TYPEORM_BUILDS = new Set(['create', 'merge']);
@@ -24,10 +32,11 @@ const SESSION_VERBS = { add: 'create', add_all: 'create', merge: 'update', delet
 const SQLX_TYPES = new Set(['PgPool', 'MySqlPool', 'SqlitePool', 'AnyPool', 'Pool', 'PgConnection', 'MySqlConnection', 'SqliteConnection', 'Transaction']);
 const DIESEL_VERBS = { insert_into: 'create', update: 'update', delete: 'delete' };
 const DIESEL_READS = new Set(['load', 'get_result', 'get_results', 'first']);
+const MAX_BASES = 4;
 
 /**
  * Whether the codebase reaches its store through a known data-access library: Django, SQLAlchemy or SQLModel,
- * Prisma, TypeORM, knex, Firebase, Dapper, Entity Framework Core, sqlx or diesel.
+ * aiosql, Prisma, TypeORM, knex, Firebase, Sequelize, Dapper, Entity Framework Core, sqlx or diesel.
  * @param {import('./codebase').Codebase} codebase
  * @returns {boolean}
  */
@@ -108,14 +117,16 @@ function django(root, names, codebase) {
 
 /**
  * A Prisma call, like prisma.order.findMany(...), on a client made from PrismaClient or imported from @prisma/client;
- * the model it is made on is the table.
+ * the model it is made on is the table. findUniqueOrThrow and findFirstOrThrow fail when nothing is found, which
+ * checks for a missing record (NULL_GUARD).
  * @param {object} root
  * @param {string[]} names
  * @returns {object|null}
  */
 function prisma(root, names) {
   if (rootTypeName(root) !== 'PrismaClient' && !fromPackage(rootModule(root), ['@prisma/client'])) return null;
-  return { class: 'store', entities: [], tables: root.member && !root.member.startsWith('$') ? [root.member.toLowerCase()] : [], ...directionBy(names, PRISMA_VERBS, PRISMA_READS) };
+  const checks = PRISMA_THROWS.has(names[names.length - 1]) ? { checks: ['NULL_GUARD'] } : {};
+  return { class: 'store', entities: [], tables: root.member && !root.member.startsWith('$') ? [root.member.toLowerCase()] : [], ...directionBy(names, PRISMA_VERBS, PRISMA_READS), ...checks };
 }
 
 /**
@@ -165,6 +176,101 @@ function firebase(root, chain, names) {
 }
 
 /**
+ * Whether a class of the codebase, or a class it extends there, declares a function of a name, like a static findByPk
+ * a model writes over Sequelize's own.
+ * @param {string} name the class
+ * @param {string} method
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {boolean}
+ */
+function declaresMethod(name, method, codebase) {
+  const own = once(codebase, 'data-access:methods', () => new Set(codebase.parts.flatMap((part) => part.functions.map((fn) => fn.name.split(' > ')[0]))));
+  const seen = new Set();
+  for (const queue = [name]; queue.length;) {
+    const current = queue.pop();
+    if (seen.has(current)) continue;
+    seen.add(current);
+    if (own.has(`${current}.${method}`)) return true;
+    for (const declaration of codebase.declarations.get(current) || []) queue.push(...declaration.bases.map((base) => simpleName(base.replace(/[<(][\s\S]*$/, ''))));
+  }
+  return false;
+}
+
+/**
+ * The class of the codebase a name a file uses stands for, when it is a Sequelize model: one that extends Model
+ * imported from Sequelize, itself or through classes of the codebase it extends, like IdModel, each base found where
+ * its file imports it from; null for any other name, like a client-side model that extends a Model class of the
+ * codebase's own. The class declared in the file the name is imported from is taken first, else the one model of that
+ * name.
+ * @param {string|null} name
+ * @param {string|null} file the file the name is used in
+ * @param {import('./codebase').Codebase} codebase
+ * @param {number} [depth]
+ * @returns {object|null} the declaration
+ */
+function sequelizeClass(name, file, codebase, depth = 0) {
+  if (!name || depth > MAX_BASES) return null;
+  const all = (codebase.declarations.get(name) || []).filter((declaration) => !declaration.typeOnly);
+  const found = file ? definition(codebase, file, name) : null;
+  const here = all.filter((declaration) => declaration.file === (found ? found.file : file));
+  const model = (declaration) => declaration.bases.some((base) => {
+    const plain = simpleName(base.replace(/[<(][\s\S]*$/, ''));
+    const binding = (codebase.bindings.get(declaration.file) || new Map()).get(plain);
+    return (binding && fromPackage(binding.module, SEQUELIZE)) || Boolean(sequelizeClass(plain, declaration.file, codebase, depth + 1));
+  });
+  const models = (here.length ? here : all).filter(model);
+  return models.length === 1 ? models[0] : null;
+}
+
+/**
+ * The Sequelize model a chain's root holds: the model itself for a static call, like Document.findAll(...); the model
+ * a method of it calls through this, like this.findOne(...) in a static method of Document; the model the root's type
+ * names; or the model the call that set the root reads, like Document for document in
+ * `const document = await Document.findByPk(id); await document.save()`; each as sequelizeClass tells.
+ * @param {object} root
+ * @param {import('../../core').CallFact[]} chain
+ * @param {object} fn
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {object|null} the model's declaration
+ */
+function sequelizeModel(root, chain, fn, codebase) {
+  const own = root.path.length > 1 ? sequelizeClass(root.root, fn.file, codebase) : null;
+  if (own) return own;
+  const owner = root.root === 'this' ? ownerOf(codebase, fn).find((declaration) => declaration.file === fn.file && sequelizeClass(declaration.name, fn.file, codebase)) : null;
+  if (owner) return sequelizeClass(owner.name, fn.file, codebase);
+  const typed = sequelizeClass(rootTypeName(root), fn.file, codebase);
+  if (typed) return typed;
+  const def = (fn.events.get(root.root) || []).filter((event) => event.kind === 'def' && event.span && event.pos < chain[0].call.pos).pop();
+  const made = def ? fn.calls.find((fact) => fact.top && fact.top[0] === def.span[0] && fact.top[1] === def.span[1]) : null;
+  return made && made.call.path.length > 1 && (SEQUELIZE_READS.has(made.call.name) || made.call.name === 'create') ? sequelizeClass(made.call.path[0], fn.file, codebase) : null;
+}
+
+/**
+ * A Sequelize call, in a codebase that uses Sequelize, on a model, as sequelizeModel tells, with a name of Sequelize's
+ * own that the model does not write over: findAll, findOne, count and the like read, create, update, save, destroy and
+ * the like write; scope, unscoped and build only make a query or a record in memory, so a chain of them alone is no
+ * store call. findOne, findByPk and reload give one record; given rejectOnEmpty: true, they fail when nothing is
+ * found, which checks for a missing record (NULL_GUARD).
+ * @param {object} root
+ * @param {import('../../core').CallFact[]} chain
+ * @param {string[]} names
+ * @param {object} fn
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {object|null}
+ */
+function sequelize(root, chain, names, fn, codebase) {
+  if (!once(codebase, 'data-access:sequelize', () => codebaseUses(codebase, SEQUELIZE))) return null;
+  const last = names[names.length - 1];
+  const known = (name) => SEQUELIZE_READS.has(name) || Object.prototype.hasOwnProperty.call(SEQUELIZE_VERBS, name) || SEQUELIZE_BUILDS.has(name);
+  if (!known(last)) return null;
+  const model = sequelizeModel(root, chain, fn, codebase);
+  if (!model || names.some((name) => !known(name) || declaresMethod(model.name, name, codebase))) return null;
+  if (names.every((name) => SEQUELIZE_BUILDS.has(name))) return { skip: true };
+  const rejects = chain[chain.length - 1].args.some((arg) => arg.shape && arg.shape.flags && arg.shape.flags.rejectOnEmpty === 'true');
+  return { class: 'store', port: `${model.file}#${model.name}`, entities: [model.name], tables: [], ...directionBy(names, SEQUELIZE_VERBS, SEQUELIZE_READS), ...(SEQUELIZE_ONE.has(last) ? { cardinality: 'one' } : {}), ...(rejects ? { checks: ['NULL_GUARD'] } : {}) };
+}
+
+/**
  * The records the codebase declares that a chain's calls name as type arguments, like Order in QueryFirst<Order>(sql).
  * @param {import('../../core').CallFact[]} chain
  * @param {import('./codebase').Codebase} codebase
@@ -190,9 +296,23 @@ function dapper(chain, names, fn, codebase) {
 }
 
 /**
- * An Entity Framework Core call on a root typed as the codebase's DbContext or as DbSet<T>, like _db.Orders.Add(order)
- * or _db.SaveChanges(), on T and the records named as type arguments, like Order in _db.Set<Order>(); the data goes
- * the way the flow shows.
+ * The interfaces the codebase's DbContext classes implement, like IApplicationDbContext for
+ * `class ApplicationDbContext : DbContext, IApplicationDbContext`, so a call on a value typed as one is a call on the
+ * context.
+ * @param {import('./codebase').Codebase} codebase
+ * @returns {Set<string>}
+ */
+function contextInterfaces(codebase) {
+  return once(codebase, 'data-access:ef-interfaces', () => new Set([...codebase.declarations.values()].flat()
+    .filter((declaration) => languageName(declaration.file) === 'C#' && extendsAny(codebase, declaration.name, EF_BASES))
+    .flatMap((declaration) => declaration.bases.map((base) => simpleName(base.replace(/<.*$/, ''))))
+    .filter((name) => !EF_BASES.includes(name))));
+}
+
+/**
+ * An Entity Framework Core call on a root typed as the codebase's DbContext, an interface a DbContext of the codebase
+ * implements, or DbSet<T>, like _db.Orders.Add(order) or _context.SaveChangesAsync(), on T and the records named as type
+ * arguments, like Order in _db.Set<Order>(); the data goes the way the flow shows.
  * @param {object} root
  * @param {import('../../core').CallFact[]} chain
  * @param {import('./codebase').Codebase} codebase
@@ -200,9 +320,25 @@ function dapper(chain, names, fn, codebase) {
  */
 function entityFramework(root, chain, codebase) {
   const type = rootTypeName(root);
-  if (!type || (type !== 'DbSet' && !extendsAny(codebase, type, EF_BASES))) return null;
+  if (!type || (type !== 'DbSet' && !extendsAny(codebase, type, EF_BASES) && !contextInterfaces(codebase).has(type))) return null;
   const entity = type === 'DbSet' ? rootTypeArgument(root) : null;
   return { class: 'store', entities: [...new Set([...(entity ? [entity] : []), ...declaredTypeArgs(chain, codebase)])], tables: [] };
+}
+
+/**
+ * An aiosql call on a root made by aiosql, like queries.get_user_by_email(conn, email=email) with
+ * `queries = aiosql.from_path(path, "asyncpg")`: each method runs the SQL query of its name, so the first word of the
+ * name says the way data goes, like get or list for a read and create or delete for a write.
+ * @param {object} root
+ * @param {string[]} names
+ * @returns {object|null}
+ */
+function aiosql(root, names) {
+  const defined = root.defined || null;
+  if (!defined || !fromPackage(defined.from || defined.module, ['aiosql']) || root.path.length < 2) return null;
+  const first = words(names[names.length - 1])[0];
+  const way = Object.prototype.hasOwnProperty.call(AIOSQL_VERBS, first) ? { direction: 'write', verb: AIOSQL_VERBS[first] } : AIOSQL_READS.has(first) ? { direction: 'read', verb: null } : {};
+  return { class: 'store', entities: [], tables: [], ...way };
 }
 
 /**
@@ -268,7 +404,8 @@ function diesel(root, chain, names, fn, codebase) {
 
 /**
  * What a known data-access library says a chain of calls is: a store call, with the records and tables it names and,
- * when its names say it, the way data goes and the write verb class; or a call that only builds something in memory,
+ * when its names say it, the way data goes, the write verb class and how many records it gives back; or a call that
+ * only builds something in memory,
  * like a TypeORM create(dto) or a Firebase ref(db, path), which is no port call (skip). Null when no library tells.
  * @param {import('../../core').CallFact[]} chain
  * @param {{root: string, member: string|null, path: string[], module: string|null, type: string|null,
@@ -276,15 +413,17 @@ function diesel(root, chain, names, fn, codebase) {
  * @param {object} fn
  * @param {import('./codebase').Codebase} codebase
  * @returns {{class?: string, entities?: string[], tables?: string[], direction?: 'read'|'write', verb?: string|null,
- *   skip?: true}|null}
+ *   cardinality?: 'one'|'many', checks?: string[], port?: string, skip?: true}|null} checks are the operations the call
+ *   itself does to what it gives back; port is the id of the port, as the file that declares the record class of the
+ *   codebase the call is made on, or on a value of, and the class's name
  */
 function classifyCall(chain, root, fn, codebase) {
   const names = chain.map((fact) => simpleName(fact.call.name));
   const language = languageName(fn.file);
-  if (language === 'Python') return django(root, names, codebase) || sqlalchemy(root, names);
+  if (language === 'Python') return django(root, names, codebase) || sqlalchemy(root, names) || aiosql(root, names);
   if (language === 'C#') return entityFramework(root, chain, codebase) || dapper(chain, names, fn, codebase);
   if (language === 'Rust') return diesel(root, chain, names, fn, codebase) || sqlx(root);
-  return prisma(root, names) || typeorm(root, names) || knex(root, chain, names) || firebase(root, chain, names);
+  return prisma(root, names) || typeorm(root, names) || knex(root, chain, names) || firebase(root, chain, names) || sequelize(root, chain, names, fn, codebase);
 }
 
 module.exports = { name: 'data-access', detect, classifyCall };

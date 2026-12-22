@@ -29,6 +29,7 @@ const LITERALS = { string: new Set(['string']), bool: new Set(['true', 'false'])
 const EXITS = { raise_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
 const RESULT_PASSES = new Set(['await']);
 const ENUM_BASES = new Set(['Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag']);
+const DATACLASS = /^@(dataclasses\.)?dataclass\b/;
 const VOCAB = {
   wrappers: new Set(['Optional', 'Awaitable', 'Annotated', 'Final', 'ClassVar']),
   collections: new Set(['List', 'list', 'Sequence', 'MutableSequence', 'Iterable', 'Iterator', 'Collection', 'Set', 'set', 'FrozenSet', 'frozenset', 'AbstractSet']),
@@ -41,7 +42,7 @@ const VOCAB = {
     'asyncio.Semaphore', 'asyncio.Condition', 'asyncio.Queue', 'asyncio.Future', 'asyncio.get_event_loop', 'asyncio.get_running_loop',
     'time.sleep', 'threading', 'concurrent.futures',
   ]),
-  wrapperCalls: new Set(),
+  wrapperCalls: new Set(['super']),
   classValues: true,
   opNames: new Map([
     ['json.loads', 'PARSE'], ['json.load', 'PARSE'], ['int', 'PARSE'], ['float', 'PARSE'], ['json.dumps', 'SERIALIZE'], ['json.dump', 'SERIALIZE'],
@@ -57,6 +58,7 @@ const VOCAB = {
   bareFields: false,
   errorValues: false,
   textMethods: new Set(['startswith', 'endswith', 'replace', 'split', 'rsplit', 'find', 'rfind', 'index', 'removeprefix', 'removesuffix', 'strip', 'lstrip', 'rstrip', 'format', 'join', 'match', 'fullmatch', 'search', 'sub']),
+  searchMethods: new Set(['startswith', 'endswith', 'replace', 'split', 'rsplit', 'find', 'rfind', 'removeprefix', 'removesuffix', 'strip', 'lstrip', 'rstrip', 'match', 'fullmatch', 'search', 'sub']),
   memoryTypes: new Set(['dict', 'list', 'set', 'frozenset', 'tuple', 'Dict', 'List', 'Set', 'Tuple', 'defaultdict', 'OrderedDict', 'Counter', 'deque']),
   continuations: new Set(),
 };
@@ -246,7 +248,7 @@ function define(node, record, unwrap) {
       return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`, () => defDetails(node, node.get('right'), null)) : [];
     }
     case 'named_expression': return bind(targets(node.get('name')), valueKind(node.get('value'), unwrap), () => defDetails(node, node.get('value'), null));
-    case 'for_statement': case 'for_in_clause': return bind(targets(node.get('left')), 'element', () => defDetails(node, node.get('right'), null));
+    case 'for_statement': case 'for_in_clause': return bind(targets(node.get('left')), 'element', () => ({ ...defDetails(node, node.get('right'), null), ...(node.get('left').type === 'identifier' ? {} : { unpacked: true }) }));
     case 'as_pattern': {
       const inExcept = node.parent && node.parent.type === 'except_clause';
       return bind(targets(node.get('alias')), inExcept ? 'error' : 'context', () => defDetails(node, inExcept ? null : node.namedNodes[0], null));
@@ -543,7 +545,8 @@ function callNames(call, unwrap) {
 /**
  * Every class in a file, with its bases, decorators, methods, class-level fields (the typed ones, and the untyped ones
  * set by a call, like id = Column(Integer), with the names that call is made with), the string values its class
- * attributes are set to, and whether it extends one of the standard library's enum types.
+ * attributes are set to, whether it extends one of the standard library's enum types, whether the standard
+ * library's @dataclass writes its __init__, and whether another decorator may write it.
  * @param {object} root
  * @param {Function} unwrap
  * @returns {import('../core').Declaration[]}
@@ -567,6 +570,8 @@ function declarations(root, unwrap) {
         methods: declaredMethods(body),
         constants,
         enum: baseTexts.some((base) => ENUM_BASES.has(base.split('.').pop())),
+        ...(decoratorTexts(node).some((text) => DATACLASS.test(text) && !/\binit\s*=\s*False\b/.test(text)) ? { madeConstructor: true } : {}),
+        ...(decoratorTexts(node).some((text) => !DATACLASS.test(text)) ? { constructorUnknown: true } : {}),
         start: node.start,
       });
     }
@@ -908,6 +913,7 @@ function flowFacts(fn, unwrap) {
       if (node.type === 'return_statement') return node.namedNodes[0] || node;
       return node.field === 'body' && node.parent && node.parent.type === 'lambda' ? node : null;
     },
+    valueKind: reader.valueKind,
     callOf: (node) => callFactOf(node, unwrap, reader),
   });
 }

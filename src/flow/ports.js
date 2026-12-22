@@ -1,4 +1,4 @@
-const { verbOf, sqlOf, locatorOf, routeLiteral } = require('./boundaries');
+const { verbOf, sqlOf, locatorOf, routeLiteral, isLocator } = require('./boundaries');
 const { words, typeName, readType } = require('./identity');
 const { tailNames, globMatch } = require('./taxonomy');
 const { languageName } = require('../extract');
@@ -7,6 +7,7 @@ const PORT_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'stor
 const CALLED_NOUNS = { repo: 'store', repository: 'store', dao: 'store', db: 'store', client: 'http', api: 'http', cache: 'cache', queue: 'queue', fetch: 'http', request: 'http', ajax: 'http' };
 const CERTAIN = new Set(['awaited', 'sql', 'url', 'entity', 'stdlib', 'config', 'known']);
 const IN_MEMORY = new Set(['PARSE', 'SERIALIZE']);
+const SELF_NAMES = new Set(['this', 'self', 'Self']);
 const MAX_IMPORT_HOPS = 8;
 const MAX_READ_THROUGH = 3;
 const CLASS_ORDER = ['custom', 'store', 'http', 'file', 'process', 'net', 'cache', 'queue', 'unknown'];
@@ -42,6 +43,8 @@ const MANY_USES = new Set([
  *   says read or write the store, like MyDb.Fetch*
  * @property {(file: string) => string|null} [moduleOf] the module other files import a file's top-level names from,
  *   written as a binding writes it; without it an imported root is known by its module
+ * @property {(file: string, spec: string) => string|null} [resolveModule] the file of the codebase a module written in a
+ *   file names, as the file's language reads it, like a relative path or a path alias; null for a package
  * @property {import('./recognizers').Recognized} [recognized] what the optional recognizers that are on tell, like
  *   what a chain on a known data-access library is
  */
@@ -74,13 +77,16 @@ const MANY_USES = new Set([
  * @property {'config'|'sql'|'known'|'http'|'mode'|'flow'|'name'|null} by what decided the direction: a configured
  *   store boundary, a SQL verb, the names of a known data-access library, an HTTP method, a file open mode, data going
  *   in or the result going on, or a name that says a write on its own
- * @property {'one'|'many'|null} cardinality
+ * @property {'one'|'many'|null} cardinality how many records it gives back: as cardinalityOf tells, or else as a known
+ *   data-access library says its call does, like Sequelize findByPk
  * @property {string[]} tables the store tables or entity sets the chain names
  * @property {boolean} paged whether a SQL text of the chain returns one page of rows, like one with LIMIT
  * @property {string[]} entities the declared records the chain names
  * @property {string|null} endpoint the normalized URL of an HTTP call
  * @property {string|null} template the URL of an HTTP call with {i} for parameters a caller fills in
  * @property {string|null} method the HTTP method of an HTTP call, in capitals, as requestMethod tells
+ * @property {string[]} [checks] the operations the call itself does to what it gives back, as a known data-access
+ *   library says, like NULL_GUARD for a read that fails when it finds nothing
  */
 
 /**
@@ -782,10 +788,12 @@ function heldRecords(field, vocab, context) {
 }
 
 /**
- * What a chain shows about the I/O it does: awaited, a SQL text and its tables given to any call that does not only
+ * What a chain shows about the I/O it does: awaited, on a call of it or inside an awaited call that combines work, as
+ * awaitedInside tells, a SQL text and its tables given to any call that does not only
  * build or print text (format! only builds the SQL that the call it is handed to runs, and a chain that ends in a
  * method of text, like url.startsWith('https://'), only reads text), a URL given to any call that
- * does not only build or print text, as url when something comes back from the chain and as locator
+ * does not only build or print text, also one whose path a caller completes, like `${API_ROOT}${url}` with API_ROOT
+ * 'https://api.example.com', as url when something comes back from the chain and as locator
  * when its result is dropped (the URL is kept as the chain's endpoint either way, and both say HTTP, but only url
  * shows on its own that the root is I/O, since a dropped res.redirect('/login') or navigate('/orders') only points
  * somewhere), a data record named as an argument, as the type argument of a call that
@@ -807,7 +815,8 @@ function heldRecords(field, vocab, context) {
  * A record named as the type argument of a call in an awaited chain that shows none of this,
  * like Order in client.get(url).send().await?.json::<Vec<Order>>(), is kept among the entities as a hint of the data
  * that comes back, but is no evidence of a store. Also a standard-library port, or, as a heuristic
- * only, a root named like a repository, a client or a requester; a function called by itself counts only when its
+ * only, a root named like a repository, a client or a requester, unless its type is a data record of the codebase, like
+ * oauthClient typed OAuthClient; a function called by itself counts only when its
  * name says a repository, a database, a client or a request, not a context, a session or a store, which a function
  * gives from memory, like useContext() or useStore(). A call given a function along with a type
  * configures that type, like Configure<Options>(o => ...), so the type it names is not data it moves. A SQL text or
@@ -878,9 +887,10 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
       found.template = locator.template;
       found.endpoint = locator.path;
       found.bare = index === 0 && Boolean(own) && fact.args.length === 1;
-      if (locator.path) found.kinds.add(comesBack(chain, fn, root, found.method) ? 'url' : 'locator');
+      if (locator.path || isLocator(locator.template)) found.kinds.add(comesBack(chain, fn, root, found.method) ? 'url' : 'locator');
     }
   });
+  if (awaitedInside(chain[chain.length - 1], fn, vocab)) found.kinds.add('awaited');
   const located = found.kinds.has('sql') || found.kinds.has('url');
   recordArgs.filter((item) => item.naming || located).forEach((item) => addEntity(item.name));
   typeArgs.filter((item) => (item.handle && !found.endpoint) || located).forEach((item) => addEntity(recordName(item.arg, vocab, context)));
@@ -903,11 +913,24 @@ function evidenceOf(chain, fn, root, typed, binders, context, modules) {
   if (found.kinds.has('awaited')) typeArgs.forEach((item) => addEntity(recordName(item.arg, vocab, context)));
   const noun = words(root.root.split('.').pop()).pop();
   const nouns = root.path.length === 1 ? CALLED_NOUNS : PORT_NOUNS;
-  if (nouns[noun]) {
+  if (nouns[noun] && !(typed && isRecord(typed, context))) {
     found.kinds.add('noun');
     found.noun = nouns[noun];
   }
   return found;
+}
+
+/**
+ * Whether a call is made inside an awaited call that only waits for or combines work, like findOrders(id) in
+ * `await Promise.all([findOrders(id), findLines(id)])`, so its result is awaited there.
+ * @param {import('../core').CallFact} fact
+ * @param {object} fn the function the call is made in
+ * @param {import('../core').TypeVocabulary} vocab
+ * @returns {boolean}
+ */
+function awaitedInside(fact, fn, vocab) {
+  const waits = (host) => [host.call.path.join('.'), host.call.path.join('::'), host.call.path[0]].some((name) => vocab.asyncCalls.has(name));
+  return fn.calls.some((host) => host !== fact && host.call.awaited && waits(host) && host.args.some((arg) => arg.span && arg.span[0] <= fact.top[0] && fact.top[1] <= arg.span[1]));
 }
 
 /**
@@ -1388,7 +1411,8 @@ function moduleFile(module, modules) {
 
 /**
  * Where a name a file binds at its top level is defined, or null when the file does not bind it: the file and its
- * binding there, followed through files of the codebase that import and export it again. A namespace or default import
+ * binding there, followed through files of the codebase that import and export it again; a module no file's module
+ * names, like a relative path or a path alias, is the file the importing file's language reads it as. A namespace or default import
  * is followed to the name the module exports as itself, or else to the member read from it, like pool in
  * db.pool.query(sql). An import from a package, or from a module no one file of the codebase is, stays the importing
  * file's binding. An import of a file of the codebase that does not bind the name at its top level, like a default
@@ -1404,14 +1428,15 @@ function moduleFile(module, modules) {
 function definitionOf(file, name, member, context, modules, hops = 0) {
   const binding = (context.bindings.get(file) || new Map()).get(name);
   if (!binding) return null;
-  const source = binding.module && hops < MAX_IMPORT_HOPS ? moduleFile(binding.module, modules) : null;
+  const source = binding.module && hops < MAX_IMPORT_HOPS ? moduleFile(binding.module, modules) || (context.resolveModule ? context.resolveModule(file, binding.module) : null) : null;
   return (source && exportedBy(source, binding.member, member, context, modules, hops + 1)) || { file: source || file, binding };
 }
 
 /**
  * Where a name a file of the codebase gives other files is defined, as definitionOf follows it: the name imported
  * from the file, or, when the module itself is imported, the name it exports as itself, or else the member read from
- * it. Null when the file binds no such name at its top level.
+ * it; a name imported as default, like User in `export { default as User } from "./User"`, is the name it exports as
+ * itself. Null when the file binds no such name at its top level.
  * @param {string} source the file
  * @param {string|null} imported the name imported from it, or null for the module itself
  * @param {string|null} member the member read from the module
@@ -1422,7 +1447,8 @@ function definitionOf(file, name, member, context, modules, hops = 0) {
  */
 function exportedBy(source, imported, member, context, modules, hops = 0) {
   const names = context.bindings.get(source);
-  const exported = names && (imported ? names.get(imported) : [...names.values()].find((item) => item.default) || (member && names.get(member)));
+  const marked = names && [...names.values()].find((item) => item.default);
+  const exported = names && (imported === 'default' ? marked : imported ? names.get(imported) : marked || (member && names.get(member)));
   return exported ? definitionOf(source, exported.name, null, context, modules, hops) : null;
 }
 
@@ -1478,7 +1504,9 @@ function knownCall(found, known) {
 
 /**
  * A chain worth looking at as a possible port call: its root, the root's type and the evidence it shows, or null for
- * a chain that does not start on plain names, calls a parameter, calls a declared record, is made on a value of one of
+ * a chain that does not start on plain names, starts by running a function written in place or loading a module, like
+ * an IIFE or import('./editor'), calls a method of the object the function runs on, like this.fetchData(), with no
+ * SQL text, URL, standard-library I/O, configured port or known library to show I/O, calls a parameter, calls a declared record, is made on a value of one of
  * the language's in-memory types, like a Rust HashMap or a C# Dictionary, starts by wrapping a value
  * the way the language does, like Some(x) or Ok(x) in Rust, starts with a qualified call the language's operation
  * table names as parsing or serializing in memory, like JSON.parse or serde_json::from_str, or goes to code in the
@@ -1489,7 +1517,10 @@ function knownCall(found, known) {
  * function and the root, so variables of the same name in two functions are two roots; a root reached through this
  * or self by the file and root; a root the file binds at its top level by bindingId, so requests, or requests imported
  * as rq, is one port in every file, and a module-level client is one port in the file that makes it and in every file
- * that imports it; and a root nothing in the file binds, like a global or a type, by its name. A recognizer that is on
+ * that imports it; and a root nothing in the file binds, like a global or a type, by its name. A chain a known
+ * data-access library makes on a record class of the codebase, or on a value of it, like a Sequelize Document.findAll()
+ * or document.save(), is known by the file that declares the class and its name, however the class was imported. A
+ * recognizer that is on
  * can say what the chain is from the data-access library it uses, as knownCall adds it, which also keeps a chain on a
  * declared type, like a Django Order.objects.filter(...), or drop one that only builds something in memory, like a
  * TypeORM create(dto).
@@ -1502,7 +1533,7 @@ function knownCall(found, known) {
  */
 function candidateOf(chain, fn, binders, context, modules) {
   const root = rootOf(chain);
-  if (!root) return null;
+  if (!root || chain[0].call.inPlace) return null;
   const vocab = context.vocabOf(fn.file);
   if (root.path.length === 1 && vocab.wrapperCalls.has(root.root)) return null;
   if (tailNames(chain[0].call).some((name) => /[.:]/.test(name) && IN_MEMORY.has(vocab.opNames.get(name)))) return null;
@@ -1528,9 +1559,10 @@ function candidateOf(chain, fn, binders, context, modules) {
   found.boundary = named || boundaryOf(chain, typed, context);
   if (found.boundary || configured(root, typed, !member && !binder, defined ? { file: bound.slice(0, at), binding: defined } : null, fn, context)) found.kinds.add('config');
   if (known) knownCall(found, known);
+  if (SELF_NAMES.has(root.root) && !['sql', 'url', 'locator', 'stdlib', 'config', 'known'].some((kind) => found.kinds.has(kind))) return null;
   const located = found.kinds.has('sql') || found.boundary || found.known || (context.byName && context.byName(chain[0], fn) && (chainClass(found) || { strength: 0 }).strength >= 2);
   if (context.resolves && context.resolves(chain[0], fn) && !located) return null;
-  return { chain, id: typed || found.stdlibName || own || bound || root.root, found };
+  return { chain, id: (known && known.port) || typed || found.stdlibName || own || bound || root.root, found };
 }
 
 /**
@@ -1723,17 +1755,18 @@ function findPorts(functions, context) {
         certain: port.certain,
         evidence: [...found.kinds].sort(),
         ...directionOf(chain, fn, port, found, held, context, vocab),
-        cardinality: cardinalityOf(chain, fn, found.entities, port.class === 'http' ? found.endpoint : null, context, vocab),
+        cardinality: cardinalityOf(chain, fn, found.entities, port.class === 'http' ? found.endpoint : null, context, vocab) || (found.known && found.known.cardinality) || null,
         tables: found.tables,
         paged: found.paged,
         entities: found.entities,
         endpoint: port.class === 'http' ? found.endpoint : null,
         template: port.class === 'http' ? found.template : null,
         method: port.class === 'http' ? requestMethod(found) : null,
+        ...(found.known && found.known.checks ? { checks: found.known.checks } : {}),
       });
     }
   });
   return { ports, calls };
 }
 
-module.exports = { findPorts, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey, moduleIndex, definitionOf, exportedBy, heldString, givenMethod };
+module.exports = { findPorts, awaitedInside, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, chainsOf, placeKey, moduleIndex, definitionOf, exportedBy, heldString, givenMethod };

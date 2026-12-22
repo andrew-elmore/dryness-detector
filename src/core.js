@@ -89,7 +89,14 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   evidently has when it has no annotation
  * @property {LiteralShape} [shape] in the consistency input, the fields a definition's literal value sets
  * @property {StringPart[]} [parts] in the consistency input, the parts of a definition's value when it is a string
+ * @property {boolean} [unpacked] in the consistency input, whether a loop definition binds a part of each element
+ *   through a pattern, like weekStart in `for (const { weekStart } of weeks)` or a in `for a, b in rows`, rather
+ *   than the element itself
  * @property {string} [field] the field a read-field or write-field use reads or writes
+ * @property {string} [subfield] in the consistency input of JavaScript and TypeScript, the field a read-field use
+ *   reads from that field, like body in ctx.request.body
+ * @property {boolean} [nullSafe] in the consistency input of JavaScript, TypeScript and C#, whether the use reads a field
+ *   or calls a method only when the variable holds a value, like team?.name
  * @property {CallDescriptor & {argIndex: number, keyword?: string}} [call] the call a use is an argument or receiver
  *   of; argIndex is -1 for the receiver
  */
@@ -105,6 +112,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   literal arguments, strings without their quotes
  * @property {boolean} awaited whether the call is awaited directly
  * @property {boolean} macro whether the call is a macro invocation
+ * @property {boolean} [inPlace] whether the call runs a function written in place, like (function () { ... })(), or
+ *   loads a module, like import('./editor'), so it does no I/O of its own
  * @property {boolean} construct whether the call makes a new object of a type: a constructor call written with new,
  *   like new SqlCommand(sql, conn), a call of a class by its name in Python, like requests.Session(), or a Type::new
  *   or Type::default call in Rust
@@ -128,6 +137,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   is one, like ordersReducer in { orders: ordersReducer } or orders in { orders }
  * @property {Object<string, LiteralShape>} [nested] in JavaScript and TypeScript, the shape of each field set to a
  *   literal object of its own
+ * @property {Object<string, string>} [flags] in JavaScript and TypeScript, each field set to true or false, as
+ *   written, like rejectOnEmpty in { rejectOnEmpty: true }
  */
 
 /**
@@ -178,6 +189,12 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   data or a Python Enum subclass, so a value of it is a plain value rather than a record
  * @property {boolean} [typeOnly] whether it is only a type, with no value when the code runs, like a TypeScript
  *   interface or type alias, so a name handed to a call is never it
+ * @property {boolean} [madeConstructor] whether the language writes the constructor it runs from what it declares,
+ *   setting its fields from what it is given, like the __init__ of a Python @dataclass or the primary constructor of a
+ *   C# record or class with a parameter list, so no constructor of a type it extends runs in its place
+ * @property {boolean} [constructorUnknown] whether code the adapter cannot read may write the constructor it runs, like
+ *   a Python class decorator other than @dataclass or a TypeScript class decorator, so which constructor runs, its own
+ *   or one of a type it extends, cannot be told
  * @property {number} start where it starts; in the consistency input, file and line take its place
  */
 
@@ -229,6 +246,7 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {{owner: string, name: string, start?: number, local?: string}[]} [members]
  * @property {string[]} [namespaces]
  * @property {string[]} [usings]
+ * @property {string[]} [globalUsings] the usings a global using directive brings into every file of the project
  * @property {string[]} [statics]
  * @property {string[]} [mods]
  */
@@ -247,8 +265,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {Set<string>} asyncCalls standard-library and runtime names, by root name, type, module or path prefix,
  *   whose calls only schedule, wait for or combine work, like Promise.all, asyncio.sleep, Task.WhenAll or
  *   tokio::spawn, so awaiting them is no sign of I/O and what they give back is what the work they wait for gave back
- * @property {Set<string>} wrapperCalls names of calls that wrap a value in one of the wrapper types, besides the
- *   wrapper types' own names, like Ok and Some in Rust
+ * @property {Set<string>} wrapperCalls names of calls that give back a value the code already holds: that wrap a value
+ *   in one of the wrapper types, besides the wrapper types' own names, like Ok and Some in Rust, or that give the
+ *   object a method runs on as its parent class, like super() in Python
  * @property {boolean} classValues whether a class name can be passed to a function as a value, like Order in
  *   session.query(Order)
  * @property {Map<string, string>} opNames standard-library and well-known API names, by called name or by dotted or
@@ -257,14 +276,18 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {Set<string>} builtinMethods method names of the language's built-in values, like strings, lists, maps,
  *   promises and options, so a call of one on a value whose type cannot be told is not linked to code of the codebase
  *   by its name
- * @property {boolean} bareFields whether a method reads and writes the fields of its class by their bare names, like
- *   _orders in C#, so a name it does not declare can be a field
+ * @property {boolean} bareFields whether a method reads and writes the fields, and calls the methods, of its class by
+ *   their bare names, like _orders or Load() in C#, so a name it does not declare can be a field and a call with no
+ *   object written runs on the method's own object
  * @property {boolean} errorValues whether a failure is a value a call gives back, like a Rust Result, rather than an
  *   exception that goes up by itself, so returning what a call gives back hands its failure on
  * @property {Set<string>} memoryTypes the language's own types whose values live in memory, like lists, maps and sets,
  *   so a value of one is never a port
  * @property {Set<string>} textMethods method names of the language's text values that only read or build text, like
  *   startsWith or replace, so a path or URL handed to one, like url.startsWith('https://'), is no place called
+ * @property {Set<string>} searchMethods the text methods, and methods of the language's own values, whose first argument
+ *   is only looked for, tested against or split by, like the pattern of replace or the value of includes, so what
+ *   they give back does not hold that argument
  * @property {Set<string>} continuations method names of the language's built-in async values that hand what the work
  *   gave back to the function they are given, like then on a JavaScript promise
  */
@@ -290,8 +313,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   handlers share, or 'mixed' when they differ
  * @property {{start: number, end: number, kind: 'transaction', call: CallDescriptor}[]} scopes code run inside a
  *   transaction
- * @property {{pos: number, end: number, node: object}[]} returns values the function itself returns, from where they
- *   start to where they end; in the consistency input each has the type, literal shape and string parts of the
+ * @property {{pos: number, end: number, what: string, node: object}[]} returns values the function itself returns, from where they
+ *   start to where they end, with what kind of value each is, as a definition's what tells (object for a literal
+ *   object, call:name for what a call gives back); in the consistency input each has the type, literal shape and string parts of the
  *   returned value in place of its node
  * @property {FlowSite[]} sites the places in the function's code, those inside nested functions included, where the
  *   syntax alone shows what is done to a value
@@ -928,12 +952,14 @@ function fileDeclarations(lang, root, file, lineOf, covered) {
  * is left out of the fingerprints, rows and line counts, but stays in the consistency input, marked ignored when the
  * comment covers the consistency check. A file whose dry-check-ignore-file comment covers the duplication check gives
  * no fingerprints; it is still read for the consistency input when that check runs, and when the comment covers the
- * consistency check too, everything in it is marked ignored there.
+ * consistency check too, everything in it is marked ignored there. A file read for the consistency check only, like
+ * the script of a Vue component, gives its consistency input and no fingerprints, rows or line counts.
  * @param {Language} lang
  * @param {string} file repo-relative path
  * @param {string} text file contents
  * @param {Map<string, number>} intern shared subtree ids
- * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
+ * @param {{consistency?: boolean, flowOnly?: boolean}} [options] consistency: also read the consistency input;
+ *   flowOnly: read only the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean,
  *   flow: {file: string, declarations: object[], bindings: Binding[], module: ModuleFacts|null, calls: CallFact[],
  *   functions: object[], ignoredRanges: {start: number, end: number, reason: string|null}[],
@@ -944,13 +970,14 @@ function fileDeclarations(lang, root, file, lineOf, covered) {
  *   of its events and facts into a line number
  */
 function fingerprint(lang, file, text, intern, options = {}) {
-  const consistency = Boolean(options.consistency);
+  const consistency = Boolean(options.consistency || options.flowOnly);
+  const fingerprints = !options.flowOnly;
   const root = lang.parse(file, text);
   const lineOf = lineIndex(text);
   const skip = ignored(lang, root, text, lineOf, consistency);
   if (skip.file && !consistency) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: null };
   const flags = lang.codeLineFlags(root, text);
-  const read = (node) => !skip.file && !(node.dryCheckIgnored && node.dryCheckIgnored.duplication);
+  const read = (node) => fingerprints && !skip.file && !(node.dryCheckIgnored && node.dryCheckIgnored.duplication);
   const view = { ...lang, all: (node) => lang.all(node).filter(read), children: (node) => lang.children(node).filter(read) };
   const holds = (outer, inner) => outer !== inner && lang.start(outer) <= lang.start(inner) && lang.end(inner) <= lang.end(outer);
   const linesOf = (node) => {
@@ -961,7 +988,7 @@ function fingerprint(lang, file, text, intern, options = {}) {
     });
     return lang.lines(node, text) - hidden.size;
   };
-  const shapes = skip.file ? null : shapesOf(view, root, intern);
+  const shapes = skip.file || !fingerprints ? null : shapesOf(view, root, intern);
   const units = [];
   const sequences = [];
   const seen = new Map();
@@ -1032,7 +1059,7 @@ function fingerprint(lang, file, text, intern, options = {}) {
     for (const child of (consistency ? lang : view).all(node)) visit(child, inner, inside);
   };
   visit(root, '(top level)', true);
-  const counted = skip.file ? new Uint8Array(0) : readLines(view, root, lineOf, skip.ranges, flags);
+  const counted = skip.file || !fingerprints ? new Uint8Array(0) : readLines(view, root, lineOf, skip.ranges, flags);
   const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf, skip.consistency), bindings: lang.bindings(root, file), module: lang.imports(root, file), calls: topCalls, functions, ignoredRanges: skip.consistency, lineAt: lineFinder(text, flags) } : null;
   return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: skip.file, flow };
 }

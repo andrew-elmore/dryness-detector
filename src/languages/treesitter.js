@@ -8,6 +8,8 @@ const VALUE_PATH = '[A-Za-z_]\\w*(\\??\\.[A-Za-z_]\\w*|\\??\\[[^\\]]*\\])*';
 const PRESENCE = new RegExp(`^((!|not\\s)\\s*)*${VALUE_PATH}$`);
 const VALUE = new RegExp(`^${VALUE_PATH}$`);
 const NULL_LITERALS = new Set(['null', 'undefined', 'None', 'nil']);
+const THIS_NODES = new Set(['this_expression', 'this']);
+const NULL_SAFE_EQUAL = /^([A-Za-z_]\w*)\?\.[\w?.]*\s*===?\s*[^=\s]/;
 let runtime = null;
 
 /**
@@ -165,6 +167,7 @@ function adapter(spec) {
     pattern: spec.pattern,
     skipped: spec.skipped,
     tests: spec.tests,
+    flowOnly: spec.flowOnly,
     grammar: spec.grammar,
     strings: spec.strings,
     parser: null,
@@ -254,16 +257,18 @@ function collectFlow(fn, define, isRead, useKind, identifiers, describeUse, opti
 }
 
 /**
- * The details of a definition: the span of its value, the declaring node and the annotated type.
+ * The details of a definition: the span of its value, the declaring node, the annotated type, and whether the value
+ * is this, the object the function runs on.
  * @param {Node} node the declaring node
  * @param {Node|null} value the value expression, if any
  * @param {Node|null} type the type annotation, if any
- * @returns {{node: Node, span?: [number, number], type?: string}}
+ * @returns {{node: Node, span?: [number, number], type?: string, self?: boolean}}
  */
 function defDetails(node, value, type) {
   const details = { node };
   if (value) details.span = [value.start, value.end];
   if (type) details.type = type.text;
+  if (value && THIS_NODES.has(value.type)) details.self = true;
   return details;
 }
 
@@ -669,6 +674,8 @@ function nullNames(written, patterns) {
   const names = singleTests(written, patterns.joins).map((text) => {
     const plain = text.trim().replace(/^((!(?!=)|not\b)\s*)+/, '');
     if (/^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(plain)) return plain;
+    const safe = NULL_SAFE_EQUAL.exec(plain);
+    if (safe && plain === text.trim() && !patterns.null.test(plain)) return safe[1];
     if (!patterns.null.test(plain)) return null;
     const left = /^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:\bis\b|[!=]==?)/.exec(plain);
     const right = /[!=]==?\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)$/.exec(plain);
@@ -702,6 +709,8 @@ function nullNames(written, patterns) {
  * @param {(node: Node) => object|null} rules.tryOf
  * @param {(node: Node) => object|null} rules.scopeOf
  * @param {(node: Node) => Node|null} rules.returnOf the returned value or statement
+ * @param {(node: Node) => string} rules.valueKind what kind of value an expression makes, like object for a literal
+ *   object, so a returned value carries it; a returned this, the object the function runs on, is self
  * @param {(node: Node) => import('../core').CallFact|null} rules.callOf the fact of a call node
  * @returns {import('../core').FlowFacts}
  */
@@ -733,7 +742,7 @@ function collectFacts(fn, rules) {
     const site = rules.siteOf(node);
     if (site) facts.sites.push(site);
     const returned = own ? rules.returnOf(node) : null;
-    if (returned) facts.returns.push({ pos: returned.start, end: returned.end, node: returned });
+    if (returned) facts.returns.push({ pos: returned.start, end: returned.end, what: THIS_NODES.has(returned.type) ? 'self' : rules.valueKind(returned), node: returned });
     const call = rules.callOf(node);
     if (call) facts.calls.push(call);
     const body = call && !scope && TRANSACTION_CALL.test(call.call.name) ? callbackOf(node, call, rules) : null;

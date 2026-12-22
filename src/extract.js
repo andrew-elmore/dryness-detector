@@ -6,13 +6,17 @@ const csharp = require('./languages/csharp');
 const rust = require('./languages/rust');
 
 const LANGUAGES = [javascript, python, csharp, rust];
+const EMBEDDED = /\.(vue|svelte)$/;
+const SCRIPT_BLOCK = /(<script\b[^>]*>)([\s\S]*?)<\/script\s*>/gi;
 
 /**
+ * The language a file is written in: the one whose files it is, or JavaScript/TypeScript for a component whose
+ * script blocks are read, like a .vue or .svelte file.
  * @param {string} file
  * @returns {object|undefined}
  */
 function languageOf(file) {
-  return LANGUAGES.find((lang) => lang.pattern.test(file));
+  return LANGUAGES.find((lang) => lang.pattern.test(file)) || (EMBEDDED.test(file) ? javascript : undefined);
 }
 
 /**
@@ -32,7 +36,7 @@ function languageName(file) {
  * @returns {boolean}
  */
 function isSourceFile(file, includeTests) {
-  const lang = languageOf(file);
+  const lang = LANGUAGES.find((item) => item.pattern.test(file));
   return Boolean(lang) && !lang.skipped.test(file) && (includeTests || !lang.tests.test(file));
 }
 
@@ -48,6 +52,53 @@ function sourceFiles(files, includeTests) {
   rust.options.includeTests = includeTests;
   const all = new Set(files);
   return files.filter((file) => isSourceFile(file, includeTests) && !(/\.js$/.test(file) && all.has(file.replace(/\.js$/, '.min.js'))));
+}
+
+/**
+ * The files the consistency check reads besides the source files: the components whose script blocks hold
+ * JavaScript or TypeScript, like .vue and .svelte files, outside the folders and tests JavaScript leaves out, and the
+ * files a language reads for what they tell the rest of the code, like a C# GlobalUsings.cs. The duplication check
+ * never reads them.
+ * @param {string[]} files repo-relative paths
+ * @param {boolean} includeTests
+ * @returns {string[]}
+ */
+function flowOnlyFiles(files, includeTests) {
+  return files.filter((file) => {
+    if (EMBEDDED.test(file)) return !javascript.skipped.test(file) && (includeTests || !javascript.tests.test(file));
+    return LANGUAGES.some((lang) => lang.flowOnly && lang.flowOnly.test(file));
+  });
+}
+
+/**
+ * The text of a component with everything outside its script blocks blanked, line breaks kept, so positions and
+ * line numbers stay those of the file.
+ * @param {string} text
+ * @returns {string}
+ */
+function scriptText(text) {
+  const blank = (part) => part.replace(/[^\n]/g, ' ');
+  let out = '';
+  let last = 0;
+  for (const block of text.matchAll(SCRIPT_BLOCK)) {
+    const start = block.index + block[1].length;
+    out += blank(text.slice(last, start)) + block[2];
+    last = start + block[2].length;
+  }
+  return out + blank(text.slice(last));
+}
+
+/**
+ * The consistency input of a file the consistency check alone reads, as flowOnlyFiles lists them: a component's
+ * script blocks, read as JavaScript or TypeScript, marked as markup since the component's markup is outside its
+ * script, or the whole file in its own language.
+ * @param {string} file repo-relative path
+ * @param {string} text file contents
+ * @returns {object} the flow of fingerprint, with markup true for a component
+ */
+function extractFlow(file, text) {
+  if (!EMBEDDED.test(file)) return fingerprint(languageOf(file), file, text, new Map(), { flowOnly: true }).flow;
+  return { ...fingerprint(languageOf(file), file, scriptText(text), new Map(), { flowOnly: true }).flow, markup: true };
 }
 
 /**
@@ -87,4 +138,4 @@ function codeLines(text, file) {
   return ((file && languageOf(file)) || javascript).codeLines(text);
 }
 
-module.exports = { languageOf, languageName, isSourceFile, sourceFiles, prepare, extractUnits, codeLines };
+module.exports = { languageOf, languageName, isSourceFile, sourceFiles, flowOnlyFiles, extractFlow, prepare, extractUnits, codeLines };

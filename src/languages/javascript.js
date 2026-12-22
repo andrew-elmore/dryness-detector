@@ -44,6 +44,7 @@ const VOCAB = {
   bareFields: false,
   errorValues: false,
   textMethods: new Set(['startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf', 'replace', 'replaceAll', 'split', 'match', 'matchAll', 'search', 'concat', 'padStart', 'padEnd', 'localeCompare', 'test']),
+  searchMethods: new Set(['startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf', 'replace', 'replaceAll', 'split', 'match', 'matchAll', 'search', 'localeCompare', 'test']),
   memoryTypes: new Set(['Array', 'Map', 'Set', 'WeakMap', 'WeakSet', 'ReadonlyArray', 'ReadonlyMap', 'ReadonlySet', 'Record']),
   continuations: new Set(['then']),
 };
@@ -183,6 +184,17 @@ function valueKind(expression) {
 }
 
 /**
+ * What kind of value a returned or assigned expression makes, for the consistency facts: as valueKind tells, or self
+ * for this, the object the function runs on, which the data-flow fingerprint does not tell apart from other values.
+ * @param {ts.Node} expression
+ * @returns {string}
+ */
+function factKind(expression) {
+  const expr = unwrap(expression);
+  return expr && expr.kind === ts.SyntaxKind.ThisKeyword ? 'self' : valueKind(expression);
+}
+
+/**
  * The closest ancestor, skipping parentheses, casts and non-null assertions, and the child it was reached through.
  * @param {ts.Node} node
  * @returns {{parent: ts.Node|undefined, child: ts.Node}}
@@ -236,6 +248,7 @@ function describeCall(call) {
     typeArgs: (call.typeArguments || []).map((type) => type.getText()),
     pos: call.pos,
     end: call.end,
+    ...(ts.isFunctionExpression(callee) || ts.isArrowFunction(callee) || callee.kind === ts.SyntaxKind.ImportKeyword ? { inPlace: true } : {}),
   };
 }
 
@@ -306,6 +319,7 @@ function literalShape(node) {
     const value = ts.isPropertyAssignment(property) ? unwrap(property.initializer) : null;
     const literal = value ? literalOf(value) : null;
     if (literal && literal.kind === 'string') shape.values[name] = literal.value;
+    if (literal && literal.kind === 'bool') shape.flags = { ...(shape.flags || {}), [name]: literal.value };
     if (ts.isShorthandPropertyAssignment(property)) refs[name] = property.name.text;
     else if (value && ts.isIdentifier(value)) refs[name] = value.text;
     else if (value && ts.isObjectLiteralExpression(value)) nested[name] = literalShape(value);
@@ -393,7 +407,9 @@ function declaredConstants(node) {
 
 /**
  * Every named interface, object type alias and class in a file, with its bases, decorators, fields, methods and the
- * string values it keeps; an interface or a type alias is marked typeOnly, since it is no value when the code runs.
+ * string values it keeps; an interface or a type alias is marked typeOnly, since it is no value when the code runs,
+ * and a class with a decorator constructorUnknown, since a class decorator may give back a class with another
+ * constructor.
  * @param {ts.SourceFile} root
  * @returns {import('../core').Declaration[]}
  */
@@ -403,7 +419,8 @@ function declarations(root) {
     const fields = node.name ? declaredFields(node) : null;
     if (fields) {
       const bases = (node.heritageClauses || []).flatMap((clause) => clause.types.map((type) => type.getText()));
-      found.push({ name: node.name.text, fields, bases, marks: decoratorsOf(node), methods: declaredMethods(node), constants: declaredConstants(node), start: node.getStart(), ...(ts.isClassDeclaration(node) ? {} : { typeOnly: true }) });
+      const marks = decoratorsOf(node);
+      found.push({ name: node.name.text, fields, bases, marks, methods: declaredMethods(node), constants: declaredConstants(node), start: node.getStart(), ...(ts.isClassDeclaration(node) ? {} : { typeOnly: true }), ...(marks.length ? { constructorUnknown: true } : {}) });
     }
     ts.forEachChild(node, visit);
   };
@@ -499,7 +516,8 @@ function definedBinding(declaration) {
 }
 
 /**
- * The names a file binds at its top level: each import or require, with the module it comes from and the name
+ * The names a file binds at its top level: each import or require, and each name it exports again from another module
+ * (`export { default as User } from "./User"`), with the module it comes from and the name
  * imported from it, and each module-level variable, function, class and enum, with neither, and with the parts of
  * the string a variable is set to, or else the type it evidently has or the name the call it is set from starts with,
  * along with the shape of the literal object it is set to and where that value is written. A default or namespace import binds the module itself. The name the file exports as its default is marked.
@@ -518,6 +536,8 @@ function bindings(root, file) {
       if (name) add(name.text, spec, null);
       if (namedBindings && ts.isNamespaceImport(namedBindings)) add(namedBindings.name.text, spec, null);
       if (namedBindings && ts.isNamedImports(namedBindings)) namedBindings.elements.forEach((item) => add(item.name.text, spec, (item.propertyName || item.name).text));
+    } else if (ts.isExportDeclaration(statement) && statement.moduleSpecifier && ts.isStringLiteralLike(statement.moduleSpecifier) && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+      statement.exportClause.elements.forEach((item) => add(item.name.text, statement.moduleSpecifier.text, (item.propertyName || item.name).text));
     } else if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference) && ts.isStringLiteralLike(statement.moduleReference.expression)) {
       add(statement.name.text, statement.moduleReference.expression.text, null);
     } else if (ts.isVariableStatement(statement)) {
@@ -541,7 +561,9 @@ function bindings(root, file) {
  * is read from src/ at the repo root, or, when no file is there, from the one src/ folder deeper down that holds it.
  * A specifier that starts with any other path alias the project's compiler settings may name, like ~/hooks/x or
  * @server/models/user, is read as the folder its alias names, like server/models/user, or else, for ~ or a path of two
- * or more parts after the alias, as the one file of the codebase whose path ends with that path, like app/hooks/x; a
+ * or more parts after the alias, as the one file of the codebase whose path ends with that path, like app/hooks/x, or,
+ * of several, the one that shares the most leading folders with the importing file, like app/models/base/Model for
+ * ~/models/base/Model imported in app/models/User.ts beside server/models/base/Model.ts; a
  * package name, like @scope/package, names no file and stays a package.
  * @param {string} fromFile repo-relative path of the importing file
  * @param {string} spec
@@ -552,9 +574,17 @@ function resolveModule(fromFile, spec, files) {
   const alias = ALIASES.find(([prefix]) => spec.startsWith(prefix));
   const named = /^(~|@[\w.-]+)\/(.+)$/.exec(spec);
   const exact = (base) => MODULE_SUFFIXES.map((suffix) => base + suffix).find((candidate) => files.has(candidate));
+  const shared = (file) => {
+    const [mine, theirs] = [fromFile, file].map((item) => item.split('/').slice(0, -1));
+    let count = 0;
+    while (count < mine.length && mine[count] === theirs[count]) count += 1;
+    return count;
+  };
   const nested = (base) => {
     const list = [...files].filter((file) => MODULE_SUFFIXES.some((suffix) => file.endsWith(`/${base}${suffix}`)));
-    return list.length === 1 ? list[0] : null;
+    const most = Math.max(0, ...list.map(shared));
+    const kept = list.length > 1 ? list.filter((file) => shared(file) === most) : list;
+    return kept.length === 1 ? kept[0] : null;
   };
   if (spec.startsWith('.')) return exact(path.posix.join(path.posix.dirname(fromFile), spec)) || null;
   if (alias) {
@@ -791,32 +821,38 @@ function argumentOf(node) {
 }
 
 /**
- * The field a read of a variable reads or writes, or the call it is the receiver or an argument of.
+ * The field a read of a variable reads or writes, with the field read from that field, like body in ctx.request.body,
+ * or the call it is the receiver or an argument of, and whether the read goes on only when the variable holds a value,
+ * like team?.name.
  * @param {ts.Identifier} node
- * @returns {{field?: string, call?: object}}
+ * @returns {{field?: string, subfield?: string, call?: object, nullSafe?: true}}
  */
 function describeUse(node) {
   const { parent, child } = outerOf(node);
   if (parent && ts.isPropertyAccessExpression(parent) && parent.expression === child) {
     const holder = parent.parent;
-    if (holder && ts.isCallExpression(holder) && holder.expression === parent) return { call: { ...describeCall(holder), argIndex: -1 } };
-    return { field: parent.name.text };
+    const safe = parent.questionDotToken ? { nullSafe: true } : {};
+    if (holder && ts.isCallExpression(holder) && holder.expression === parent) return { call: { ...describeCall(holder), argIndex: -1 }, ...safe };
+    const next = holder && ts.isPropertyAccessExpression(holder) && holder.expression === parent ? holder.name.text : null;
+    return next ? { field: parent.name.text, subfield: next, ...safe } : { field: parent.name.text, ...safe };
   }
   const found = argumentOf(node);
   return found ? { call: { ...describeCall(found.call), argIndex: found.index } } : {};
 }
 
 /**
- * The details of a definition: the span of its value, the declaring node and the annotated type.
+ * The details of a definition: the span of its value, the declaring node, the annotated type, and whether the value
+ * is this, the object the function runs on.
  * @param {ts.Node} node the declaring node
  * @param {ts.Node|undefined} value
  * @param {ts.TypeNode|undefined} type
- * @returns {{node: ts.Node, span?: [number, number], type?: string}}
+ * @returns {{node: ts.Node, span?: [number, number], type?: string, self?: boolean}}
  */
 function defDetails(node, value, type) {
   const details = { node };
   if (value) details.span = [value.pos, value.end];
   if (type) details.type = type.getText();
+  if (value && factKind(value) === 'self') details.self = true;
   return details;
 }
 
@@ -914,7 +950,7 @@ function flowEvents(fn, options = {}) {
         what = 'key';
         value = loop.expression;
       } else if (node.initializer) what = ts.isIdentifier(node.name) ? valueKind(node.initializer) : `unpack:${valueKind(node.initializer)}`;
-      declare(node.name, node.pos, what, () => defDetails(node, value, node.type));
+      declare(node.name, node.pos, what, () => ({ ...defDetails(node, value, node.type), ...(what === 'element' && !ts.isIdentifier(node.name) ? { unpacked: true } : {}) }));
     } else if (isAssignment(node) && ts.isIdentifier(unwrap(node.left))) {
       const op = node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? valueKind(node.right) : `update:${ts.tokenToString(node.operatorToken.kind)}`;
       record(unwrap(node.left).text, node.right.pos, 'def', op, () => defDetails(node, node.right, undefined));
@@ -1158,7 +1194,7 @@ function flowFacts(fn) {
     const index = subject ? params.findIndex((param) => param.name === subject.name) : -1;
     facts.guards.push({ pos: node.pos, end: node.end, test: [test.pos, test.end], kind: testKind(test.getText(), TESTS), nulls: nullNames(test.getText(), TESTS), tests: names(test), values: valueRanges(test.getFullText(), test.pos), binds: false, exits, conditionalOnParam: index === -1 ? null : index, paramTruthy: index === -1 ? null : subject.truthy === runsWhen, node });
   };
-  if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, end: fn.body.end, node: fn.body });
+  if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) facts.returns.push({ pos: fn.body.pos, end: fn.body.end, what: factKind(fn.body), node: fn.body });
   const visit = (node, own) => {
     const call = callFactOf(node);
     if (call) facts.calls.push(call);
@@ -1178,7 +1214,7 @@ function flowFacts(fn) {
       const handlers = clause ? [{ type: declared ? declared.getText() : null, kind: catchKind(clause) }] : [];
       facts.tries.push({ start: node.tryBlock.pos, end: node.tryBlock.end, handles: handlers.length > 0, catchKind: handlers.length ? handlers[0].kind : 'none', handlers, node });
     } else if (ts.isReturnStatement(node) && own) {
-      facts.returns.push({ pos: (node.expression || node).pos, end: (node.expression || node).end, node: node.expression || node });
+      facts.returns.push({ pos: (node.expression || node).pos, end: (node.expression || node).end, what: factKind(node.expression), node: node.expression || node });
     } else if (ts.isCallExpression(node) && TRANSACTION_CALL.test(calledName(node.expression))) {
       const scope = transactionScope(node);
       if (scope) facts.scopes.push({ ...scope, kind: 'transaction', call: describeCall(node) });

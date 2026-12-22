@@ -137,8 +137,8 @@ module.exports = {
     assert.deepStrictEqual(js.exports.map((item) => (item.module ? `${item.name}<${item.module}#${item.member}` : `${item.name}=${item.local}`)), ['g<./u#f', 'h=h', 'api=api', 'k=module.exports.k', 'h=h', 'm=module.exports.m']);
     assert.deepStrictEqual(js.decls.map((item) => `${item.name}${item.start === undefined ? '' : '()'}`), ['h()', 'api', 'module.exports.k()', 'module.exports.m()']);
     assert.deepStrictEqual(js.members.map((item) => `${item.owner}.${item.name}${item.local ? `=${item.local}` : '()'}`), ['api.list()', 'api.get()', 'api.h=h']);
-    const cs = await moduleFacts(csharp, 'N.cs', 'using System;\nusing static Api.Validation.Validators;\nusing Db = Dapper.SqlMapper;\nnamespace Api { namespace Data { class X {} } }\n');
-    assert.deepStrictEqual(cs, { namespaces: ['Api', 'Api.Data'], usings: ['System'], statics: ['Api.Validation.Validators'] });
+    const cs = await moduleFacts(csharp, 'N.cs', 'using System;\nglobal using Microsoft.EntityFrameworkCore;\nusing static Api.Validation.Validators;\nusing Db = Dapper.SqlMapper;\nnamespace Api { namespace Data { class X {} } }\n');
+    assert.deepStrictEqual(cs, { namespaces: ['Api', 'Api.Data'], usings: ['System', 'Microsoft.EntityFrameworkCore'], statics: ['Api.Validation.Validators'], globalUsings: ['Microsoft.EntityFrameworkCore'] }, 'a global using is a using of the file and of every file of its project');
     assert.deepStrictEqual(await moduleFacts(rust, 'src/main.rs', 'mod handlers;\npub mod repo;\nmod inline {\n    fn f() {}\n}\n#[cfg(test)]\nmod tests {}\nfn main() {}\n'), { mods: ['handlers', 'repo', 'inline'] });
     assert.deepStrictEqual(await moduleFacts(python, 'app/m.py', 'import os\n\ndef run():\n    from .jobs.scheduled import daily as d\n    import app.sig.flows\n    d()\n'), { imports: [{ name: 'd', module: 'app.jobs.scheduled', member: 'daily' }, { name: 'app.sig.flows', module: 'app.sig.flows', member: null }] }, 'Python names only the imports written inside functions; the top-level ones are bindings');
   },

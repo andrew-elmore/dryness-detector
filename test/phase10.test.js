@@ -337,7 +337,7 @@ module.exports = {
 
   async 'http-server: a module-level Flask request object is request data inside an entry, and nowhere else'() {
     const flows = await flowsOf([{ file: 'app.py', text: 'from flask import Flask, request, jsonify\nimport sqlite3\n\napp = Flask(__name__)\n\n@app.route("/users", methods=["POST"])\ndef create_user():\n    data = request.get_json()\n    conn = sqlite3.connect("app.db")\n    conn.execute("INSERT INTO users (name) VALUES (?)", (data["name"],))\n    return jsonify(data)\n\n@app.route("/users")\ndef list_users():\n    limit = request.args.get("limit")\n    return jsonify({"limit": limit})\n\ndef helper():\n    return request.form\n' }]);
-    assert.deepStrictEqual(entryFlows(flows), ['create_user external.body - response', 'create_user external.body - store.write.create', 'list_users external.query - response [limit]']);
+    assert.deepStrictEqual(entryFlows(flows), ['create_user external.body - response', 'create_user external.body - store.write.create', 'list_users external.query MAP response [limit]']);
     assert.deepStrictEqual(flows.functions.find((fn) => fn.name === 'helper').flows, [], 'a function that is no entry reads no request');
     assert.deepStrictEqual(entryFlows(await flowsOf([{ file: 'app.py', text: 'from flask import Flask, request, jsonify\n\napp = Flask(__name__)\n\n@app.route("/users")\ndef list_users():\n    limit = request.args.get("limit")\n    return jsonify({"limit": limit})\n' }], OFF)), [], 'with the recognizer off it is no source');
   },
@@ -413,7 +413,7 @@ module.exports = {
     }
     const copies = [...bodies.values()].filter((where) => where.length > 1).map((where) => where.join(' ')).sort();
     assert.deepStrictEqual(copies, [
-      'flow/recognizers/data-access.js#detect flow/recognizers/http-server.js#detect flow/recognizers/schemas.js#detect',
+      'flow/recognizers/data-access.js#detect flow/recognizers/http-server.js#detect flow/recognizers/messaging.js#detect flow/recognizers/schemas.js#detect',
       'languages/csharp.js#callReader languages/python.js#callReader',
       'languages/csharp.js#isFunction languages/python.js#isFunction',
       'languages/csharp.js#plainString languages/python.js#plainString',
@@ -518,7 +518,7 @@ module.exports = {
     assert.deepStrictEqual((await flowsOf(sources)).recognizers.names, ['react-redux', 'http-server']);
     assert.deepStrictEqual((await flowsOf(sources, { recognizers: ['http-server'] })).recognizers.names, ['http-server']);
     assert.deepStrictEqual((await flowsOf(sources, OFF)).recognizers.names, []);
-    assert.deepStrictEqual(NAMES, ['react-redux', 'http-server', 'data-access', 'schemas']);
+    assert.deepStrictEqual(NAMES, ['react-redux', 'http-server', 'data-access', 'schemas', 'messaging']);
     withRepo(reduxSample(), (dir) => {
       const on = JSON.parse(run(dir, ['--all', '--json']).stdout);
       assert.ok(on.consistency.review.some((finding) => finding.rule === 'field-vocabulary'), 'on by default when the code shows its signals');
@@ -529,7 +529,7 @@ module.exports = {
       const bad = run(dir, ['--all']);
       assert.deepStrictEqual([bad.status, bad.stderr.includes('"consistency.recognizers" has an unknown recognizer "redux"')], [2, true], bad.stderr);
       const help = run(dir, ['--help']);
-      assert.ok(help.stdout.includes('Optional recognizers (react-redux, http-server, data-access, schemas)'), help.stdout);
+      assert.ok(help.stdout.includes('Optional recognizers (react-redux, http-server, data-access, schemas, messaging)'), help.stdout);
     });
   },
 

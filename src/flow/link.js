@@ -6,6 +6,7 @@ const { callOp } = require('./taxonomy');
 const RECEIVERS = new Set(['this', 'self', 'Self']);
 const SUPERS = new Set(['super', 'base']);
 const CONSTRUCTORS = ['constructor', '__init__', 'new'];
+const BUILT = ['constructor', '__init__'];
 const PATH_ROOTS = new Set(['crate', 'self', 'super']);
 const MAX_BASES = 4;
 const RECORD_LITERAL = /^([A-Z]\w*)\s*\{/;
@@ -561,7 +562,8 @@ function visibleFiles(env, lang, type, file) {
 /**
  * The link of a path in a language whose types are reached through namespaces, like C#: a plain name is a method of
  * the function's own class or one it extends, or of a class a using static brings in; a qualified name is a static
- * method of the type named before the method, as the file's namespaces and usings see it.
+ * method of the type named before the method, as the file's namespaces and usings see it, or, written with its
+ * namespace, like App.Legacy.TeamView.Make, the type declaredAt finds when it finds one.
  * @param {object} env
  * @param {object} lang
  * @param {string[]} segments
@@ -574,7 +576,9 @@ function namespacesPath(env, lang, segments, fn, file, count) {
   const method = segments[segments.length - 1];
   if (segments.length > 1) {
     const type = segments[segments.length - 2];
-    return settle(methodsOf(env, lang, type, method, visibleFiles(env, lang, type, file)), count);
+    const written = segments.length > 2 ? declaredAt(env, lang, file, segments.slice(0, -1)) : [];
+    const files = written.length ? new Set(written.map((declaration) => declaration.file)) : visibleFiles(env, lang, type, file);
+    return settle(methodsOf(env, lang, type, method, files), count);
   }
   const owner = fn ? ownerOf(fn.name.split(' > ')[0]) : null;
   const own = owner ? methodsOf(env, lang, owner, method) : [];
@@ -974,7 +978,43 @@ function pathCall(env, fact, fn, segments) {
 }
 
 /**
- * The link of a call made in a function. A constructor call or a macro goes to no function. A path is linked as
+ * The link of a call that sends a value to its handler in process, when a recognizer that is on says it does: the
+ * method that handles values of the type of the argument sent, of a class that declares one of the handler bases with
+ * that type as its first type argument, like Handle of QueryHandler : IRequestHandler<Query, Envelope>. A type written
+ * inside another, like Details.Query, is handled by a class written inside that one. Unresolved when the type sent
+ * cannot be told or several handle it; null for a call no recognizer reads so.
+ * @param {object} env
+ * @param {import('../core').CallFact} fact
+ * @param {object} fn
+ * @returns {Link|null}
+ */
+function messageLink(env, fact, fn) {
+  const dispatch = env.context.recognized ? env.context.recognized.messageHandler(fact, fn) : null;
+  if (!dispatch) return null;
+  const lang = languageOf(fn.file);
+  const arg = fact.args.find((item) => item.index === dispatch.arg);
+  const binder = arg && arg.ref ? bindersFor(env, fn).get(arg.ref) : null;
+  const type = arg && (arg.type || (binder ? localType(env, binder, arg.ref) : null));
+  const read = type ? readType(type) : null;
+  if (!read) return { kind: 'unresolved', targets: [] };
+  const segments = read.name.split('.');
+  const sent = segments.pop();
+  const outer = segments.length && env.context.declarations.has(segments[segments.length - 1]) ? segments.pop() : null;
+  const handles = (declaration) => languageOf(declaration.file) === lang && declaration.bases.some((base) => {
+    const handled = readType(base);
+    return handled && dispatch.bases.includes(baseName(base)) && handled.args.length > 0 && baseName(handled.args[0]) === sent;
+  });
+  const handlers = [...env.context.declarations.values()].flat().filter(handles);
+  const targets = [...new Set(handlers.flatMap((declaration) => (env.index.methods.get(`${lang.name}|${declaration.name}|${dispatch.method}`) || [])
+    .filter((target) => target.file === declaration.file && (!outer || target.name.split('.').includes(outer)))))];
+  const seen = targets.length > 1 && lang.scope.kind === 'namespaces' ? visibleFiles(env, lang, outer || sent, fn.file) : null;
+  const narrowed = seen ? targets.filter((target) => seen.has(target.file)) : [];
+  return settle(narrowed.length ? narrowed : targets, null) || { kind: 'unresolved', targets: [] };
+}
+
+/**
+ * The link of a call made in a function. A call that sends a value to its handler in process is linked as
+ * messageLink finds it. A constructor call or a macro goes to no function. A path is linked as
  * pathCall finds it, and a method called on the value another call gives back, or on a value written in place, as
  * chainedCall finds it. A call neither links but that is named like a function of the codebase is unresolved, as
  * unlinkedCall tells.
@@ -987,8 +1027,127 @@ function linkCall(env, fact, fn) {
   const { call } = fact;
   const segments = call.receiver === 'super()' ? ['super', call.name] : call.path;
   if (call.construct || call.macro) return null;
+  const sent = messageLink(env, fact, fn);
+  if (sent) return sent;
   const link = call.receiver !== null && segments.length < 2 ? chainedCall(env, fact, fn) : pathCall(env, fact, fn, segments);
   return link || unlinkedCall(env, fact, fn);
+}
+
+/**
+ * The declarations of a name written in one file.
+ * @param {object} env
+ * @param {string} file
+ * @param {string} name
+ * @returns {object[]}
+ */
+function declaredIn(env, file, name) {
+  return (env.context.declarations.get(name) || []).filter((declaration) => declaration.file === file);
+}
+
+/**
+ * The declarations a type written as a path of names in a file stands for, by the language's own rules: followed
+ * through imports and exports where files reach each other through what they export; through the module path a
+ * name is imported from, or a module path written out, and on through a module that imports it again, where files
+ * reach each other through module paths; and, where types are reached through namespaces, the type a using alias
+ * names, like ValidationException in `using ValidationException = App.Exceptions.ValidationException;`; for a name
+ * written with its namespace, like App.Legacy.TeamView, the type declared in that namespace, read from the root or
+ * from a namespace the file is in, or else the type written inside the type the qualifier names, like Details.Query;
+ * or else among the declarations the file's namespaces and usings see. A type declared in the file itself is that one. Empty
+ * when the type is not one the codebase declares or cannot be told, never guessed by its name alone.
+ * @param {object} env
+ * @param {object} lang
+ * @param {string} file
+ * @param {string[]} segments
+ * @param {number} [depth]
+ * @returns {object[]}
+ */
+function declaredAt(env, lang, file, segments, depth = 0) {
+  const name = segments[segments.length - 1];
+  if (lang.scope.kind === 'exports') {
+    let found = lang.resolveLocal(env.tables, file, segments[0]);
+    for (const part of segments.slice(1)) found = found && found.namespace ? lang.resolveExport(env.tables, found.namespace, part) : null;
+    return found && found.file ? declaredIn(env, found.file, found.name) : [];
+  }
+  const binding = (env.context.bindings.get(file) || new Map()).get(segments[0]);
+  if (lang.scope.kind === 'namespaces' && binding && binding.module) {
+    const full = [...binding.module.split('.'), ...segments.slice(1)];
+    const space = full.slice(0, -1).join('.');
+    return (env.context.declarations.get(full[full.length - 1]) || []).filter((declaration) => languageOf(declaration.file) === lang && ((env.parts.get(declaration.file).module || {}).namespaces || []).includes(space));
+  }
+  if (lang.scope.kind === 'namespaces' && segments.length > 1) {
+    const written = segments.slice(0, -1).join('.');
+    const spaces = new Set([written]);
+    for (const space of (env.parts.get(file).module || {}).namespaces || []) space.split('.').forEach((_, index, parts) => spaces.add(`${parts.slice(0, index + 1).join('.')}.${written}`));
+    const inSpace = (env.context.declarations.get(name) || []).filter((declaration) => languageOf(declaration.file) === lang && ((env.parts.get(declaration.file).module || {}).namespaces || []).some((space) => spaces.has(space)));
+    if (inSpace.length || depth >= MAX_BASES) return inSpace;
+    const outer = declaredAt(env, lang, file, segments.slice(0, -1), depth + 1);
+    return outer.length === 1 ? declaredIn(env, outer[0].file, name) : [];
+  }
+  if (lang.scope.kind === 'namespaces') {
+    const files = visibleFiles(env, lang, name, file);
+    return files ? (env.context.declarations.get(name) || []).filter((declaration) => files.has(declaration.file)) : [];
+  }
+  const { separator } = lang.scope;
+  const mods = (env.parts.get(file).module || {}).mods || [];
+  const full = binding && binding.module ? [...binding.module.split(separator), ...(binding.member ? [binding.member] : []), ...segments.slice(1)]
+    : mods.includes(segments[0]) || PATH_ROOTS.has(segments[0]) ? segments : null;
+  if (!full) return segments.length === 1 ? declaredIn(env, file, name) : [];
+  const target = full.length > 1 ? moduleFile(env, lang, file, full.slice(0, -1).join(separator)) : null;
+  if (!target) return [];
+  const own = declaredIn(env, target, full[full.length - 1]);
+  return own.length || depth >= MAX_BASES ? own : declaredAt(env, lang, target, [full[full.length - 1]], depth + 1);
+}
+
+/**
+ * The constructors of the given names a declared type runs when it is built: those it declares itself, in the file it
+ * is declared in or, when the language has no other type of that name, wherever its methods are written, like a Rust
+ * impl in another file; or, when it declares none, those of the first type it extends that declares any, each base
+ * found as declaredAt finds it from the file of the type. A type the language writes a constructor for that sets its
+ * fields from what it is given, like a Python @dataclass or a C# record with a parameter list, runs that one, not one
+ * of a type it extends, and it keeps what it is given, so none are given. A base that cannot be told, like a class from
+ * a package, leaves the constructors unknown, so none are given, and so does a type, or a base, whose constructor code
+ * the adapter cannot read may write, like a class with a decorator; so does a type with no constructor anywhere,
+ * which keeps what it is given.
+ * @param {object} env
+ * @param {object} lang
+ * @param {object} declaration
+ * @param {string[]} names the names of the constructors the call runs
+ * @param {number} [depth]
+ * @returns {object[]}
+ */
+function constructorsOf(env, lang, declaration, names, depth = 0) {
+  if (declaration.constructorUnknown) return [];
+  const alone = (env.context.declarations.get(declaration.name) || []).filter((item) => languageOf(item.file).name === lang.name).length === 1;
+  const own = names.flatMap((name) => env.index.methods.get(`${lang.name}|${declaration.name}|${name}`) || []).filter((fn) => alone || fn.file === declaration.file);
+  if (own.length || depth >= MAX_BASES || declaration.madeConstructor) return own;
+  for (const base of declaration.bases) {
+    const read = readType(base);
+    const made = read ? declaredAt(env, lang, declaration.file, read.name.split(/::|\./)) : [];
+    if (made.length !== 1 || made[0].constructorUnknown) return [];
+    const inherited = constructorsOf(env, lang, made[0], names, depth + 1);
+    if (inherited.length) return inherited;
+  }
+  return [];
+}
+
+/**
+ * The constructors a constructor call written in a file runs: those of the one declared type the call makes, as
+ * declaredAt finds it from the path the call is written with (the type before a Rust constructor's name, like
+ * Envelope in Envelope::new(row)), as constructorsOf gives them. A call that names the function it runs, like
+ * Envelope::new(row), runs that one; a call of the type by its own name runs the constructors the language runs for
+ * it, like constructor or __init__, and a Rust tuple struct called so, like TeamView(row), runs none and keeps what it
+ * is given. None when the call makes no declared type, or several.
+ * @param {object} env
+ * @param {string} file
+ * @param {import('../core').CallFact['call']} call
+ * @returns {object[]}
+ */
+function constructorsMade(env, file, call) {
+  const lang = languageOf(file);
+  if (!lang || !lang.scope) return [];
+  const named = call.path.length > 1 && madeType(call) === call.path[call.path.length - 2];
+  const made = declaredAt(env, lang, file, named ? call.path.slice(0, -1) : call.path);
+  return made.length === 1 ? constructorsOf(env, lang, made[0], named ? [call.name] : BUILT) : [];
 }
 
 /**
@@ -1023,8 +1182,11 @@ function callIndex(functions, owners) {
  * @returns {{at: (file: string, site: string) => Link|null, path: (segments: string[], fn: object|null,
  *   file: string) => Link|null, resolves: (fact: import('../core').CallFact, fn: object) => boolean,
  *   byName: (fact: import('../core').CallFact, fn: object) => boolean, module: (file: string, spec: string) =>
- *   string|null}} byName tells whether a call's link was found by the method's name and number of arguments alone;
- *   module gives the file of the codebase a module written in a file names, as the file's language reads it
+ *   string|null, constructors: (file: string, call: import('../core').CallFact['call']) => object[]}} byName tells
+ *   whether a call's link was found by the method's name and number of arguments alone; module gives the file of the
+ *   codebase a module written in a file names, as the file's language reads it; constructors gives the constructors
+ *   that run for the one declared type a constructor call written in a file makes, as constructorsMade finds them,
+ *   since such a call links to none
  */
 function buildLinks(parts, functions, context) {
   const files = new Set(parts.map((part) => part.file));
@@ -1047,7 +1209,8 @@ function buildLinks(parts, functions, context) {
     resolves: (fact, fn) => Boolean(byPlace.get(`${fn.file}#${placeKey(fact.call)}`)),
     byName: (fact, fn) => Boolean((byPlace.get(`${fn.file}#${placeKey(fact.call)}`) || {}).byName),
     module: (file, spec) => moduleFile(env, languageOf(file), file, spec),
+    constructors: (file, call) => constructorsMade(env, file, call),
   };
 }
 
-module.exports = { buildLinks };
+module.exports = { buildLinks, madeType };

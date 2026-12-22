@@ -71,6 +71,7 @@ const VOCAB = {
   bareFields: true,
   errorValues: false,
   textMethods: new Set(['StartsWith', 'EndsWith', 'Contains', 'IndexOf', 'LastIndexOf', 'Replace', 'Split', 'Trim', 'TrimStart', 'TrimEnd', 'Equals', 'Format', 'Join', 'IsMatch', 'Match']),
+  searchMethods: new Set(['StartsWith', 'EndsWith', 'Contains', 'IndexOf', 'LastIndexOf', 'Replace', 'Split', 'Trim', 'TrimStart', 'TrimEnd', 'Equals', 'IsMatch', 'Match']),
   memoryTypes: new Set(['List', 'Dictionary', 'HashSet', 'SortedDictionary', 'SortedList', 'SortedSet', 'ConcurrentDictionary', 'ConcurrentBag', 'ConcurrentQueue', 'Queue', 'Stack', 'StringBuilder', 'IDictionary', 'IReadOnlyDictionary']),
   continuations: new Set(),
 };
@@ -244,7 +245,7 @@ function define(node, record, unwrap) {
       if (node.parent && node.parent.type === 'initializer_expression') return [left];
       return bind([left], assignmentStep(node) === 'assign' ? valueKind(node.get('right'), unwrap) : `update:${node.nodes.find((child) => !child.named).type}`, () => defDetails(node, node.get('right'), null));
     }
-    case 'foreach_statement': return bind(targets(node.get('left')), 'element', () => defDetails(node, node.get('right'), node.get('type')));
+    case 'foreach_statement': return bind(targets(node.get('left')), 'element', () => ({ ...defDetails(node, node.get('right'), node.get('type')), ...(node.get('left') && node.get('left').type !== 'identifier' ? { unpacked: true } : {}) }));
     case 'catch_declaration': return bind([node.get('name')].filter(Boolean), 'error', () => defDetails(node, null, node.get('type')));
     case 'declaration_expression': return bind([node.get('name')].filter(Boolean), 'out', () => defDetails(node, null, node.get('type')));
     case 'declaration_pattern': {
@@ -633,7 +634,8 @@ function declaredConstants(node, unwrap) {
 
 /**
  * Every class, struct, record and interface in a file, with its bases, attributes, fields, methods and the string
- * values it keeps. An interface's methods are those it declares without a body.
+ * values it keeps, and whether it declares a primary constructor, a parameter list after its name. An interface's
+ * methods are those it declares without a body.
  * @param {object} root
  * @param {Function} unwrap
  * @returns {import('../core').Declaration[]}
@@ -650,6 +652,7 @@ function declarations(root, unwrap) {
         marks: attributeTexts(node),
         methods: declaredMethods(node),
         constants: declaredConstants(node, unwrap),
+        ...(node.namedNodes.some((child) => child.type === 'parameter_list') ? { madeConstructor: true } : {}),
         start: node.start,
       });
     }
@@ -681,16 +684,18 @@ function bindings(root) {
 
 /**
  * The namespaces a file declares, nested ones written in full, the namespaces its plain using directives bring in,
- * and the types its using static directives bring in. Aliases are bindings and are left out.
+ * those of them a global using directive brings into every file of the project, and the types its using static
+ * directives bring in. Aliases are bindings and are left out.
  * @param {object} root
  * @returns {import('../core').ModuleFacts}
  */
 function imports(root) {
-  const facts = { namespaces: [], usings: [], statics: [] };
+  const facts = { namespaces: [], usings: [], statics: [], globalUsings: [] };
   const visit = (node, prefix) => {
     for (const child of node.namedNodes) {
-      const using = child.type === 'using_directive' ? child.text.match(/^\s*(?:global\s+)?using\s+(static\s+)?(?:global::)?([\w.]+)\s*;/) : null;
-      if (using) facts[using[1] ? 'statics' : 'usings'].push(using[2]);
+      const using = child.type === 'using_directive' ? child.text.match(/^\s*(global\s+)?using\s+(static\s+)?(?:global::)?([\w.]+)\s*;/) : null;
+      if (using) facts[using[2] ? 'statics' : 'usings'].push(using[3]);
+      if (using && using[1] && !using[2]) facts.globalUsings.push(using[3]);
       else if (['namespace_declaration', 'file_scoped_namespace_declaration'].includes(child.type) && child.get('name')) {
         const name = prefix ? `${prefix}.${child.get('name').text}` : child.get('name').text;
         facts.namespaces.push(name);
@@ -713,8 +718,9 @@ function describeUse(node, unwrap) {
   const binding = parent && parent.type === 'conditional_access_expression' && child.field === 'condition' ? parent.namedNodes.find((item) => item.type === 'member_binding_expression') : null;
   if ((parent && parent.type === 'member_access_expression') || binding) {
     const outer = holder(parent, WRAPPERS);
-    if (outer.parent && outer.parent.type === 'invocation_expression' && outer.child.field === 'function') return { call: { ...describeCall(outer.parent, unwrap), argIndex: -1 } };
-    return { field: simpleName((binding || parent).get('name')) };
+    const safe = binding ? { nullSafe: true } : {};
+    if (outer.parent && outer.parent.type === 'invocation_expression' && outer.child.field === 'function') return { call: { ...describeCall(outer.parent, unwrap), argIndex: -1 }, ...safe };
+    return { field: simpleName((binding || parent).get('name')), ...safe };
   }
   const call = argumentCall((found) => describeCall(found, unwrap), argumentOf(node));
   return call ? { call } : {};
@@ -905,9 +911,10 @@ function flowFacts(fn, unwrap) {
       return call ? { start: node.start, end: blockEnd(node), kind: 'transaction', call } : null;
     },
     returnOf: (node) => {
-      if (node.type === 'return_statement' || node.type === 'arrow_expression_clause') return node.namedNodes[0] || node;
+      if (node.type === 'return_statement' || node.type === 'arrow_expression_clause') return node.namedNodes[0] || node.nodes.find((child) => child.type === 'this') || node;
       return node.field === 'body' && node.parent && node.parent.type === 'lambda_expression' && node.type !== 'block' ? node : null;
     },
+    valueKind: reader.valueKind,
     callOf: (node) => callFactOf(node, unwrap, reader),
   });
 }
@@ -1031,6 +1038,7 @@ module.exports = adapter({
   pattern: /\.cs$/,
   skipped: /(^|\/)(bin|obj|packages|node_modules|Migrations|TestResults)\/|\.(Designer|designer|g|g\.i|generated|AssemblyInfo|AssemblyAttributes)\.cs$|(^|\/)(AssemblyInfo|GlobalUsings)\.cs$/,
   tests: /(^|\/)[^/]*\.(Tests?|UnitTests|IntegrationTests|Specs?)\/|(^|\/)(tests?|Tests?)\/|(Tests?|Specs?)\.cs$/,
+  flowOnly: /^(?!(.*\/)?(bin|obj|packages|node_modules)\/)(.*\/)?GlobalUsings\.cs$/,
   grammar: 'tree-sitter-c_sharp.wasm',
   known: KNOWN,
   identifiers: IDENTIFIERS,

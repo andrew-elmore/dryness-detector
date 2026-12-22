@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { repoInfo, resolveRefs, workingFiles, treeFiles, readBlobs, changedLines } = require('../src/git');
-const { sourceFiles, prepare, extractUnits } = require('../src/extract');
+const { sourceFiles, flowOnlyFiles, extractFlow, prepare, extractUnits } = require('../src/extract');
 const { analyze } = require('../src/analyze');
 const { buildFlows } = require('../src/flow/flows');
 const { OPS } = require('../src/flow/taxonomy');
@@ -88,11 +88,12 @@ minFunctions, minFiles, heuristicMinGroup, usualShare, orderShare, rareShare),
 rule levels (rules), steps done out of view (assume), ports, store boundaries and
 entries (boundaries), calls that do a step (ops), crossLanguage and recognizers.
 
-Optional recognizers (${RECOGNIZERS.join(', ')}) know a few frameworks and
-libraries by name. They only add confidence or name things, like the Redux store
-a component keeps data in; they never add a rule. Each one is on when the code
-shows its signals, like its imports; "recognizers" in the config file names the
-ones to turn on, and an empty list turns them all off.
+Optional recognizers (${RECOGNIZERS.join(', ')})
+know a few frameworks and libraries by name. They only add confidence or name
+things, like the Redux store a component keeps data in or the handler a mediator
+sends a request to; they never add a rule. Each one is on when the code shows
+its signals, like its imports; "recognizers" in the config file names the ones
+to turn on, and an empty list turns them all off.
 
 A "dry-check-ignore" comment leaves out the function below it, and a
 "dry-check-ignore-file" comment the whole file. Both cover both checks; add
@@ -739,6 +740,17 @@ function workingUnits(root, files, intern, consistency = false) {
 }
 
 /**
+ * The consistency input of the files of the working tree the consistency check alone reads, as flowOnlyFiles lists
+ * them, like the script blocks of Vue and Svelte components.
+ * @param {string} root
+ * @param {string[]} files
+ * @returns {object[]}
+ */
+function workingFlows(root, files) {
+  return files.map((file) => extractFlow(file, fs.readFileSync(path.join(root, file), 'utf8')));
+}
+
+/**
  * Checks the whole codebase: scores it and lists every group of near-duplicates, and compares its data flows and
  * lists those that differ from the usual way of their group; either alone with --only. The consistency check reads the
  * near-duplicate matches and groups either way, so it gives the same result with or without --only.
@@ -747,9 +759,12 @@ function workingUnits(root, files, intern, consistency = false) {
  * @returns {Promise<number>} exit code
  */
 async function runWhole(options, info) {
-  const files = sourceFiles(workingFiles(info.root), options.includeTests);
-  await prepare(files);
+  const listed = workingFiles(info.root);
+  const files = sourceFiles(listed, options.includeTests);
+  const extra = runs(options, 'consistency') ? flowOnlyFiles(listed, options.includeTests) : [];
+  await prepare([...files, ...extra]);
   const input = workingUnits(info.root, files, new Map(), runs(options, 'consistency'));
+  if (input.flows) input.flows.push(...workingFlows(info.root, extra));
   const report = { info, options, counts: { files: input.files } };
   const result = analyze(input, options);
   const groups = result.groups
@@ -926,10 +941,12 @@ function groupLines(groups) {
  * @returns {Promise<number>} exit code
  */
 async function runFlows(options, info) {
-  const files = sourceFiles(workingFiles(info.root), options.includeTests);
-  await prepare(files);
+  const listed = workingFiles(info.root);
+  const files = sourceFiles(listed, options.includeTests);
+  const extra = flowOnlyFiles(listed, options.includeTests);
+  await prepare([...files, ...extra]);
   const intern = new Map();
-  const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow), options.consistency);
+  const result = buildFlows([...files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow), ...workingFlows(info.root, extra)], options.consistency);
   const check = analyzeConsistency({ flows: result, options: options.consistency });
   process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, crossStack: result.crossStack, resolution: result.resolution, groups: check.groups, suppressed: check.suppressed }, null, 2) : formatFlows(result, check)}\n`);
   return 0;
@@ -971,12 +988,18 @@ async function runBranch(options) {
   const allBase = treeFiles(refs.root, refs.mergeBase);
   const keptBase = new Set(sourceFiles(allBase.map((entry) => entry.file), options.includeTests));
   const baseEntries = allBase.filter((entry) => keptBase.has(entry.file));
-  const branchFiles = sourceFiles(workingFiles(refs.root), options.includeTests);
-  await prepare([...baseEntries.map((entry) => entry.file), ...branchFiles]);
-  const blobs = readBlobs(refs.root, baseEntries.map((entry) => entry.sha));
+  const keptExtra = new Set(withConsistency ? flowOnlyFiles(allBase.map((entry) => entry.file), options.includeTests) : []);
+  const baseExtra = allBase.filter((entry) => keptExtra.has(entry.file));
+  const listed = workingFiles(refs.root);
+  const branchFiles = sourceFiles(listed, options.includeTests);
+  const branchExtra = withConsistency ? flowOnlyFiles(listed, options.includeTests) : [];
+  await prepare([...baseEntries.map((entry) => entry.file), ...branchFiles, ...baseExtra.map((entry) => entry.file), ...branchExtra]);
+  const blobs = readBlobs(refs.root, [...baseEntries, ...baseExtra].map((entry) => entry.sha));
   const baseInput = fingerprint(baseEntries.map((entry) => ({ file: entry.file, text: blobs.get(entry.sha) })), intern, withConsistency);
+  if (baseInput.flows) baseInput.flows.push(...baseExtra.map((entry) => extractFlow(entry.file, blobs.get(entry.sha))));
 
   const branchInput = workingUnits(refs.root, branchFiles, intern, withConsistency);
+  if (branchInput.flows) branchInput.flows.push(...workingFlows(refs.root, branchExtra));
   const report = { refs, options, counts: { files: branchInput.files } };
   const { ranges, untracked } = changedLines(refs.root, refs.mergeBase);
   const touched = touchedBy(ranges, untracked);

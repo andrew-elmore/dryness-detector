@@ -312,7 +312,7 @@ module.exports = {
       assert.ok(/^\nGroups: \d+, \d+ judged\./.test(listing), listing.slice(0, 200));
       assert.ok(listing.includes('\nnet.in -> return (JavaScript/TypeScript, client side): 6 flows, 6 functions, 2 files\n   operations: NULL_GUARD 6, PARSE 6, VALIDATE 6\n   usual way: NULL_GUARD > VALIDATE > PARSE\n   done by: NULL_GUARD by request, VALIDATE by request, PARSE by request\n   port call in another function: 3 of 3, usually request\n'), listing);
       assert.ok(listing.includes('\nexternal.body -> store.write.create (JavaScript/TypeScript, server side): 4 flows, 3 functions, 3 files, not judged\n   operations: HANDLE 4, VALIDATE 3, TRANSACTION 2\n'), listing);
-      assert.ok(listing.includes('   no usual way: FILTER (4 do, 4 do not), PAGINATE (2 do, 6 do not), PARSE (6 do, 2 do not)\n'), listing);
+      assert.ok(listing.includes('   no usual way: FILTER (4 do, 4 do not), MAP (5 do, 3 do not), PAGINATE (2 do, 6 do not), PARSE (6 do, 2 do not)\n'), listing);
       const json = JSON.parse(spawnSync(process.execPath, [CLI, '--flows', '--json'], { cwd: dir, encoding: 'utf8' }).stdout);
       const group = json.groups.find((item) => item.key === 'net.in -> return');
       assert.deepStrictEqual([group.size, group.judged, group.usual.ops, group.usual.route], [6, true, ['NULL_GUARD', 'VALIDATE', 'PARSE'], { through: 3, flows: 3, by: 'request' }]);

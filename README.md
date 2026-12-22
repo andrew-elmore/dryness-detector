@@ -160,7 +160,8 @@ the value (`box.order = order` then `if box.order:`), and a call named like a nu
 `Guard.Against.Null(order)`, is one, as a guess. A transaction call handed a function, written in place or declared by
 the name it is handed (`sequelize.transaction(run)`, `conn.transaction(run)`), runs that function in the
 transaction. A Rust `match` on a name a `let` binds from a call handles what that call gives back. A field read put into an object, dict,
-struct or initializer of another shape is a `MAP`. `filter`/`Where`/comprehension `if`/`.filter()`, `sort`/`OrderBy`,
+struct or initializer of another shape is a `MAP`, and so is a value a call makes from a field read, like `url` in
+`const url = new URL(body.url).href` put into `{ url }`: it holds only that part of the data. `filter`/`Where`/comprehension `if`/`.filter()`, `sort`/`OrderBy`,
 `slice`/`Skip`/`Take`/`LIMIT` and the like come from tables each language already has. A step only a name suggests,
 like a call named `validateOrder`, is marked as a guess and never makes a finding that counts.
 
@@ -187,7 +188,8 @@ and whether it is one record or many, comes from how the data and the result are
 ### Following data across functions and files
 
 Calls are linked to the function they reach through imports and modules (JavaScript and TypeScript modules with `@/`
-and `~/` aliases or a project alias like `@server/` that names a folder or ends a unique path, Python imports, C# fields and constructor parameters typed by an interface with one implementer,
+and `~/` aliases or a project alias like `@server/` that names a folder or ends a path, the nearest file to the importer
+when several end it, names a barrel file exports again (`export { default as User } from './User'`), Python imports, C# fields and constructor parameters typed by an interface with one implementer,
 `using` directives, Rust `use` and `mod`), through the type a value evidently has, and, when nothing else tells, by
 name and number of arguments (a weak link). Each function's effect on its parameters and its returned value is worked
 out once and composed, up to 8 functions deep. A flow that passes a call whose function cannot be told is unresolved:
@@ -217,7 +219,36 @@ the group has no usual way: it is listed once as a split, and no flow is flagged
 
 A step is asked of a flow only when it is what the step is for: validation of data from outside the process (a request
 or what an HTTP call gives back); projection of data that leaves the process (a response or a port write; a count or
-a sum counts as projection; a row read and then deleted or updated through the same port does not leave); a null guard on a read known to give one record, when the flow uses the record itself
+a sum counts as projection; a row read and then deleted or updated through the same port does not leave, and neither
+does a value put into a record the code got from outside its own making, whose own shape is what leaves: a parameter
+or the object the method runs on (`this`, `self`), a port read, or what a function of the codebase gives back when its
+own returned value is one of these, a parameter counting only when the call hands it one, or a value made from one
+of these: a field, an element, what a call whose function cannot be told gives back when it is made on data
+(`await res.json()` on a port read, `article.copy()` on a parameter typed as a record the codebase declares,
+`rows[0].me()`) and is handed no record made fresh that it may give back instead (not the seed of
+`rows.reduce((acc, r) => acc, {})` or `Aggregate(new TeamDto(), ...)`, nor what the function handed to
+`rows.map((r) => ({ id: r.id }))` builds), and the first parameter of a callback when the value the callback runs on is
+data and the call is handed no fresh record besides it (`rows.filter((t) => ...)` on a port read, but not on a literal
+array or a list a module sets, and not the accumulator of `reduce`, `fold` or `Aggregate` started from a fresh seed; for
+a function bound to a name, what every call of it hands). Data here is a port read, request data (`req.body`, not
+`req.app`), a parameter typed as a record the codebase declares, or one with no type that is used for more than calls on
+it; a method out of view on a service, mapper, builder or request object handed in (`mapper.envelope()`,
+`req.app.get("template")`, `builder.build()`) gives back a fresh value. Anything made fresh is an envelope, and the data nested in it still owes its projection: a literal, a constructor call of any class
+(`new Envelope()`, Python `Envelope()`, C# `new Envelope()`, Rust `Envelope::new(..)` or a tuple struct
+`TeamView(row)`), a call whose function cannot be told made on no such value (`Object.assign({}, base)`), a value a module sets at its top
+level (`DEFAULT = Envelope()`), or a helper that only gives back such a value or a fresh value it was handed
+(`wrap({})`), or a method called on a fresh value that gives back the object it runs on (`Envelope().me()`,
+`DEFAULT.me()`), or a function called with no object written that gives back `this` (only in C#, where such a call runs
+on the caller's own object, does it hold what that object holds), so `const out = new Envelope(); out.team = row; res.json(out)` still sends the raw row. A value handed
+whole to a constructor is projected only when the class the call makes, found through the file's imports, module paths
+or namespaces, using aliases and the namespace written in the call (`new App.Legacy.TeamView(row)`) as the language
+reads them (never by its name alone, so a class of the same name in another file does not count), runs constructors
+that only read fields of it, like `this.id = row.id`: the function the call names (Rust `TeamView::new`), or the
+class's own constructors or the first ones it inherits; a Rust tuple struct called by its name runs none, and a Python
+`@dataclass` or a C# type with a parameter list runs the one the language writes, which keeps what it is given, not
+one it inherits. A class with any other Python class decorator, or with a TypeScript class decorator, may get its
+constructor from code the check cannot read (attrs `@define`), so its constructors are unknown. It is nested
+otherwise, also when that class or its constructors cannot be told); a null guard on a read known to give one record, when the flow uses the record itself
 (it reads a field or calls a method of it with no guard before, or hands it on as it is), not when it only puts it
 into a field of another value or into a new record, where a missing one stays a missing value, and only when the key
 it reads by can come from outside the process: a request value, or a parameter of a function no call of the codebase
@@ -270,11 +301,14 @@ code, `review` findings are listed but never count, `off` turns the rule off. Th
 With the default level, a finding counts only when its flow starts at outside input, a store, an outgoing call, a
 file, a cache, a queue, a process or config (not at a held value or a port whose kind no call shows) and does not end
 only in an error or a log; such flows mix unrelated data. A level you set in the config file applies to every flow, so
-`"rules": { "layer-skip": "gate" }` makes every layer-skip finding count. After four calibration rounds (fixes to
-how flows are read, then the same 13 repos judged again against the code), no rule other than those the plan gates
-was right on 90% or more of 10 or more findings, so every other rule stays review: `edge-handling:NULL_GUARD` (2 of 3
-right in the last round; it gated after round 2 and has been review since round 3), `missing-step:NULL_GUARD` (4 of
-4), `edge-handling:HANDLE` (5 of 5), `missing-step:HANDLE` (2 of 2) and `layer-skip` (1 of 1). Each step left out of
+`"rules": { "layer-skip": "gate" }` makes every layer-skip finding count. After seven calibration rounds (fixes to
+how flows are read, the fifth also reading Koa and Sequelize, Vue and Svelte components and C# global usings, the
+sixth MediatR handlers, ASP.NET minimal APIs without a route string and utoipa routes, the seventh barrel
+re-exports and path aliases several files end with, then the same 13 repos judged
+again against the code), no rule other than those the plan gates was right on 90% or more of 10 or more findings, so
+every other rule stays review: `edge-handling:NULL_GUARD` (2 of 3 right in the last round; it gated after round 2 and
+has been review since round 3), `missing-step:NULL_GUARD` (4 of 4), `missing-step:HANDLE` (2 of 2) and
+`extra-step:SQL` (0 of 3). Each step left out of
 a read is reported once: a missing null check by `edge-handling` at the function that uses the read, not again by
 `missing-step`; a missing projection by `missing-step` where the data leaves, not again by `edge-handling`.
 
@@ -445,23 +479,36 @@ suppresses, under `suppressed` in `--json` and in `--flows`. Suppressed findings
 
 | Language | Entries | Sources | Operations | Sinks | Identities |
 | --- | --- | --- | --- | --- | --- |
-| JavaScript, TypeScript | functions handed to a call with a route string (`app.get('/x', h)`, `router.post(...)`), decorators with a route string, mount prefixes (`app.use('/api', r)`) | entry parameters and their `body`, `query`, `params`, `headers` reads; awaited calls; `fetch`; `process.env`; component state | guards, `?? throw`, `try`/`catch`, `.catch()`, `filter`/`map`/`slice`/`sort`, spreads, `JSON.parse` | `res.json(...)`, store and HTTP calls, JSX, state setters | declared types, interfaces, object literal keys, URL templates |
+| JavaScript, TypeScript | functions handed to a call with a route string (`app.get('/x', h)`, `router.post(...)`), decorators with a route string, mount prefixes (`app.use('/api', r)`) | entry parameters and their `body`, `query`, `params`, `headers` reads; awaited calls; `fetch`; `process.env`; component state | guards, `?.` (also in a choice like `a?.id === b.id ? a : c`), `?? throw`, TypeScript `asserts` functions, `try`/`catch`, `.catch()`, `filter`/`map`/`slice`/`sort`, spreads, `JSON.parse` | `res.json(...)`, store and HTTP calls, JSX, state setters | declared types, interfaces, object literal keys, URL templates |
 | Python | decorators with a route string (`@app.get("/x")`, `@bp.route`), `path(...)`, router prefixes | typed entry parameters, awaited calls, `requests`, `open`, `os.environ` | `if ... raise`, `assert`, `isinstance`, `try`/`except`, comprehensions with `if`, slices, `with ... transaction` | returns of entries, store and HTTP calls, `raise` | annotations, class fields, dict keys and keyword arguments, `session.query(Model)`, SQL text |
-| C# | `[Http*]`/`[Route]` attributes, `MapGet("/x", ...)` and other `Map*` calls | action parameters, `[FromBody]`-style binding, awaited calls, `HttpClient`, `File` | `if ... throw`/`return BadRequest`, `?? throw`, `ThrowIfNull`, `try`/`catch`, LINQ chains, `using` transactions | `return Ok(...)`, `DbSet` writes, `SaveChangesAsync`, `HttpClient` calls | declared types, `var` initializers, `DbSet<T>`, records, anonymous objects |
-| Rust | `#[get("/x")]`-style attributes, `.route("/x", get(h))`, `.nest`/`web::scope` prefixes | extractors (`Json<T>`, `Query<T>`, `Path<T>`), awaited calls, `std::fs`, `std::env::var` | `if`/`match`/`let else` returning `Err`, `?`, `map_err`, `ok_or`, `unwrap`/`expect`/`panic!`, `.ok()`/`let _ =`, iterator adapters, slices | returns of entries, sqlx/diesel calls, `Err(...)` | declared types, structs and enums, struct literals, turbofish and `query_as::<_, T>`, SQL in `query!` |
+| C# | `[Http*]`/`[Route]` attributes, `MapGet("/x", ...)` and other `Map*` calls | action parameters, `[FromBody]`-style binding, awaited calls, `HttpClient`, `File` | `if ... throw`/`return BadRequest`, `?.`, `?? throw`, `ThrowIfNull`, `try`/`catch`, LINQ chains, `using` transactions | `return Ok(...)`, `DbSet` writes, `SaveChangesAsync`, `HttpClient` calls | declared types, `var` initializers, `DbSet<T>`, records, anonymous objects |
+| Rust | `#[get("/x")]`-style attributes, `.route("/x", get(h))`, `.route("/x", web::get().to(h))`, `.nest`/`web::scope` prefixes | extractors (`Json<T>`, `Query<T>`, `Path<T>`), awaited calls, `std::fs`, `std::env::var` | `if`/`match`/`let else` returning `Err`, `?`, `map_err`, `ok_or`, `unwrap`/`expect`/`panic!`, `.ok()`/`let _ =`, iterator adapters, slices | returns of entries, sqlx/diesel calls, `Err(...)` | declared types, structs and enums, struct literals, turbofish and `query_as::<_, T>`, SQL in `query!` |
 
 ## Optional recognizers
 
-Four optional recognizers know a few frameworks and libraries by name. They only add confidence or names; they never
+Five optional recognizers know a few frameworks and libraries by name. They only add confidence or names; they never
 add a rule, and with them off the same flows are compared under plain names. Each turns on when the code shows its
 signals, like its imports; `"recognizers": []` turns them all off, and a list turns on only the named ones.
 
 | Recognizer | What it adds |
 | --- | --- |
 | `react-redux` | Names holders `component state` (useState, useReducer) and `redux store <slice>` (what useSelector reads and dispatch is handed, so reading and writing a slice is one holder); reads the initial state of each slice as a record of role slice for field-vocabulary; words functions as components and hooks |
-| `http-server` | Reads the request part of an entry parameter from binding names (`[FromQuery]`, `[FromServices]`, `@Body()`, `Query<T>`, `State<T>`, `ValidatedJson<T>`, `Query(20)`, `Depends(...)`, also `Annotated[T, Depends(...)]`), a module-level Flask `request` as request data, ASP.NET `[controller]` and `[action]` tokens, route prefixes given as keywords or options, and startup code that authorizes or validates every request (an `AuthorizeFilter`, `RequireAuthorization()` on `MapControllers()`, `UseAuthorization()` with a fallback policy that requires something, a NestJS `useGlobalGuards` whose guard checks the caller, a global `ValidationPipe`, FluentValidation's automatic validation, `FastAPI(dependencies=...)`, an Express `use()` of an auth middleware on the app, an axum auth `layer()`), assumed like `assume` unless the config sets `assume` |
-| `data-access` | Makes calls of Django managers, SQLAlchemy sessions, Prisma, TypeORM, knex, Firebase, Dapper, Entity Framework Core, sqlx and diesel certain store calls with their tables, records and directions; a TypeORM `create(dto)`, a Firebase `ref(...)` or a diesel column only build something and are no store call |
+| `http-server` | Reads the request part of an entry parameter from binding names (`[FromQuery]`, `[FromServices]`, `@Body()`, `Query<T>`, `State<T>`, `ValidatedJson<T>`, `Query(20)`, `Depends(...)`, also `Annotated[T, Depends(...)]`), a module-level Flask `request` as request data, the request parts of a Koa context (`ctx.request.body`, `ctx.query`, `ctx.params`, and a field a middleware sets from the request, like `ctx.input.body`, validated when that middleware validates it) and `ctx.body = ...` as the response, ASP.NET `[controller]` and `[action]` tokens, an ASP.NET minimal API call with no route string (`group.MapGet(GetTodos)`) as a route of its group, a Rust handler's utoipa `#[utoipa::path(get, path = "/x")]` attribute as its route, a route a test mocking library binds (MSW, openapi-msw, nock, Mirage) as no route, route prefixes given as keywords or options, and startup code that authorizes or validates every request (an `AuthorizeFilter`, `RequireAuthorization()` on `MapControllers()`, `UseAuthorization()` with a fallback policy that requires something, a NestJS `useGlobalGuards` whose guard checks the caller, a global `ValidationPipe`, FluentValidation's automatic validation, `FastAPI(dependencies=...)`, an Express `use()` of an auth middleware on the app, an axum auth `layer()`), assumed like `assume` unless the config sets `assume` |
+| `data-access` | Makes calls of Django managers, SQLAlchemy sessions, aiosql query objects, Prisma, TypeORM, knex, Firebase, Sequelize models, Dapper, Entity Framework Core (also through an interface the codebase's DbContext implements, like `IApplicationDbContext`), sqlx and diesel certain store calls with their tables, records and directions; a TypeORM `create(dto)`, a Firebase `ref(...)`, a Sequelize `scope(...)` or `build(...)` or a diesel column only build something and are no store call. A Sequelize model's calls, static (`Document.findAll`), through `this` in its own methods, or on a record a read gave back (`document.save()`), are one port named by the file that declares the model, however it is imported; a method the model writes over, like its own `findByPk`, is followed as code of the codebase; `findOne` and `findByPk` give one record, and `rejectOnEmpty: true`, like Prisma's `findUniqueOrThrow`, checks for a missing one |
+| `messaging` | Links a request sent through MediatR or Mediator (`mediator.Send(new Details.Query(slug))`, `sender.Send(command)`) to the `Handle` method of the class that declares `IRequestHandler<Query, ...>` (or another handler base) for the type sent, so a route's data is followed into its handler; a type written inside another, like `Details.Query`, is handled by a class written inside that one, as the caller's namespaces see it |
 | `schemas` | Counts a body the framework checks against its record as validated (a pydantic model in FastAPI, data annotations in an `[ApiController]`, class-validator with a `ValidationPipe`, `#[derive(Validate)]` through a validating extractor); leaves fields marked `[JsonIgnore]`, `#[serde(skip)]` or `@Exclude()` out of a response, which counts as mapped, and so does a FastAPI `response_model` |
+
+## Files read for consistency only
+
+The consistency check also reads two kinds of files the duplication check never reads, so duplication results do not
+change:
+
+- **Vue and Svelte components** (`.vue`, `.svelte`): the JavaScript or TypeScript of their `<script>` blocks, at their
+  own lines, so a component method's calls into API modules and stores are followed like those of any other function.
+  Components in the folders and test paths JavaScript skips are left out. Code at the top level of `<script setup>` is
+  not inside a function and starts no flow.
+- **C# `GlobalUsings.cs`**: its `global using` directives reach every C# file in its folder and below, like the other
+  global usings of a project, so a library imported there, like Entity Framework Core, is seen in every file.
 
 ## Skipped files
 
@@ -472,7 +519,8 @@ Anything git ignores, plus generated and third-party code:
   Studio IntelliSense files, and `wwwroot/lib`, `wwwroot/plugins`, `wwwroot/vendor` and `wwwroot/assets`. A script with
   a minified copy beside it (`x.js` next to `x.min.js`) is a library someone checked in, so it is skipped too.
 - **C#:** `bin`, `obj`, `packages`, `Migrations`, `TestResults`, and generated files: `*.Designer.cs`, `*.g.cs`,
-  `*.g.i.cs`, `*.generated.cs`, `AssemblyInfo.cs` and `GlobalUsings.cs`.
+  `*.g.i.cs`, `*.generated.cs`, `AssemblyInfo.cs` and `GlobalUsings.cs` (which the consistency check still reads, see
+  above).
 - **Python:** `venv`, `.venv`, `site-packages`, `__pycache__`, `.tox`, `.eggs`, `build`, `dist`, `migrations` and
   `*.pyi` stubs.
 - **Rust:** `target`.

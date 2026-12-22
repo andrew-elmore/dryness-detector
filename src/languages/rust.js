@@ -67,6 +67,7 @@ const VOCAB = {
   bareFields: false,
   errorValues: true,
   textMethods: new Set(['starts_with', 'ends_with', 'contains', 'replace', 'replacen', 'split', 'strip_prefix', 'strip_suffix', 'trim_start_matches', 'trim_end_matches', 'find', 'rfind', 'matches', 'join', 'push_str']),
+  searchMethods: new Set(['starts_with', 'ends_with', 'contains', 'replace', 'replacen', 'split', 'strip_prefix', 'strip_suffix', 'trim_start_matches', 'trim_end_matches', 'find', 'rfind', 'matches']),
   memoryTypes: new Set(['Vec', 'VecDeque', 'HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'LinkedList', 'BinaryHeap', 'String']),
   continuations: new Set(),
 };
@@ -293,7 +294,7 @@ function define(node, record, unwrap, options = {}) {
       const op = node.nodes.find((child) => !child.named);
       return left && left.type === 'identifier' ? bind([left], `update:${op ? op.type : '?'}`, () => defDetails(node, node.get('right'), null)) : [];
     }
-    case 'for_expression': return bind(targets(node.get('pattern')), 'element', () => defDetails(node, node.get('value'), null));
+    case 'for_expression': return bind(targets(node.get('pattern')), 'element', () => ({ ...defDetails(node, node.get('value'), null), ...(node.get('pattern') && node.get('pattern').type !== 'identifier' ? { unpacked: true } : {}) }));
     case 'const_item': case 'static_item': {
       const name = node.get('name');
       const value = node.get('value');
@@ -1119,6 +1120,7 @@ function flowFacts(fn, unwrap) {
       if (node.field === 'body' && node.parent && node.parent.type === 'closure_expression' && node.type !== 'block') return node;
       return tailOf(node);
     },
+    valueKind: reader.valueKind,
     callOf: (node) => callFactOf(node, unwrap, reader),
   });
 }

@@ -3,8 +3,9 @@ const reactRedux = require('./react-redux');
 const httpServer = require('./http-server');
 const dataAccess = require('./data-access');
 const schemas = require('./schemas');
+const messaging = require('./messaging');
 
-const RECOGNIZERS = [reactRedux, httpServer, dataAccess, schemas];
+const RECOGNIZERS = [reactRedux, httpServer, dataAccess, schemas, messaging];
 const NAMES = RECOGNIZERS.map((recognizer) => recognizer.name);
 
 /**
@@ -18,6 +19,11 @@ const NAMES = RECOGNIZERS.map((recognizer) => recognizer.name);
  *   bound from, false for one that carries no request data
  * @property {(names: string[], fn: object) => string|null} requestRead the request part a read of a module-level
  *   request object gives
+ * @property {(names: string[], param: object, fn: object) => {part: string, by?: string}|null} requestField the
+ *   request part a read of a field of an entry's parameter, and of the field read from it, gives, like body for
+ *   ctx.request.body, with the name of the validation done to it before the entry runs, if any
+ * @property {(target: string, fn: object) => boolean} respondsWrite whether a value an entry writes into a field is
+ *   its response, like ctx.body = view in Koa
  * @property {(chain: object[], root: object, fn: object) => object|null} classifyCall what a chain of calls on a port
  *   is, as a data-access library says
  * @property {(param: object, fn: object, declaration: object) => boolean} declaredValidation whether the framework
@@ -28,6 +34,15 @@ const NAMES = RECOGNIZERS.map((recognizer) => recognizer.name);
  *   written out
  * @property {(fact: object) => string|null} routePrefix the route prefix a call gives the routes it makes or mounts,
  *   by a framework's keyword or option names
+ * @property {(fact: object, fn: object) => {arg: number, method: string, bases: string[]}|null} messageHandler for a
+ *   call that sends a value to its handler in process, which argument is sent, and the method and base types of the
+ *   class that handles a value of its type
+ * @property {(fact: object, file: string) => string|null} boundRoute the route a call binds the handlers it is handed
+ *   to when it carries no route literal, like the group's own route for MapGet(GetTodos) in an ASP.NET minimal API
+ * @property {(call: object, file: string) => boolean} mocksRoute whether a call that binds a handler to a route only
+ *   mocks an HTTP API for tests, like http.get(path, handler) from MSW, so the handler serves no route
+ * @property {(fn: object) => {verb: string, path: string}|null} markedRoute the route a function's attribute declares
+ *   in a form the core does not read, like #[utoipa::path(get, path = "/api/v1/crates")]
  * @property {(fn: object) => string|null} label what a function is, for the wording of explanations
  * @property {{name: string, file: string, line: number, fields: string[], role: string}[]} records data records the
  *   recognizers find besides the declared ones, each with its role
@@ -41,8 +56,9 @@ const NAMES = RECOGNIZERS.map((recognizer) => recognizer.name);
  * The recognizers that are on for a codebase: those the configuration names, or, when it names none, each one whose
  * signals the codebase shows; an empty list turns them all off.
  * @param {{parts: object[], bindings: Map<string, Map<string, object>>, declarations: Map<string, object[]>,
- *   moduleOf: (file: string) => string|null}} read what the core read of the codebase: the consistency input of every
- *   file, the names each file binds at its top level, the declarations by name and the module of each file
+ *   moduleOf: (file: string) => string|null, resolveModule: (file: string, spec: string) => string|null}} read what the
+ *   core read of the codebase: the consistency input of every file, the names each file binds at its top level, the
+ *   declarations by name, the module of each file and the file a module written in a file names
  * @param {string[]|undefined} configured the recognizer names the configuration gives
  * @returns {Recognized}
  */
@@ -72,13 +88,19 @@ function recognize(read, configured) {
     holderName: first('holderName', null),
     requestPart: first('classifyParam', null),
     requestRead: first('requestRead', null),
+    requestField: first('requestField', null),
+    respondsWrite: first('respondsWrite', false),
     classifyCall: first('classifyCall', null),
     declaredValidation: first('declaredValidation', false),
     hiddenFields: first('hiddenFields', []),
     mapsResponse: first('mapsResponse', false),
     routeText: (route, owner, action) => on.reduce((text, recognizer) => (recognizer.routeText ? recognizer.routeText(text, owner, action, codebase) : text), route),
     routePrefix: first('routePrefix', null),
+    boundRoute: first('boundRoute', null),
+    mocksRoute: first('mocksRoute', false),
+    markedRoute: first('markedRoute', null),
     label: first('label', null),
+    messageHandler: first('messageHandler', null),
     records: on.flatMap((recognizer) => (recognizer.records ? recognizer.records(codebase) : [])),
     ideas: merged('ideas'),
     assumed: merged('assumed'),
