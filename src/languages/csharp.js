@@ -809,8 +809,8 @@ function siteOf(node, unwrap) {
     case 'with_expression': return first ? { kind: 'spread', start: first.start, end: first.end } : null;
     case 'element_access_expression': {
       const value = node.get('expression');
-      const ranged = node.namedNodes.some((item) => item.type === 'bracketed_argument_list' && item.namedNodes.some((arg) => arg.namedNodes.some((inner) => inner.type === 'range_expression')));
-      return value && ranged ? { kind: 'slice', start: value.start, end: value.end } : null;
+      const ranged = node.namedNodes.find((item) => item.type === 'bracketed_argument_list' && item.namedNodes.some((arg) => arg.namedNodes.some((inner) => inner.type === 'range_expression')));
+      return value && ranged ? { kind: 'slice', start: value.start, end: value.end, at: ranged.start } : null;
     }
     case 'postfix_unary_expression': return first && node.nodes.some((token) => !token.named && token.type === '!') ? { kind: 'crash', start: first.start, end: first.end } : null;
     case 'throw_statement': case 'throw_expression': return first ? { kind: 'throw', start: first.start, end: first.end } : null;

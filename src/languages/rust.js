@@ -987,7 +987,7 @@ function siteOf(node) {
     case 'base_field_initializer': return first ? { kind: 'spread', start: first.start, end: first.end } : null;
     case 'index_expression': {
       const [value, index] = node.namedNodes.filter((item) => !item.type.endsWith('comment'));
-      return value && index && index.type === 'range_expression' ? { kind: 'slice', start: value.start, end: value.end } : null;
+      return value && index && index.type === 'range_expression' ? { kind: 'slice', start: value.start, end: value.end, at: index.start } : null;
     }
     case 'try_expression': return first ? { kind: 'propagate', start: first.start, end: first.end } : null;
     case 'let_declaration': {

@@ -756,7 +756,8 @@ function siteOf(node) {
     }
     case 'subscript': {
       const value = node.get('value');
-      return value && node.namedNodes.some((item) => item.field === 'subscript' && item.type === 'slice') ? { kind: 'slice', start: value.start, end: value.end } : null;
+      const slice = node.namedNodes.find((item) => item.field === 'subscript' && item.type === 'slice');
+      return value && slice ? { kind: 'slice', start: value.start, end: value.end, at: slice.start } : null;
     }
     case 'raise_statement': {
       const value = node.namedNodes.find((item) => !/comment$/.test(item.type));

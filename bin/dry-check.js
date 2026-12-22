@@ -6,6 +6,8 @@ const { sourceFiles, prepare, extractUnits } = require('../src/extract');
 const { analyze } = require('../src/analyze');
 const { analyzeLifecycles } = require('../src/lifecycle');
 const { buildFlows } = require('../src/flow/flows');
+const { commonSteps } = require('../src/sequence');
+const { analyzeConsistency } = require('../src/consistency');
 const javascript = require('../src/languages/javascript');
 
 const MIN_GROWTH = 1;
@@ -34,7 +36,8 @@ Options:
                       where the data enters, what is done to it, where it leaves,
                       how many records it holds, and the file and line; then each flow
                       followed across functions and files, with the functions it passes
-                      through and the share of calls that are linked (for checking how
+                      through and the share of calls that are linked; then the groups of
+                      flows of the same kind and the usual way of each (for checking how
                       flows are read)
   --threshold <0-1>   how alike two functions must be to count (default 0.8)
   --min-lines <n>     ignore functions shorter than this many code lines (default 6)
@@ -155,31 +158,6 @@ function withinLimit(value, limit) {
  */
 function limitText(limit, passed) {
   return limit === null ? '' : `   limit: ${limit}% (${passed ? 'passed' : 'failed'})`;
-}
-
-/**
- * Positions in a of the longest run of steps a and b perform in the same order.
- * @param {string[]} a
- * @param {string[]} b
- * @returns {number[]}
- */
-function commonSteps(a, b) {
-  const table = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
-  for (let i = a.length - 1; i >= 0; i -= 1) {
-    for (let j = b.length - 1; j >= 0; j -= 1) {
-      table[i][j] = a[i] === b[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
-    }
-  }
-  const out = [];
-  for (let i = 0, j = 0; i < a.length && j < b.length;) {
-    if (a[i] === b[j]) {
-      out.push(i);
-      i += 1;
-      j += 1;
-    } else if (table[i + 1][j] >= table[i][j + 1]) i += 1;
-    else j += 1;
-  }
-  return out;
 }
 
 /**
@@ -597,11 +575,12 @@ function opsText(ops) {
 /**
  * The --flows listing: per function, each local flow with its place, source and cardinality, operations and sink;
  * then each flow traced across functions and files, with the functions it passes through, and how many of the calls
- * that carry data are linked.
+ * that carry data are linked; then the groups the traced flows are compared in, with their usual ways.
  * @param {ReturnType<typeof buildFlows>} result
+ * @param {object[]} groups the groups of analyzeConsistency
  * @returns {string}
  */
-function formatFlows(result) {
+function formatFlows(result, groups) {
   const shown = result.functions.filter((fn) => fn.flows.length);
   const count = shown.reduce((sum, fn) => sum + fn.flows.length, 0);
   const { resolution } = result;
@@ -618,12 +597,37 @@ function formatFlows(result) {
     out.push(`   ${marks}${flowEnd(flow.source)} ${flow.source.file}:${flow.source.line}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} ${flow.sink.file}:${flow.sink.line}`);
     out.push(`      via ${flow.via.map((hop) => `${hop.function} (${hop.file}:${hop.line})`).join(' > ')}`);
   }
-  return out.join('\n');
+  return [...out, '', ...groupLines(groups)].join('\n');
 }
 
 /**
- * Lists every local data flow of the whole codebase and every flow traced across functions, for checking how flows
- * are read.
+ * The groups part of the --flows listing: each group of resolved flows of one kind, whether it is large and spread
+ * enough to be judged, how many flows do each operation, and its usual way: the usual operations in order, the
+ * function most flows use for each, where flows usually cross the process edge, the shortest flow that does it the
+ * usual way, and the dimensions with no usual way.
+ * @param {object[]} groups
+ * @returns {string[]}
+ */
+function groupLines(groups) {
+  const judged = groups.filter((group) => group.judged).length;
+  const out = [`Groups: ${groups.length}, ${judged} judged. A group is judged when it has enough flows from enough functions and files; its usual way is what most of its flows do.`];
+  for (const group of groups) {
+    const { usual } = group;
+    out.push('', `${group.key}${group.language ? ` (${group.language})` : ''}: ${group.size} flows, ${group.functions} functions, ${group.files} files${group.judged ? '' : ', not judged'}`);
+    out.push(`   operations: ${Object.entries(group.counts).map(([op, count]) => `${op} ${count}`).join(', ') || '(none)'}`);
+    out.push(`   usual way: ${usual.sequence.join(' > ') || usual.ops.join(', ') || '(nothing)'}`);
+    const by = Object.entries(usual.by).filter(([, name]) => name).map(([op, name]) => `${op} by ${name}`);
+    if (by.length) out.push(`   done by: ${by.join(', ')}`);
+    if (usual.route) out.push(`   port call in another function: ${usual.route.through} of ${usual.route.flows}${usual.route.by ? `, usually ${usual.route.by}` : ''}`);
+    if (usual.exemplar) out.push(`   example: ${usual.exemplar.function} (${usual.exemplar.file}:${usual.exemplar.line})`);
+    if (group.splits.length) out.push(`   no usual way: ${group.splits.map((split) => `${split.dimension} (${split.with} do, ${split.without} do not)`).join(', ')}`);
+  }
+  return out;
+}
+
+/**
+ * Lists every local data flow of the whole codebase, every flow traced across functions, and the groups they are
+ * compared in with their usual ways, for checking how flows are read.
  * @param {object} options
  * @param {{root: string, branch: string}} info
  * @returns {Promise<number>} exit code
@@ -633,7 +637,8 @@ async function runFlows(options, info) {
   await prepare(files);
   const intern = new Map();
   const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow));
-  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution }, null, 2) : formatFlows(result)}\n`);
+  const { groups } = analyzeConsistency({ flows: result });
+  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution, groups }, null, 2) : formatFlows(result, groups)}\n`);
   return 0;
 }
 

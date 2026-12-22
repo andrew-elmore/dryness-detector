@@ -292,7 +292,7 @@ module.exports = {
     const save = functionAt(result, 'src/save.js', 'save');
     const write = save.flows.find((flow) => flow.sink.kind === 'store.write.create');
     assert.ok(write, `a store write: ${save.flows.map(flowText).join(' | ')}`);
-    assert.deepStrictEqual(write.ops, [{ op: 'VALIDATE', confidence: 'heuristic', conditionalOnParam: 1 }]);
+    assert.deepStrictEqual(write.ops, [{ op: 'VALIDATE', confidence: 'heuristic', conditionalOnParam: 1, conditionTruthy: true }]);
     assert.deepStrictEqual(save.summary.params[0].conditional, [{ op: 'VALIDATE', param: 1 }]);
     assert.deepStrictEqual(save.summary.params[0].calls, [{ callee: 'validateOrder', argIndex: 0 }]);
     assert.strictEqual(functionAt(result, 'src/save.js', 'validateOrder').summary.role, 'guard');

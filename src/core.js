@@ -290,7 +290,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * written, in the language's own offsets:
  * - object: a literal object, dictionary, struct expression or object initializer, the whole of it
  * - spread: a value spread or merged into another, like ...order, **order, `order with { }` or ..base
- * - slice: a value sliced, like rows in rows[a:b], rows[a..b] or &rows[a..b]
+ * - slice: a value sliced, like rows in rows[a:b], rows[a..b] or &rows[a..b]; at is where the slice is written, like
+ *   [a:b], which comes after the value, so a slice of a comprehension is done after the comprehension's if clause
  * - comprehension: a list, set, dictionary or generator comprehension, the whole of it; filter tells whether it has an
  *   if clause, map whether what it yields is more than the loop variable
  * - ui: an expression put into markup, like {order.id} in JSX; tag and prop name the component and prop it is handed
@@ -302,8 +303,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * - crash: a value asserted to be present, like order! in TypeScript or C#
  * - propagate: a value whose error is handed to the caller, like the call before ? in Rust
  * - swallow: a value whose result is dropped on purpose, like the value of `let _ = ...` in Rust
- * @typedef {{kind: string, start: number, end: number, target?: string, filter?: boolean, map?: boolean, tag?: string,
- *   prop?: string|null}} FlowSite
+ * @typedef {{kind: string, start: number, end: number, at?: number, target?: string, filter?: boolean, map?: boolean,
+ *   tag?: string, prop?: string|null}} FlowSite
  */
 
 /**

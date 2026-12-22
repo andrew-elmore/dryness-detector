@@ -11,9 +11,13 @@ const MAX_FANOUT = 4;
  * @property {object} sink where it leaves, with the function and file it leaves from
  * @property {'one'|'many'|null} cardinality
  * @property {string[]} identity
- * @property {{function: string, file: string, line: number, ops: string[]}[]} via each function the data passes
- *   through, in order, with the line it enters at and the operations done there; a function the data comes back to
- *   after a call is listed again
+ * @property {{function: string, key: string, file: string, line: number, ops: string[], conditions?: object[],
+ *   literals?: object[]}[]} via each function the data passes through, in order, with its key, the line it enters at
+ *   and the operations done there, those done only under a test of a parameter ({op, param, truthy}), and the true,
+ *   false and null literal arguments of the call the data leaves it by; a function the data comes back to after a
+ *   call is listed again
+ * @property {number} outer the index in via of the first step in the function that calls the others, like a job that
+ *   gets rows from a shared reader and hands them to a shared sender
  * @property {boolean} resolved false when the data passes into a call whose function cannot be told, the path is cut
  *   by the depth limit, or it enters a call that calls back into its own caller
  * @property {boolean} weak whether a call on the way was linked only by name and number of arguments
@@ -36,10 +40,32 @@ const MAX_FANOUT = 4;
  * The step of a path through one local flow.
  * @param {object} record a function of buildFlows
  * @param {object} flow one of its local flows
- * @returns {{key: string, function: string, file: string, line: number, ops: object[]}}
+ * @returns {{key: string, function: string, file: string, line: number, ops: object[], literals?: object[], returns:
+ *   boolean}}
  */
 function hopOf(record, flow) {
-  return { key: record.key, function: record.name, file: record.file, line: flow.source.line, ops: flow.ops };
+  return { key: record.key, function: record.name, file: record.file, line: flow.source.line, ops: flow.ops, literals: flow.sink.literals, returns: flow.sink.kind === 'return' };
+}
+
+/**
+ * The index of the first step of a path in the function that calls the others: each step after one the data leaves
+ * as its returned value is one call out, each other step one call in, and the first step at the outermost level is
+ * the one.
+ * @param {{returns: boolean}[]} hops
+ * @returns {number}
+ */
+function outerHop(hops) {
+  let depth = 0;
+  let best = 0;
+  let bestDepth = 0;
+  hops.forEach((hop, index) => {
+    if (index > 0) depth += hops[index - 1].returns ? -1 : 1;
+    if (depth < bestDepth) {
+      best = index;
+      bestDepth = depth;
+    }
+  });
+  return best;
 }
 
 /**
@@ -300,6 +326,26 @@ function collapsed(ops) {
 }
 
 /**
+ * One step of a path as a traced flow reports it: the function, its key, file and line, the operations done there,
+ * those of them done only under a test of a parameter, and the true, false and null literals the call it leaves by is
+ * given.
+ * @param {object} hop
+ * @returns {object}
+ */
+function viaHop(hop) {
+  const conditions = hop.ops.filter((item) => item.conditionalOnParam !== undefined).map((item) => ({ op: item.op, param: item.conditionalOnParam, truthy: item.conditionTruthy }));
+  return {
+    function: hop.function,
+    key: hop.key,
+    file: hop.file,
+    line: hop.line,
+    ops: hop.ops.map((item) => item.op),
+    ...(conditions.length ? { conditions } : {}),
+    ...(hop.literals ? { literals: hop.literals } : {}),
+  };
+}
+
+/**
  * A path as the traced flow it reports.
  * @param {object} path
  * @returns {TracedFlow}
@@ -312,7 +358,8 @@ function tracedFlow(path) {
     sink: path.sink,
     cardinality: flow.cardinality,
     identity: flow.identity,
-    via: path.hops.map((hop) => ({ function: hop.function, file: hop.file, line: hop.line, ops: hop.ops.map((item) => item.op) })),
+    via: path.hops.map(viaHop),
+    outer: outerHop(path.hops),
     resolved: path.resolved,
     weak: path.weak,
   };
@@ -351,7 +398,8 @@ function resolutionOf(records, state, flows) {
  * remembered per function and parameter and capped at MAX_FANOUT ends; calls inside one strongly connected part of the
  * call graph are not followed; a path is held to MAX_DEPTH functions. Each flow is reported once, where the data
  * leaves: a function's returned value is reported only when no caller links to it and uses it. Of several paths from
- * one source to one sink, the shortest is kept.
+ * one source to one sink through the same calling function, the shortest is kept, so jobs that each get rows from one
+ * shared reader and hand them to one shared sender stay one flow each.
  * @param {object[]} records the functions of buildFlows, each with its key, name, file, local flows and summary
  * @param {(record: object, end: object) => {kind: string, targets: object[]}|null} linkOf the link of a call sink or
  *   callee source by its site, or of a ui sink by its component tag
@@ -381,7 +429,7 @@ function traceFlows(records, linkOf) {
         for (const path of forward(state, record, flow)) {
           if (path.returns && used.has(record.key)) continue;
           const joined = join(start, path);
-          const key = `${joined.origin.record.key}|${joined.origin.flow.source.kind}@${joined.origin.flow.source.line}|${joined.sink.file}|${joined.sink.function}|${joined.sink.kind}@${joined.sink.line}`;
+          const key = `${joined.origin.record.key}|${joined.origin.flow.source.kind}@${joined.origin.flow.source.line}|${joined.hops[outerHop(joined.hops)].key}|${joined.sink.file}|${joined.sink.function}|${joined.sink.kind}@${joined.sink.line}`;
           if (!reported.has(key) || reported.get(key).hops.length > joined.hops.length) reported.set(key, joined);
         }
       }

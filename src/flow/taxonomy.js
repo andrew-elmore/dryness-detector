@@ -123,12 +123,13 @@ function guardOp(guard) {
 /**
  * The operations a site does to the value written there: MERGE for a spread, PAGINATE for a slice, CRASH for a value
  * asserted to be present, PROPAGATE for an error handed on with ?, SWALLOW for a result dropped on purpose, and FILTER
- * and MAP for a comprehension with an if clause or one that yields more than its loop variable.
+ * and MAP for a comprehension with an if clause or one that yields more than its loop variable. Each is placed where
+ * the site's operation is written, which for a slice is after the value.
  * @param {import('../core').FlowSite} site
  * @returns {Op[]}
  */
 function siteOps(site) {
-  const at = (op) => ({ op, confidence: 'certain', pos: site.start });
+  const at = (op) => ({ op, confidence: 'certain', pos: site.at === undefined ? site.start : site.at });
   if (SITE_OPS[site.kind]) return [at(SITE_OPS[site.kind])];
   if (site.kind !== 'comprehension') return [];
   return [...(site.filter ? [at('FILTER')] : []), ...(site.map ? [at('MAP')] : [])];

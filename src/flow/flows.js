@@ -13,6 +13,7 @@ const USE_OPS = new Set(['VALIDATE', 'AUTHORIZE', 'LOG', 'NULL_GUARD', 'TYPE_CHE
 const VALIDATE_FAMILY = new Set(['VALIDATE', 'NULL_GUARD', 'TYPE_CHECK']);
 const CONTAINERS = new Set(['write', 'ui', 'throw']);
 const PLACEHOLDERS = /\{(\w+)[^}]*\}|<(?:\w+:)?(\w+)>|:(\w+)/g;
+const FLAG_LITERALS = new Set(['bool', 'null']);
 
 /**
  * One local flow: a value followed inside one function from where it enters to where it leaves, with what is done to
@@ -24,13 +25,16 @@ const PLACEHOLDERS = /\{(\w+)[^}]*\}|<(?:\w+:)?(\w+)>|:(\w+)/g;
  * @property {string} function the function's qualified name
  * @property {string} file
  * @property {{kind: string, line: number, part?: string|null, param?: number, field?: string, port?: string,
- *   callee?: string, site?: string, holder?: string, certain: boolean}} source field is the name a destructured
- *   parameter binds; site is where the call a callee source is the result of is, as pos:end
- * @property {{op: string, confidence: string, by?: string, conditionalOnParam?: number}[]} ops in the order they are
- *   done, repeats collapsed
- * @property {{kind: string, line: number, port?: string, callee?: string, argIndex?: number, keyword?: string,
- *   site?: string, tag?: string, prop?: string|null, holder?: string, certain: boolean}} sink keyword is the name an
- *   argument is passed by; site is where the call a call sink hands the value to is, as pos:end
+ *   sql?: boolean, callee?: string, site?: string, holder?: string, certain: boolean}} source field is the name a
+ *   destructured parameter binds; sql is true for a port call whose chain carries SQL text; site is where the call a
+ *   callee source is the result of is, as pos:end
+ * @property {{op: string, confidence: string, by?: string, conditionalOnParam?: number, conditionTruthy?: boolean}[]}
+ *   ops in the order they are done, repeats collapsed; conditionTruthy tells whether an op done under a test of a
+ *   parameter is done when that parameter is truthy or when it is falsy
+ * @property {{kind: string, line: number, port?: string, sql?: boolean, callee?: string, argIndex?: number,
+ *   keyword?: string, site?: string, literals?: object[], tag?: string, prop?: string|null, holder?: string,
+ *   certain: boolean}} sink keyword is the name an argument is passed by; site is where the call a call sink hands the
+ *   value to is, as pos:end; literals are the true, false and null literal arguments of that call
  * @property {'one'|'many'|null} cardinality how many records the source holds
  * @property {string[]} identity the strong identity keys the source names, like store:orders or type:Order
  */
@@ -248,8 +252,10 @@ function callContainer(fact, index) {
 
 /**
  * The operations the sites between a value and the place it goes to do to it, innermost first: a spread, slice,
- * comprehension, assertion or ? around the value, and MAP when a field read from it is put into a literal object. A
- * site around the call a value is the receiver of belongs to that call's result, not to the value.
+ * comprehension, assertion or ? around the value, and MAP when a field read from it is put into a literal object. Of
+ * two sites around the same span, the one whose operation is written first is done first, so the comprehension in
+ * `[row for row in rows if ok][:10]` filters before the slice pages. A site around the call a value is the receiver
+ * of belongs to that call's result, not to the value.
  * @param {object} scope
  * @param {number} start where the value starts: a variable's position, or where the call whose result it is starts
  * @param {number} end where the value ends: just past a variable's position, or where the call ends, so a site must
@@ -261,7 +267,8 @@ function callContainer(fact, index) {
 function passOps(scope, start, end, container, fieldRead) {
   const sites = scope.fn.facts.sites.filter((site) => site.start <= start && end <= site.end && site.start >= container.start && site.end <= container.end
     && !(container.type === 'call' && container.index === -1 && site.end >= container.fact.call.end));
-  sites.sort((a, b) => (a.end - a.start) - (b.end - b.start));
+  const written = (site) => (site.at === undefined ? site.start : site.at);
+  sites.sort((a, b) => (a.end - a.start) - (b.end - b.start) || written(a) - written(b));
   return sites.flatMap((site) => (site.kind === 'object' ? (fieldRead ? [{ op: 'MAP', confidence: 'certain', pos: site.start }] : []) : siteOps(site)));
 }
 
@@ -374,6 +381,15 @@ function writesField(scope, def) {
 function firstParam(scope, span) {
   const inner = scope.nested.filter((other) => other !== span && other[0] >= span[0] && other[1] <= span[1] && (other[0] > span[0] || other[1] < span[1]));
   return scope.defs.find((def) => def.what === 'param' && inside(def.pos, span) && !inner.some((other) => inside(def.pos, other))) || null;
+}
+
+/**
+ * The mark a source or sink at a port call gets when the call's chain carries SQL text: sql true, or nothing.
+ * @param {import('./ports').PortCall} port
+ * @returns {{sql?: true}}
+ */
+function sqlMark(port) {
+  return port.evidence.includes('sql') ? { sql: true } : {};
 }
 
 /**
@@ -589,12 +605,13 @@ function stepCall(scope, run, container, ops, fieldRead) {
   const port = run.chain && run.chain.has(fact) ? null : portCallOf(scope, fact);
   const callback = Boolean(arg) && arg.kind === 'function';
   if (port) {
-    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, certain: port.certain });
+    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain });
     return;
   }
   const op = callOp(fact.call, vocab);
   if (env.context.resolves(fact, fn) && !(env.context.byName(fact, fn) && responds(scope, fact))) {
-    if (!callback) emit(run, [...ops, ...(op ? [op] : []), ...sinkOps(scope, fact)], { kind: 'call', pos, callee: fact.call.name, argIndex: index, ...(arg && arg.keyword ? { keyword: arg.keyword } : {}), site: placeKey(fact.call), certain: true });
+    const flags = fact.call.literals.filter((literal) => FLAG_LITERALS.has(literal.kind));
+    if (!callback) emit(run, [...ops, ...(op ? [op] : []), ...sinkOps(scope, fact)], { kind: 'call', pos, callee: fact.call.name, argIndex: index, ...(arg && arg.keyword ? { keyword: arg.keyword } : {}), site: placeKey(fact.call), ...(flags.length ? { literals: flags } : {}), certain: true });
     return;
   }
   if (index >= 0 && !callback) {
@@ -734,7 +751,7 @@ function callSources(scope) {
       const first = callOp(chain[0].call, scope.vocab);
       const ops = [...(handled && tryOp(handled) ? [tryOp(handled)] : []), ...(first && first.op !== 'LOG' ? [first] : []), ...(port.paged ? [{ op: 'PAGINATE', confidence: 'certain', pos: chain[0].call.pos }] : [])];
       const identity = [...port.tables.map((table) => `store:${table}`), ...port.entities.map((name) => `type:${name}`), ...(port.endpoint ? [`endpoint:${port.endpoint}`] : [])];
-      found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops } });
+      found.push({ source: { kind: portKind(port), port: port.port, pos: chain[0].call.pos, ...sqlMark(port), certain: port.certain }, cardinality: port.cardinality, identity, start: { result: chain[0], chain: new Set(chain), ops } });
     } else if (!port && env.context.resolves(fact, fn)) {
       found.push({ source: { kind: 'callee', callee: fact.call.name, site: placeKey(fact.call), pos: fact.call.pos, certain: true }, cardinality: null, identity: [], start: { result: fact } });
     }
@@ -818,19 +835,18 @@ function heldSources(scope) {
  * The guard with a parameter test that an operation is done under, outside the guard's own test, if any.
  * @param {object} fn
  * @param {number} pos
- * @returns {number|undefined} the parameter's index
+ * @returns {object|undefined}
  */
 function conditionOf(fn, pos) {
-  const guard = fn.facts.guards.filter((item) => item.conditionalOnParam !== null && pos >= item.pos && pos < item.end && !(item.test && inside(pos, item.test))).pop();
-  return guard ? guard.conditionalOnParam : undefined;
+  return fn.facts.guards.filter((item) => item.conditionalOnParam !== null && pos >= item.pos && pos < item.end && !(item.test && inside(pos, item.test))).pop();
 }
 
 /**
  * The operations of a flow as reported: repeats in a row collapsed, each marked with the parameter whose test it is
- * done under, if any.
+ * done under, if any, and whether it is done when that parameter is truthy or falsy, when the test tells.
  * @param {object} fn
  * @param {import('./taxonomy').Op[]} ops
- * @returns {{op: string, confidence: string, by?: string, conditionalOnParam?: number}[]}
+ * @returns {{op: string, confidence: string, by?: string, conditionalOnParam?: number, conditionTruthy?: boolean}[]}
  */
 function reported(fn, ops) {
   const out = [];
@@ -838,8 +854,9 @@ function reported(fn, ops) {
     if (out.length && out[out.length - 1].op === item.op) continue;
     const shown = { op: item.op, confidence: item.confidence };
     if (item.by) shown.by = item.by;
-    const condition = conditionOf(fn, item.pos);
-    if (condition !== undefined) shown.conditionalOnParam = condition;
+    const guard = conditionOf(fn, item.pos);
+    if (guard) shown.conditionalOnParam = guard.conditionalOnParam;
+    if (guard && typeof guard.paramTruthy === 'boolean') shown.conditionTruthy = guard.paramTruthy;
     out.push(shown);
   }
   return out;
