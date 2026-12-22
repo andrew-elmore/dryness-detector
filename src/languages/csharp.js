@@ -44,7 +44,7 @@ const LOOPS = new Set(['for_statement', 'foreach_statement', 'while_statement', 
 const STRINGS = new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal', 'character_literal', 'interpolated_string_expression']);
 const LITERALS = { string: new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal']), bool: new Set(['boolean_literal']), null: new Set(['null_literal']), number: new Set(['integer_literal', 'real_literal']) };
 const EXITS = { throw_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
-const DECLARATIONS = new Set(['class_declaration', 'struct_declaration', 'record_declaration', 'record_struct_declaration']);
+const DECLARATIONS = new Set(['class_declaration', 'struct_declaration', 'record_declaration', 'record_struct_declaration', 'interface_declaration']);
 const RESULT_PASSES = new Set(['await_expression']);
 const VOCAB = {
   wrappers: new Set(['Task', 'ValueTask', 'ActionResult', 'Nullable', 'Lazy']),
@@ -62,6 +62,11 @@ const VOCAB = {
     ['CountAsync', 'AGGREGATE'], ['SumAsync', 'AGGREGATE'], ['JsonSerializer.Deserialize', 'PARSE'], ['JsonConvert.DeserializeObject', 'PARSE'],
     ['Parse', 'PARSE'], ['TryParse', 'PARSE'], ['JsonSerializer.Serialize', 'SERIALIZE'], ['JsonConvert.SerializeObject', 'SERIALIZE'],
     ['ThrowIfNull', 'NULL_GUARD'], ['ThrowIfNullOrEmpty', 'NULL_GUARD'],
+  ]),
+  builtinMethods: new Set([
+    'ToString', 'Equals', 'GetHashCode', 'GetType', 'CompareTo', 'Add', 'AddRange', 'Remove', 'Contains', 'ContainsKey', 'TryGetValue', 'Clear',
+    'Insert', 'IndexOf', 'ToList', 'ToArray', 'ToDictionary', 'Any', 'All', 'First', 'FirstOrDefault', 'Single', 'SingleOrDefault', 'Split',
+    'Trim', 'Replace', 'StartsWith', 'EndsWith', 'Substring', 'ToLower', 'ToUpper', 'GetValueOrDefault',
   ]),
   bareFields: true,
 };
@@ -568,7 +573,8 @@ function attributeTexts(node) {
 }
 
 /**
- * The fields of a class, struct or record: a record's positional parameters, its properties, and its fields.
+ * The fields of a class, struct, record or interface: a record's positional parameters, its properties, and its
+ * fields.
  * @param {object} node
  * @returns {{name: string, type: string|null, marks: string[]}[]}
  */
@@ -591,7 +597,7 @@ function declaredFields(node) {
 }
 
 /**
- * The instance methods a class, struct or record declares: its method declarations that are not static.
+ * The instance methods a class, struct, record or interface declares: its method declarations that are not static.
  * @param {object} node
  * @returns {string[]}
  */
@@ -622,8 +628,8 @@ function declaredConstants(node, unwrap) {
 }
 
 /**
- * Every class, struct and record in a file, with its bases, attributes, fields, methods and the string values it
- * keeps.
+ * Every class, struct, record and interface in a file, with its bases, attributes, fields, methods and the string
+ * values it keeps. An interface's methods are those it declares without a body.
  * @param {object} root
  * @param {Function} unwrap
  * @returns {import('../core').Declaration[]}
@@ -670,6 +676,29 @@ function bindings(root) {
 }
 
 /**
+ * The namespaces a file declares, nested ones written in full, the namespaces its plain using directives bring in,
+ * and the types its using static directives bring in. Aliases are bindings and are left out.
+ * @param {object} root
+ * @returns {import('../core').ModuleFacts}
+ */
+function imports(root) {
+  const facts = { namespaces: [], usings: [], statics: [] };
+  const visit = (node, prefix) => {
+    for (const child of node.namedNodes) {
+      const using = child.type === 'using_directive' ? child.text.match(/^\s*(?:global\s+)?using\s+(static\s+)?(?:global::)?([\w.]+)\s*;/) : null;
+      if (using) facts[using[1] ? 'statics' : 'usings'].push(using[2]);
+      else if (['namespace_declaration', 'file_scoped_namespace_declaration'].includes(child.type) && child.get('name')) {
+        const name = prefix ? `${prefix}.${child.get('name').text}` : child.get('name').text;
+        facts.namespaces.push(name);
+        visit(child, name);
+      } else if (child.type === 'declaration_list') visit(child, prefix);
+    }
+  };
+  visit(root, '');
+  return facts;
+}
+
+/**
  * The field a read of a variable reads or writes, or the call it is the receiver or an argument of.
  * @param {object} node
  * @param {Function} unwrap
@@ -712,21 +741,24 @@ function firstCall(node) {
 
 /**
  * The parameters a function declares, as written, with an extension method's this parameter kept apart as the
- * receiver.
+ * receiver, and a params array, which takes any number of arguments, last.
  * @param {object} fn
  * @returns {{params: import('../core').FlowFacts['params'], receiver: import('../core').FlowFacts['receiver']}}
  */
 function paramsOf(fn) {
   const list = fn.get('parameters') || fn.namedNodes.find((child) => child.type === 'parameter_list');
   if (!list) return { params: [], receiver: null };
-  if (list.type === 'implicit_parameter' || list.type === 'identifier') return { params: [{ name: list.text, type: null, attrs: [], default: null }], receiver: null };
+  if (list.type === 'implicit_parameter' || list.type === 'identifier') return { params: [{ name: list.text, type: null, attrs: [], default: null, optional: false, variadic: false }], receiver: null };
   let receiver = null;
   const params = [];
   for (const param of list.namedNodes.filter((child) => child.type === 'parameter' && child.get('name'))) {
     const type = param.get('type') ? param.get('type').text : null;
+    const value = paramDefault(param);
     if (param.namedNodes.some((child) => child.type === 'modifier' && child.text === 'this')) receiver = { name: param.get('name').text, type };
-    else params.push({ name: param.get('name').text, type, attrs: param.namedNodes.filter((child) => child.type === 'attribute_list').map((child) => child.text), default: paramDefault(param) ? paramDefault(param).text : null });
+    else params.push({ name: param.get('name').text, type, attrs: param.namedNodes.filter((child) => child.type === 'attribute_list').map((child) => child.text), default: value ? value.text : null, optional: Boolean(value), variadic: false });
   }
+  const rest = list.nodes.some((child) => child.type === 'params') ? list.get('name') : null;
+  if (rest) params.push({ name: rest.text, type: list.get('type') ? list.get('type').text : null, attrs: [], default: null, optional: false, variadic: true });
   return { params, receiver };
 }
 
@@ -1002,6 +1034,8 @@ module.exports = adapter({
   typeOf,
   declarations,
   bindings,
+  imports,
+  scope: { kind: 'namespaces', separator: '.' },
   literalShape,
   stringParts,
   vocab: VOCAB,

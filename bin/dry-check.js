@@ -32,8 +32,10 @@ Options:
                       data, and list the places that do it differently from the rest
   --flows             list every data flow inside each function of the whole codebase:
                       where the data enters, what is done to it, where it leaves,
-                      how many records it holds, and the file and line (for checking
-                      how flows are read; calls between functions are not followed yet)
+                      how many records it holds, and the file and line; then each flow
+                      followed across functions and files, with the functions it passes
+                      through and the share of calls that are linked (for checking how
+                      flows are read)
   --threshold <0-1>   how alike two functions must be to count (default 0.8)
   --min-lines <n>     ignore functions shorter than this many code lines (default 6)
   --include-tests     also check test files
@@ -583,28 +585,45 @@ function flowEnd(end) {
 }
 
 /**
- * The --flows listing: per function, each local flow with its place, source and cardinality, operations and sink. ?
- * marks an operation only a name says, and [if param i] one done only under a test of parameter i.
+ * The operations of a flow as the --flows listing shows them: ? after one only a name says, and [if param i] after
+ * one done only under a test of parameter i.
+ * @param {{op: string, confidence: string, conditionalOnParam?: number}[]} ops
+ * @returns {string}
+ */
+function opsText(ops) {
+  return ops.map((item) => `${item.op}${item.confidence === 'certain' ? '' : '?'}${item.conditionalOnParam === undefined ? '' : ` [if param ${item.conditionalOnParam}]`}`).join(' > ') || '(nothing)';
+}
+
+/**
+ * The --flows listing: per function, each local flow with its place, source and cardinality, operations and sink;
+ * then each flow traced across functions and files, with the functions it passes through, and how many of the calls
+ * that carry data are linked.
  * @param {ReturnType<typeof buildFlows>} result
  * @returns {string}
  */
 function formatFlows(result) {
   const shown = result.functions.filter((fn) => fn.flows.length);
   const count = shown.reduce((sum, fn) => sum + fn.flows.length, 0);
-  const out = [`Data flows: ${count} in ${shown.length} functions. Calls between functions are not followed yet: a flow ends at a call to code of this codebase (call) and another starts at its result (callee).`];
+  const { resolution } = result;
+  const out = [`Data flows: ${count} in ${shown.length} functions. A local flow ends at a call to code of this codebase (call) and another starts at its result (callee); traced flows follow them across functions.`];
   out.push('Each flow: file:line  source (records) -> operations -> sink (line). ? marks a guess from a name.');
   for (const fn of shown) {
     out.push('', `${fn.file}:${fn.line}  ${fn.name}${fn.entry ? `  ${fn.entry.verb || 'ANY'} ${fn.entry.path}` : ''}${fn.summary.role ? `  [${fn.summary.role}]` : ''}`);
-    for (const flow of fn.flows) {
-      const ops = flow.ops.map((item) => `${item.op}${item.confidence === 'certain' ? '' : '?'}${item.conditionalOnParam === undefined ? '' : ` [if param ${item.conditionalOnParam}]`}`).join(' > ') || '(nothing)';
-      out.push(`   ${flow.file}:${flow.source.line}  ${flowEnd(flow.source)}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${ops} -> ${flowEnd(flow.sink)} (line ${flow.sink.line})`);
-    }
+    for (const flow of fn.flows) out.push(`   ${flow.file}:${flow.source.line}  ${flowEnd(flow.source)}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} (line ${flow.sink.line})`);
+  }
+  out.push('', `Traced flows: ${resolution.flows}, ${resolution.resolvedFlows} resolved. Calls that carry data: ${resolution.calls}, ${Math.round(resolution.share * 100)}% linked (${resolution.strong} strong, ${resolution.weak} weak, ${resolution.unresolved} unresolved).`);
+  out.push('Each traced flow: source file:line -> operations -> sink file:line, then the functions it passes through. [unresolved] marks one that passes a call whose function cannot be told; [weak] one linked by name only.');
+  for (const flow of result.traced) {
+    const marks = `${flow.resolved ? '' : '[unresolved] '}${flow.weak ? '[weak] ' : ''}`;
+    out.push(`   ${marks}${flowEnd(flow.source)} ${flow.source.file}:${flow.source.line}${flow.cardinality ? ` (${flow.cardinality})` : ''} -> ${opsText(flow.ops)} -> ${flowEnd(flow.sink)} ${flow.sink.file}:${flow.sink.line}`);
+    out.push(`      via ${flow.via.map((hop) => `${hop.function} (${hop.file}:${hop.line})`).join(' > ')}`);
   }
   return out.join('\n');
 }
 
 /**
- * Lists every local data flow of the whole codebase, for checking how flows are read.
+ * Lists every local data flow of the whole codebase and every flow traced across functions, for checking how flows
+ * are read.
  * @param {object} options
  * @param {{root: string, branch: string}} info
  * @returns {Promise<number>} exit code
@@ -614,7 +633,7 @@ async function runFlows(options, info) {
   await prepare(files);
   const intern = new Map();
   const result = buildFlows(files.map((file) => extractUnits(file, fs.readFileSync(path.join(info.root, file), 'utf8'), intern, { consistency: true }).flow));
-  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions }, null, 2) : formatFlows(result)}\n`);
+  process.stdout.write(`${options.json ? JSON.stringify({ functions: result.functions, traced: result.traced, resolution: result.resolution }, null, 2) : formatFlows(result)}\n`);
   return 0;
 }
 

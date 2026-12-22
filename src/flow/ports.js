@@ -31,6 +31,8 @@ const MANY_USES = new Set([
  *   by file and name
  * @property {(fact: import('../core').CallFact, fn: object) => boolean} [resolves] whether a call goes to code in the
  *   codebase; until calls are linked, none do
+ * @property {(fact: import('../core').CallFact, fn: object) => boolean} [byName] whether a call's link to code in the
+ *   codebase was found by the method's name and number of arguments alone, so located evidence outweighs it
  * @property {string[]} [ports] module, type or root names the configuration says are ports
  * @property {(file: string) => string|null} [moduleOf] the module other files import a file's top-level names from,
  *   written as a binding writes it; without it an imported root is known by its module
@@ -1282,7 +1284,8 @@ function bindingId(file, name, member, context, modules, hops = 0) {
 /**
  * A chain worth looking at as a possible port call: its root, the root's type and the evidence it shows, or null for
  * a chain that does not start on plain names, calls a parameter, calls a declared record or goes to code in the
- * codebase. A call with a SQL text is a port call whatever it goes to. A port is known by the root's type, else the
+ * codebase. A call with a SQL text is a port call whatever it goes to, and so is one linked to code in the codebase
+ * only by its name that shows a URL, standard-library I/O or a configured port. A port is known by the root's type, else the
  * standard-library name it matched. Otherwise a root a function binds, as a parameter or variable, is known by that
  * function and the root, so variables of the same name in two functions are two roots; a root reached through this
  * or self by the file and root; a root the file binds at its top level by bindingId, so requests, or requests imported
@@ -1311,7 +1314,8 @@ function candidateOf(chain, fn, binders, context, modules) {
   const bound = binding ? bindingId(fn.file, root.root, root.member, context, modules) : null;
   root.object = Boolean(typed || own || (bound && bound.includes('#') && context.bindings.has(bound.slice(0, bound.lastIndexOf('#')))));
   const found = evidenceOf(chain, fn, root, typed, binders, context, modules);
-  if (context.resolves && context.resolves(chain[0], fn) && !found.kinds.has('sql')) return null;
+  const located = found.kinds.has('sql') || (context.byName && context.byName(chain[0], fn) && (chainClass(found) || { strength: 0 }).strength >= 2);
+  if (context.resolves && context.resolves(chain[0], fn) && !located) return null;
   return { chain, id: typed || found.stdlibName || own || bound || root.root, found };
 }
 

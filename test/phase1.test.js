@@ -206,9 +206,9 @@ module.exports = {
     assert.deepStrictEqual(callUse(events, 'order', 'check').literals, [{ index: 1, kind: 'bool', value: 'true' }]);
     const facts = javascript.flowFacts(fn);
     assert.deepStrictEqual(facts.params, [
-      { name: 'order', type: 'Order', attrs: [], default: null },
-      { name: 'validate', type: 'boolean', attrs: [], default: null },
-      { name: 'limit', type: null, attrs: [], default: '20' },
+      { name: 'order', type: 'Order', attrs: [], default: null, optional: false, variadic: false },
+      { name: 'validate', type: 'boolean', attrs: [], default: null, optional: false, variadic: false },
+      { name: 'limit', type: null, attrs: [], default: '20', optional: true, variadic: false },
     ]);
     assert.deepStrictEqual(facts.guards.map((guard) => [guard.tests, guard.exits, guard.conditionalOnParam]), [[['validate'], null, 1]]);
   },
@@ -235,7 +235,7 @@ module.exports = {
     const routes = await fixture(python, 'py/app/routers/orders.py');
     const create = python.flowFacts(functionsNamed(python, routes, 'create_order')[0]);
     assert.deepStrictEqual(create.attachments, ['@router.post("/orders", status_code=201)']);
-    assert.deepStrictEqual(create.params, [{ name: 'body', type: 'CreateOrderRequest', attrs: [], default: null }]);
+    assert.deepStrictEqual(create.params, [{ name: 'body', type: 'CreateOrderRequest', attrs: [], default: null, optional: false, variadic: false }]);
     assert.deepStrictEqual(create.guards.map((guard) => [guard.tests, guard.exits]), [[['body'], 'throw']]);
     assert.strictEqual(create.returns.length, 1);
     const listOrders = python.flowFacts(functionsNamed(python, routes, 'list_orders')[0]);
@@ -290,7 +290,7 @@ module.exports = {
     const createNode = functionsNamed(csharp, root, 'OrdersController.Create')[0];
     const create = csharp.flowFacts(createNode);
     assert.deepStrictEqual(create.attachments, ['[HttpPost]']);
-    assert.deepStrictEqual(create.params, [{ name: 'request', type: 'CreateOrderRequest', attrs: ['[FromBody]'], default: null }]);
+    assert.deepStrictEqual(create.params, [{ name: 'request', type: 'CreateOrderRequest', attrs: ['[FromBody]'], default: null, optional: false, variadic: false }]);
     assert.deepStrictEqual(create.guards.map((guard) => [guard.tests, guard.exits]), [[['problems'], 'return']]);
     assert.strictEqual(create.scopes.length, 1);
     assert.strictEqual(create.scopes[0].call.name, 'BeginTransactionAsync');

@@ -59,6 +59,12 @@ const VOCAB = {
     ['map_err', 'CONVERT'], ['ok', 'SWALLOW'], ['unwrap_or_default', 'SWALLOW'], ['unwrap_or', 'SWALLOW'], ['unwrap_or_else', 'SWALLOW'],
     ['ok_or', 'NULL_GUARD'], ['ok_or_else', 'NULL_GUARD'],
   ]),
+  builtinMethods: new Set([
+    'clone', 'to_string', 'to_owned', 'into', 'iter', 'iter_mut', 'into_iter', 'len', 'is_empty', 'push', 'push_str', 'pop', 'get', 'get_mut',
+    'insert', 'remove', 'contains', 'contains_key', 'as_str', 'as_ref', 'as_mut', 'as_deref', 'is_some', 'is_none', 'is_ok', 'is_err', 'and_then',
+    'or_else', 'collect', 'extend', 'trim', 'split', 'join', 'chars', 'bytes', 'lock', 'borrow', 'borrow_mut', 'first', 'last', 'keys', 'values',
+    'entry', 'or_insert', 'starts_with', 'ends_with', 'to_lowercase', 'to_uppercase', 'replace', 'eq', 'cmp', 'fmt',
+  ]),
   bareFields: false,
 };
 const TESTS = { type: /(?!)/, null: /\.is_none\s*\(\s*\)|\.is_some\s*\(\s*\)|\bNone\b|\bSome\s*\(/, joins: ['||', '&&'] };
@@ -704,6 +710,43 @@ function moduleOf(file) {
 }
 
 /**
+ * The file of the codebase a module path names, read from a file of the same crate: crate::a::b from the crate's src
+ * folder, as src/a/b.rs or src/a/b/mod.rs, crate alone as src/lib.rs or src/main.rs, self:: and super:: from the
+ * file's own module, and any other path from the file's own module, as a module the file declares with mod; null for
+ * a path no file is, like one into another crate.
+ * @param {string} fromFile repo-relative path of the file the path is written in
+ * @param {string} module
+ * @param {Set<string>} files
+ * @returns {string|null}
+ */
+function resolveModule(fromFile, module, files) {
+  const own = moduleOf(fromFile);
+  const root = fromFile.match(/^(.*?\/)?src\//);
+  if (!own || !root) return null;
+  const segments = module.split('::');
+  const ownParts = own.split('::').slice(1);
+  const supers = segments.filter((segment) => segment === 'super').length;
+  let parts;
+  if (segments[0] === 'crate') parts = segments.slice(1);
+  else if (segments[0] === 'self') parts = [...ownParts, ...segments.slice(1)];
+  else if (segments[0] === 'super') parts = [...ownParts.slice(0, ownParts.length - supers), ...segments.slice(supers)];
+  else parts = [...ownParts, ...segments];
+  if (supers > ownParts.length) return null;
+  const base = `${root[1] || ''}src/`;
+  const ends = parts.length ? [`${parts.join('/')}.rs`, `${parts.join('/')}/mod.rs`] : ['lib.rs', 'main.rs'];
+  return ends.map((end) => base + end).find((file) => files.has(file)) || null;
+}
+
+/**
+ * The modules a file declares at its top level with mod, outside test code.
+ * @param {object} root
+ * @returns {import('../core').ModuleFacts}
+ */
+function imports(root) {
+  return { mods: root.namedNodes.filter((node) => node.type === 'mod_item' && node.get('name') && !isTestItem(node)).map((node) => node.get('name').text) };
+}
+
+/**
  * The names a file binds at its top level: each name a use declaration brings in, with the module path before it and
  * the name used from it, and each function, static, const, struct, enum and module the file declares, with neither,
  * and with the parts of the string a static or const is set to.
@@ -816,7 +859,7 @@ function paramsOf(fn) {
   const params = all.filter((param) => param !== self).map((param) => {
     const pattern = param.type === 'parameter' ? param.get('pattern') : param;
     const bound = targets(pattern);
-    return { name: bound.length ? bound[0].text : (pattern || param).text, type: param.get('type') ? param.get('type').text : null, attrs: [], default: null };
+    return { name: bound.length ? bound[0].text : (pattern || param).text, type: param.get('type') ? param.get('type').text : null, attrs: [], default: null, optional: false, variadic: false };
   });
   return { params, receiver: self ? { name: 'self', type: self.get('type') ? self.get('type').text : self.text } : null };
 }
@@ -1249,6 +1292,9 @@ const rust = adapter({
   declarations,
   bindings,
   moduleOf,
+  imports,
+  resolveModule,
+  scope: { kind: 'modules', separator: '::' },
   literalShape,
   stringParts,
   vocab: VOCAB,

@@ -14,6 +14,7 @@ const SCRIPT_KINDS = {
   '.cjs': ts.ScriptKind.JS,
   '.jsx': ts.ScriptKind.JSX,
 };
+const TYPED_KINDS = new Set([ts.ScriptKind.TS, ts.ScriptKind.TSX]);
 const EQUALITY = new Map([
   [ts.SyntaxKind.EqualsEqualsToken, true],
   [ts.SyntaxKind.EqualsEqualsEqualsToken, true],
@@ -34,9 +35,17 @@ const VOCAB = {
     ['JSON.stringify', 'SERIALIZE'], ['map', 'MAP'], ['flatMap', 'MAP'], ['filter', 'FILTER'], ['sort', 'SORT'], ['toSorted', 'SORT'],
     ['slice', 'PAGINATE'], ['limit', 'PAGINATE'], ['offset', 'PAGINATE'], ['skip', 'PAGINATE'], ['take', 'PAGINATE'], ['reduce', 'AGGREGATE'], ['reduceRight', 'AGGREGATE'], ['Object.assign', 'MERGE'], ['catch', 'HANDLE'],
   ]),
+  builtinMethods: new Set([
+    'push', 'pop', 'shift', 'unshift', 'splice', 'concat', 'join', 'split', 'includes', 'indexOf', 'lastIndexOf', 'find', 'findIndex', 'findLast',
+    'some', 'every', 'forEach', 'reverse', 'keys', 'values', 'entries', 'get', 'set', 'has', 'delete', 'add', 'clear', 'then', 'finally', 'toString',
+    'valueOf', 'trim', 'toLowerCase', 'toUpperCase', 'replace', 'replaceAll', 'startsWith', 'endsWith', 'charAt', 'substring', 'padStart', 'padEnd',
+    'test', 'exec', 'match', 'flat', 'fill', 'at', 'apply', 'call', 'bind', 'toFixed', 'toISOString', 'getTime', 'text', 'append',
+  ]),
   bareFields: false,
 };
 const TESTS = { type: /\btypeof\b|\binstanceof\b|\bArray\.isArray\s*\(/, null: /[!=]==?\s*(null|undefined)\b|\b(null|undefined)\s*[!=]==?/, joins: ['||', '&&'] };
+const MODULE_SUFFIXES = ['', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '/index.js', '/index.jsx', '/index.ts', '/index.tsx'];
+const ALIASES = [['@/', 'src/'], ['~/', 'src/']];
 
 /**
  * @param {ts.Node} node
@@ -404,6 +413,21 @@ function requiredModule(node) {
 }
 
 /**
+ * The name a call a value is set from starts with, awaited or not, like superagentPromise for
+ * superagentPromise(agent) or express for express.Router(); null for any other value.
+ * @param {ts.Node|undefined} node
+ * @returns {string|null}
+ */
+function callRoot(node) {
+  let expr = node && unwrap(node);
+  if (expr && ts.isAwaitExpression(expr)) expr = unwrap(expr.expression);
+  if (!expr || !ts.isCallExpression(expr)) return null;
+  let callee = unwrap(expr.expression);
+  while (callee && (ts.isPropertyAccessExpression(callee) || ts.isCallExpression(callee))) callee = unwrap(callee.expression);
+  return callee && ts.isIdentifier(callee) ? callee.text : null;
+}
+
+/**
  * A module as a binding names it: a package as written, a Node built-in without its node: prefix, so 'node:fs' is
  * fs, or a relative path read from the file's folder, without its extension or a trailing /index, so '../db' in
  * server/repos/orders.js is server/db.
@@ -443,8 +467,8 @@ function defaultExport(statement) {
 /**
  * The names a file binds at its top level: each import or require, with the module it comes from and the name
  * imported from it, and each module-level variable, function, class and enum, with neither, and with the parts of
- * the string a variable is set to. A default or namespace import binds the module itself. The name the file exports
- * as its default is marked.
+ * the string a variable is set to, or else the type it evidently has, or else the name the call it is set from starts
+ * with. A default or namespace import binds the module itself. The name the file exports as its default is marked.
  * @param {ts.SourceFile} root
  * @param {string} file repo-relative path
  * @returns {import('../core').Binding[]}
@@ -470,11 +494,244 @@ function bindings(root, file) {
         else if (required && !required.member && ts.isObjectBindingPattern(declaration.name)) {
           declaration.name.elements.forEach((item) => (ts.isIdentifier(item.name) ? add(item.name.text, required.spec, item.propertyName ? propertyName(item.propertyName) : item.name.text) : bindingNames(item.name).forEach((each) => add(each, null, null))));
         } else if (parts) found.push({ name: declaration.name.text, module: null, member: null, parts });
+        else if (ts.isIdentifier(declaration.name) && typeOf(declaration)) found.push({ name: declaration.name.text, module: null, member: null, type: typeOf(declaration) });
+        else if (ts.isIdentifier(declaration.name) && callRoot(declaration.initializer)) found.push({ name: declaration.name.text, module: null, member: null, from: callRoot(declaration.initializer) });
         else bindingNames(declaration.name).forEach((each) => add(each, null, null));
       }
     } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) && statement.name) add(statement.name.text, null, null);
   }
   return found.map((binding) => (defaults.has(binding.name) ? { ...binding, default: true } : binding));
+}
+
+/**
+ * The file a module specifier points at, or null for a package. A specifier that starts with an alias, like @/lib/db,
+ * is read from src/ at the repo root, or, when no file is there, from the one src/ folder deeper down that holds it.
+ * @param {string} fromFile repo-relative path of the importing file
+ * @param {string} spec
+ * @param {Set<string>} files
+ * @returns {string|null}
+ */
+function resolveModule(fromFile, spec, files) {
+  const alias = ALIASES.find(([prefix]) => spec.startsWith(prefix));
+  let base;
+  if (spec.startsWith('.')) base = path.posix.join(path.posix.dirname(fromFile), spec);
+  else if (alias) base = alias[1] + spec.slice(alias[0].length);
+  else return null;
+  const found = MODULE_SUFFIXES.map((suffix) => base + suffix).find((candidate) => files.has(candidate));
+  if (found || !alias) return found || null;
+  const nested = [...files].filter((file) => MODULE_SUFFIXES.some((suffix) => file.endsWith(`/${base}${suffix}`)));
+  return nested.length === 1 ? nested[0] : null;
+}
+
+/**
+ * The function a declaration holds, looking through wrappers like memo(...) and forwardRef(...).
+ * @param {ts.Node|undefined} node
+ * @returns {ts.Node|null}
+ */
+function functionOf(node) {
+  if (!node) return null;
+  if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)) return node;
+  if (ts.isCallExpression(node)) return node.arguments.map(functionOf).find(Boolean) || null;
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) return functionOf(node.expression);
+  return null;
+}
+
+/**
+ * The functions an object literal holds as members, like list in { list() {...} } or { list: (page) => ... }, by
+ * where each starts, and the members that name a value of the file, like list in { list }.
+ * @param {string} owner the name the object is known by
+ * @param {ts.Node|undefined} node
+ * @returns {{owner: string, name: string, start?: number, local?: string}[]}
+ */
+function objectMembers(owner, node) {
+  const object = node && unwrap(node);
+  if (!object || !ts.isObjectLiteralExpression(object)) return [];
+  return object.properties.flatMap((property) => {
+    if (ts.isShorthandPropertyAssignment(property)) return [{ owner, name: property.name.text, local: property.name.text }];
+    const held = ts.isMethodDeclaration(property) ? property : ts.isPropertyAssignment(property) ? functionOf(property.initializer) : null;
+    if (held && property.name) return [{ owner, name: propertyName(property.name), start: held.getStart() }];
+    const value = ts.isPropertyAssignment(property) ? unwrap(property.initializer) : null;
+    return value && ts.isIdentifier(value) && property.name ? [{ owner, name: propertyName(property.name), local: value.text }] : [];
+  });
+}
+
+/**
+ * What a CommonJS export statement adds: module.exports = name, module.exports = { a, b: c, d() {} },
+ * module.exports = function () {}, module.exports = new OrderRepo(), and exports.a = ... or module.exports.a = ....
+ * A function it exports, or a value whose type is written, like the object `new OrderRepo()` builds, is a declaration
+ * named by what it is assigned to, like module.exports.d or exports.a, with where the function starts or the type.
+ * @param {ts.Statement} statement
+ * @param {import('../core').ModuleFacts} facts filled in place
+ */
+function commonExports(statement, facts) {
+  if (!ts.isExpressionStatement(statement) || !isAssignment(statement.expression) || statement.expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return;
+  const { left, right } = statement.expression;
+  const target = left.getText().replace(/\s+/g, '');
+  const value = unwrap(right);
+  const held = functionOf(value);
+  const type = held ? null : typeOf(value);
+  const decl = held ? { name: target, start: held.getStart() } : { name: target, type };
+  if (target === 'module.exports') {
+    if (ts.isIdentifier(value)) facts.exports.push({ name: 'default', local: value.text, commonjs: true });
+    else if (held || type) {
+      facts.decls.push(decl);
+      facts.exports.push({ name: 'default', local: target, commonjs: true });
+    }
+    for (const member of objectMembers(target, value)) {
+      if (member.local) facts.exports.push({ name: member.name, local: member.local, commonjs: true });
+      else {
+        facts.decls.push({ name: `${target}.${member.name}`, start: member.start });
+        facts.exports.push({ name: member.name, local: `${target}.${member.name}`, commonjs: true });
+      }
+    }
+    return;
+  }
+  const named = target.match(/^(?:module\.)?exports\.([A-Za-z_$][\w$]*)$/);
+  if (!named) return;
+  if (ts.isIdentifier(value)) facts.exports.push({ name: named[1], local: value.text, commonjs: true });
+  else if (held || type) {
+    facts.decls.push(decl);
+    facts.exports.push({ name: named[1], local: target, commonjs: true });
+  }
+}
+
+/**
+ * The module facts of a file: what it imports, ES and CommonJS alike, what it exports and re-exports, its top-level
+ * declarations with where the function each one holds starts, the type of a value exported as written, like the class
+ * in `export default new OrderRepo()`, and the functions of its top-level objects. Modules are
+ * the specifiers as written; imports and exports CommonJS gives are marked.
+ * @param {ts.SourceFile} root
+ * @returns {import('../core').ModuleFacts}
+ */
+function imports(root) {
+  const facts = { imports: [], exports: [], stars: [], decls: [], members: [] };
+  const exported = (node) => (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) !== 0;
+  const isDefault = (node) => (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Default) !== 0;
+  for (const statement of root.statements) {
+    if (ts.isImportDeclaration(statement) && statement.importClause && ts.isStringLiteralLike(statement.moduleSpecifier)) {
+      const module = statement.moduleSpecifier.text;
+      const { name, namedBindings } = statement.importClause;
+      if (name) facts.imports.push({ name: name.text, module, member: 'default' });
+      if (namedBindings && ts.isNamespaceImport(namedBindings)) facts.imports.push({ name: namedBindings.name.text, module, member: '*' });
+      if (namedBindings && ts.isNamedImports(namedBindings)) namedBindings.elements.forEach((item) => facts.imports.push({ name: item.name.text, module, member: (item.propertyName || item.name).text }));
+    } else if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference) && ts.isStringLiteralLike(statement.moduleReference.expression)) {
+      facts.imports.push({ name: statement.name.text, module: statement.moduleReference.expression.text, member: '*', commonjs: true });
+    } else if (ts.isExportDeclaration(statement)) {
+      const module = statement.moduleSpecifier && ts.isStringLiteralLike(statement.moduleSpecifier) ? statement.moduleSpecifier.text : null;
+      const clause = statement.exportClause;
+      if (!clause && module) facts.stars.push(module);
+      else if (clause && ts.isNamespaceExport(clause)) facts.exports.push({ name: clause.name.text, module, member: '*' });
+      else if (clause) {
+        for (const element of clause.elements) {
+          const local = (element.propertyName || element.name).text;
+          facts.exports.push(module ? { name: element.name.text, module, member: local } : { name: element.name.text, local });
+        }
+      }
+    } else if (ts.isExportAssignment(statement)) {
+      if (ts.isIdentifier(statement.expression)) facts.exports.push({ name: 'default', local: statement.expression.text });
+      else {
+        const held = functionOf(statement.expression);
+        const type = held ? null : typeOf(statement.expression);
+        facts.decls.push({ name: 'default', ...(held ? { start: held.getStart() } : {}), ...(type ? { type } : {}) });
+        facts.members.push(...objectMembers('default', statement.expression));
+        facts.exports.push({ name: 'default', local: 'default' });
+      }
+    } else if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+      const name = statement.name ? statement.name.text : 'default';
+      facts.decls.push({ name, ...(ts.isFunctionDeclaration(statement) && statement.body ? { start: statement.getStart() } : {}) });
+      if (exported(statement)) facts.exports.push({ name: isDefault(statement) ? 'default' : name, local: name });
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const required = requiredModule(declaration.initializer);
+        if (required && ts.isObjectBindingPattern(declaration.name) && !required.member) {
+          declaration.name.elements.filter((item) => ts.isIdentifier(item.name)).forEach((item) => facts.imports.push({ name: item.name.text, module: required.spec, member: item.propertyName ? propertyName(item.propertyName) : item.name.text, commonjs: true }));
+        }
+        if (!ts.isIdentifier(declaration.name)) continue;
+        const name = declaration.name.text;
+        if (exported(statement)) facts.exports.push({ name, local: name });
+        if (required) {
+          facts.imports.push({ name, module: required.spec, member: required.member || '*', commonjs: true });
+          continue;
+        }
+        const held = functionOf(declaration.initializer);
+        facts.decls.push({ name, ...(held ? { start: held.getStart() } : {}) });
+        facts.members.push(...objectMembers(name, declaration.initializer));
+      }
+    } else commonExports(statement, facts);
+  }
+  return facts;
+}
+
+/**
+ * A file's module facts with each module read as the file it points at: its declarations, its imports by name, its
+ * exports by name and the files it re-exports whole. A module that is a package, or that no file is, is left out.
+ * @param {string} file repo-relative path
+ * @param {import('../core').ModuleFacts} facts
+ * @param {Set<string>} files
+ * @param {boolean} [commonjs] whether to read CommonJS imports and exports too
+ * @returns {{file: string, decls: Map<string, {name: string, start?: number, type?: string}>, imports: Map<string,
+ *   {from: string, name: string}>, exports: Map<string, object>, stars: string[]}}
+ */
+function moduleTable(file, facts, files, commonjs = true) {
+  const kept = (item) => commonjs || !item.commonjs;
+  const from = (spec) => resolveModule(file, spec, files);
+  const table = { file, decls: new Map(facts.decls.map((decl) => [decl.name, decl])), imports: new Map(), exports: new Map(), stars: [] };
+  for (const item of facts.imports.filter(kept)) {
+    const source = from(item.module);
+    if (source) table.imports.set(item.name, { from: source, name: item.member });
+  }
+  for (const item of facts.exports.filter(kept)) {
+    const source = item.module ? from(item.module) : null;
+    if (!item.module) table.exports.set(item.name, { local: item.local });
+    else if (source) table.exports.set(item.name, item.member === '*' ? { namespace: source } : { from: source, name: item.member });
+  }
+  for (const spec of facts.stars) {
+    const source = from(spec);
+    if (source) table.stars.push(source);
+  }
+  return table;
+}
+
+/**
+ * Follows imports and re-exports to the declaration a name in a file stands for.
+ * @param {Map<string, object>} modules module tables by file
+ * @param {string} file
+ * @param {string} name
+ * @param {Set<string>} [seen]
+ * @returns {{file: string, name: string}|{namespace: string}|null}
+ */
+function resolveExport(modules, file, name, seen = new Set()) {
+  const module = modules.get(file);
+  const key = `${file}#${name}`;
+  if (!module || seen.has(key)) return null;
+  seen.add(key);
+  const entry = module.exports.get(name);
+  if (entry && entry.namespace) return { namespace: entry.namespace };
+  if (entry && entry.from) return resolveExport(modules, entry.from, entry.name, seen);
+  if (entry) return resolveLocal(modules, file, entry.local, seen);
+  for (const star of module.stars) {
+    const found = resolveExport(modules, star, name, seen);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * The declaration a name used at the top level of a file stands for.
+ * @param {Map<string, object>} modules module tables by file
+ * @param {string} file
+ * @param {string} name
+ * @param {Set<string>} [seen]
+ * @returns {{file: string, name: string}|{namespace: string}|null}
+ */
+function resolveLocal(modules, file, name, seen = new Set()) {
+  const module = modules.get(file);
+  if (!module) return null;
+  if (module.decls.has(name)) return { file, name };
+  const imported = module.imports.get(name);
+  if (!imported) return null;
+  if (imported.name === '*') return { namespace: imported.from };
+  return resolveExport(modules, imported.from, imported.name, seen);
 }
 
 /**
@@ -746,6 +1003,21 @@ function isAssigned(node) {
 }
 
 /**
+ * The component and prop a value put into markup is handed to: the tag of the element whose attribute it is, when the
+ * tag names a component rather than an element, like OrderList for <OrderList orders={orders} />, and the attribute's
+ * name, or null for a spread of all props. Nothing for a value that is a child or an attribute of a plain element.
+ * @param {ts.JsxExpression|ts.JsxSpreadAttribute} node
+ * @returns {{tag?: string, prop?: string|null}}
+ */
+function componentProp(node) {
+  const attribute = ts.isJsxSpreadAttribute(node) ? node : node.parent;
+  const element = attribute && (ts.isJsxAttribute(attribute) || ts.isJsxSpreadAttribute(attribute)) && attribute.parent ? attribute.parent.parent : null;
+  const tag = element && (ts.isJsxOpeningElement(element) || ts.isJsxSelfClosingElement(element)) ? element.tagName.getText() : null;
+  if (!tag || !/^[A-Z]|\./.test(tag)) return {};
+  return { tag, prop: ts.isJsxAttribute(attribute) ? attribute.name.getText() : null };
+}
+
+/**
  * The site a node is, if the syntax alone shows what is done to a value there.
  * @param {ts.Node} node
  * @returns {import('../core').FlowSite|null}
@@ -754,7 +1026,7 @@ function siteOf(node) {
   if (ts.isObjectLiteralExpression(node)) return { kind: 'object', start: node.pos, end: node.end };
   if (ts.isSpreadAssignment(node) || (ts.isSpreadElement(node) && ts.isArrayLiteralExpression(node.parent))) return { kind: 'spread', start: node.expression.pos, end: node.expression.end };
   if (ts.isNonNullExpression(node)) return { kind: 'crash', start: node.expression.pos, end: node.expression.end };
-  if ((ts.isJsxExpression(node) && node.expression) || ts.isJsxSpreadAttribute(node)) return { kind: 'ui', start: node.pos, end: node.end };
+  if ((ts.isJsxExpression(node) && node.expression) || ts.isJsxSpreadAttribute(node)) return { kind: 'ui', start: node.pos, end: node.end, ...componentProp(node) };
   if (ts.isThrowStatement(node) && node.expression) return { kind: 'throw', start: node.expression.pos, end: node.expression.end };
   if (isAssignment(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
     const left = unwrap(node.left);
@@ -783,11 +1055,14 @@ function isReturned(node) {
  * @returns {import('../core').FlowFacts}
  */
 function flowFacts(fn) {
+  const typed = TYPED_KINDS.has(SCRIPT_KINDS[path.extname(fn.getSourceFile().fileName)]);
   const all = fn.parameters.map((param) => ({
     name: ts.isIdentifier(param.name) ? param.name.text : param.name.getText(),
     type: param.type ? param.type.getText() : null,
     attrs: decoratorsOf(param),
     default: param.initializer ? param.initializer.getText() : null,
+    optional: !typed || Boolean(param.initializer || param.questionToken),
+    variadic: Boolean(param.dotDotDotToken),
   }));
   const self = all.length && all[0].name === 'this' ? all[0] : null;
   const params = self ? all.slice(1) : all;
@@ -1026,6 +1301,13 @@ module.exports = {
   declarations,
   bindings,
   moduleOf,
+  imports,
+  resolveModule,
+  scope: { kind: 'exports', separator: '.', globals: true },
+  moduleTable,
+  resolveExport,
+  resolveLocal,
+  functionOf,
   literalShape,
   stringParts,
   vocab: VOCAB,

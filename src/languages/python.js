@@ -23,6 +23,7 @@ const NOISE = new Set(['comment', 'decorator', 'type', 'import_statement', 'impo
 const NOISE_FIELDS = new Set(['return_type', 'type', 'type_parameters']);
 const FUNCTIONS = new Set(['function_definition', 'lambda']);
 const LOOPS = new Set(['for_statement', 'while_statement']);
+const SPLAT_PARAMS = new Set(['list_splat_pattern', 'dictionary_splat_pattern']);
 const COMPREHENSIONS = new Set(['list_comprehension', 'dictionary_comprehension', 'set_comprehension', 'generator_expression']);
 const LITERALS = { string: new Set(['string']), bool: new Set(['true', 'false']), null: new Set(['none']), number: new Set(['integer', 'float']) };
 const EXITS = { raise_statement: 'throw', return_statement: 'return', break_statement: 'break', continue_statement: 'continue' };
@@ -47,6 +48,11 @@ const VOCAB = {
     ['map', 'MAP'], ['filter', 'FILTER'], ['sorted', 'SORT'], ['sort', 'SORT'], ['limit', 'PAGINATE'], ['offset', 'PAGINATE'], ['skip', 'PAGINATE'],
     ['take', 'PAGINATE'],
     ['sum', 'AGGREGATE'], ['len', 'AGGREGATE'], ['min', 'AGGREGATE'], ['max', 'AGGREGATE'],
+  ]),
+  builtinMethods: new Set([
+    'get', 'items', 'keys', 'values', 'append', 'extend', 'insert', 'pop', 'remove', 'update', 'setdefault', 'copy', 'clear', 'strip', 'lstrip',
+    'rstrip', 'split', 'rsplit', 'splitlines', 'join', 'format', 'lower', 'upper', 'replace', 'startswith', 'endswith', 'encode', 'decode',
+    'count', 'index', 'find', 'reverse', 'add', 'discard', 'union', 'intersection', 'title', 'isdigit',
   ]),
   bareFields: false,
 };
@@ -593,9 +599,43 @@ function moduleOf(file) {
 }
 
 /**
+ * The file of the codebase a dotted module names: a.b.c as a/b/c.py or a/b/c/__init__.py from the repo root, or else
+ * the one such file deeper down, under a folder like src or a package root. A relative import is already read from
+ * its file by the binding.
+ * @param {string} fromFile repo-relative path of the importing file
+ * @param {string} module
+ * @param {Set<string>} files
+ * @returns {string|null}
+ */
+function resolveModule(fromFile, module, files) {
+  const base = module.split('.').join('/');
+  const ends = [`${base}.py`, `${base}/__init__.py`];
+  const exact = ends.find((end) => files.has(end));
+  if (exact) return exact;
+  const nested = [...files].filter((file) => ends.some((end) => file.endsWith(`/${end}`)));
+  return nested.length === 1 ? nested[0] : null;
+}
+
+/**
+ * The name a call a value is set from starts with, awaited or not, like psycopg for psycopg.connect(); null for any
+ * other value.
+ * @param {object|null} node
+ * @param {Function} unwrap
+ * @returns {string|null}
+ */
+function callRoot(node, unwrap) {
+  let expr = node && unwrap(node);
+  if (expr && expr.type === 'await') expr = unwrap(expr.namedNodes[0]);
+  if (!expr || expr.type !== 'call') return null;
+  let callee = unwrap(expr.get('function'));
+  while (callee && (callee.type === 'attribute' || callee.type === 'call')) callee = unwrap(callee.type === 'attribute' ? callee.get('object') : callee.get('function'));
+  return callee && callee.type === 'identifier' ? callee.text : null;
+}
+
+/**
  * The names a file binds at its top level: each import, with the module it comes from and the name imported from it,
  * and each module-level variable, function and class, with neither, and with the parts of the string a variable is
- * set to.
+ * set to, or else the type it evidently has, or else the name the call it is set from starts with.
  * @param {object} root
  * @param {string} file repo-relative path
  * @param {Function} unwrap
@@ -621,7 +661,11 @@ function bindings(root, file, unwrap) {
     }
     if (node.type === 'lambda' || COMPREHENSIONS.has(node.type)) return;
     const parts = node.type === 'assignment' && node.get('left').type === 'identifier' ? stringParts(node, unwrap) : null;
+    const type = !parts && node.type === 'assignment' && node.get('left').type === 'identifier' ? typeOf(node, unwrap) : null;
+    const from = !parts && !type && node.type === 'assignment' && node.get('left').type === 'identifier' ? callRoot(node.get('right'), unwrap) : null;
     if (parts) found.push({ name: node.get('left').text, module: null, member: null, parts });
+    else if (type) found.push({ name: node.get('left').text, module: null, member: null, type });
+    else if (from) found.push({ name: node.get('left').text, module: null, member: null, from });
     else if (node.type === 'assignment') targets(node.get('left')).forEach((id) => add(id.text, null, null));
     node.namedNodes.forEach(visit);
   };
@@ -751,16 +795,19 @@ function flowFacts(fn, unwrap) {
     isRead,
     callable,
     params: () => {
-      const params = (parameters ? argumentsOf(parameters) : []).map((param) => ({ param, name: paramName(param) })).filter((item) => item.name).map(({ param, name }) => ({
+      const splatOf = (param) => [param, param.namedNodes[0]].find((node) => node && SPLAT_PARAMS.has(node.type)) || null;
+      const params = (parameters ? argumentsOf(parameters) : []).map((param) => ({ param, splat: splatOf(param), name: paramName(param) || (splatOf(param) && paramName(splatOf(param))) })).filter((item) => item.name).map(({ param, splat, name }) => ({
         name: name.text,
         type: param.get('type') ? param.get('type').text : null,
         attrs: [],
         default: param.get('value') ? param.get('value').text : null,
+        optional: Boolean(param.get('value')),
+        variadic: Boolean(splat),
       }));
       const container = decorators.length ? fn.parent.parent : fn.parent;
       const method = fn.type === 'function_definition' && container && container.type === 'block' && container.parent && container.parent.type === 'class_definition';
       const bound = method && !decorators.some((text) => /^@staticmethod\b/.test(text)) && parameters && argumentsOf(parameters)[0];
-      if (!bound || !['identifier', 'typed_parameter'].includes(bound.type)) return { params, receiver: null };
+      if (!bound || !['identifier', 'typed_parameter'].includes(bound.type) || splatOf(bound)) return { params, receiver: null };
       const [receiver, ...rest] = params;
       return { params: rest, receiver: { name: receiver.name, type: receiver.type } };
     },
@@ -913,6 +960,8 @@ module.exports = adapter({
   declarations,
   bindings,
   moduleOf,
+  resolveModule,
+  scope: { kind: 'modules', separator: '.' },
   literalShape,
   stringParts,
   vocab: VOCAB,

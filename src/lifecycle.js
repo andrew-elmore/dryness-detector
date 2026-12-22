@@ -1,33 +1,14 @@
-const path = require('path');
 const ts = require('typescript');
 const javascript = require('./languages/javascript');
 
+const { functionOf, resolveExport, resolveLocal } = javascript;
 const HTTP_VERBS = { get: 'GET', post: 'POST', put: 'PUT', patch: 'PATCH', delete: 'DELETE', del: 'DELETE', head: 'HEAD' };
 const REQUESTERS = /^(fetch|axios|ajax)$|request$/i;
 const READ_NAMES = /^(get|list|load|fetch|search|find|query|read|count|check|lookup|retrieve|export|download)(?![a-z])/;
 const STATUS_KEY = /(loading|loaded|fetching|fetched|pending|status|error|saving|saved|creating|updating|deleting|removing|mutating|submitting)/i;
-const MODULE_SUFFIXES = ['', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '/index.js', '/index.jsx', '/index.ts', '/index.tsx'];
-const ALIASES = [['@/', 'src/'], ['~/', 'src/']];
 const MAX_DEPTH = 8;
 const STATE_FACTORY = /^(make|create|empty|blank|initial|default)\w*(state|entry|slot|item)$/i;
 const RECORD_NAMES = /(^get$|^get(ById|Detail|ForEdit|ForView|One)$|ById$|Detail$|ForEdit$)/i;
-
-/**
- * The file a module specifier points at, or null for a package.
- * @param {string} fromFile
- * @param {string} spec
- * @param {Set<string>} files
- * @returns {string|null}
- */
-function resolveModule(fromFile, spec, files) {
-  const alias = ALIASES.find(([prefix]) => spec.startsWith(prefix));
-  let base;
-  if (spec.startsWith('.')) base = path.posix.join(path.posix.dirname(fromFile), spec);
-  else if (alias) base = alias[1] + spec.slice(alias[0].length);
-  else return null;
-  const found = MODULE_SUFFIXES.map((suffix) => base + suffix).find((candidate) => files.has(candidate));
-  return found || null;
-}
 
 /**
  * The text of a URL argument, with each part that isn't literal written as {index of the function parameter it is}
@@ -98,20 +79,7 @@ function parametersOf(fn) {
 }
 
 /**
- * The function a declaration holds, looking through wrappers like memo(...) and forwardRef(...).
- * @param {ts.Node} node
- * @returns {ts.Node|null}
- */
-function functionOf(node) {
-  if (!node) return null;
-  if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)) return node;
-  if (ts.isCallExpression(node)) return node.arguments.map(functionOf).find(Boolean) || null;
-  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) return functionOf(node.expression);
-  return null;
-}
-
-/**
- * Reads one file's top-level declarations, imports and exports.
+ * Reads one file's top-level declarations, with the node of each, and its ES imports and exports.
  * @param {string} file
  * @param {string} text
  * @param {Set<string>} files
@@ -119,89 +87,18 @@ function functionOf(node) {
  */
 function readModule(file, text, files) {
   const sf = javascript.parse(file, text);
-  const module = { file, sf, decls: new Map(), imports: new Map(), exports: new Map(), stars: [] };
-  const exported = (node) => (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) !== 0;
-  const isDefault = (node) => (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Default) !== 0;
+  const module = { ...javascript.moduleTable(file, javascript.imports(sf), files, false), sf, decls: new Map() };
   for (const statement of sf.statements) {
-    if (ts.isImportDeclaration(statement) && statement.importClause) {
-      const from = resolveModule(file, statement.moduleSpecifier.text, files);
-      if (!from) continue;
-      const clause = statement.importClause;
-      if (clause.name) module.imports.set(clause.name.text, { from, name: 'default' });
-      const bindings = clause.namedBindings;
-      if (bindings && ts.isNamespaceImport(bindings)) module.imports.set(bindings.name.text, { from, name: '*' });
-      if (bindings && ts.isNamedImports(bindings)) for (const element of bindings.elements) module.imports.set(element.name.text, { from, name: (element.propertyName || element.name).text });
-    } else if (ts.isExportDeclaration(statement)) {
-      const from = statement.moduleSpecifier ? resolveModule(file, statement.moduleSpecifier.text, files) : null;
-      if (statement.moduleSpecifier && !from) continue;
-      const clause = statement.exportClause;
-      if (!clause) module.stars.push(from);
-      else if (ts.isNamespaceExport(clause)) module.exports.set(clause.name.text, { namespace: from });
-      else for (const element of clause.elements) {
-        const local = (element.propertyName || element.name).text;
-        module.exports.set(element.name.text, from ? { from, name: local } : { local });
-      }
-    } else if (ts.isExportAssignment(statement)) {
-      if (ts.isIdentifier(statement.expression)) module.exports.set('default', { local: statement.expression.text });
-      else {
-        module.decls.set('default', { node: statement.expression, fn: functionOf(statement.expression) });
-        module.exports.set('default', { local: 'default' });
-      }
-    } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement))) {
-      const name = statement.name ? statement.name.text : 'default';
-      module.decls.set(name, { node: statement, fn: ts.isFunctionDeclaration(statement) ? statement : null });
-      if (exported(statement)) module.exports.set(isDefault(statement) ? 'default' : name, { local: name });
+    if (ts.isExportAssignment(statement) && !ts.isIdentifier(statement.expression)) module.decls.set('default', { node: statement.expression, fn: functionOf(statement.expression) });
+    else if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+      module.decls.set(statement.name ? statement.name.text : 'default', { node: statement, fn: ts.isFunctionDeclaration(statement) ? statement : null });
     } else if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations) {
-        if (!ts.isIdentifier(declaration.name)) continue;
-        const name = declaration.name.text;
-        module.decls.set(name, { node: declaration, fn: functionOf(declaration.initializer) });
-        if (exported(statement)) module.exports.set(name, { local: name });
+        if (ts.isIdentifier(declaration.name)) module.decls.set(declaration.name.text, { node: declaration, fn: functionOf(declaration.initializer) });
       }
     }
   }
   return module;
-}
-
-/**
- * Follows imports and re-exports to the declaration a name in a file stands for.
- * @param {Map<string, object>} modules
- * @param {string} file
- * @param {string} name
- * @param {Set<string>} [seen]
- * @returns {{file: string, name: string}|{namespace: string}|null}
- */
-function resolveExport(modules, file, name, seen = new Set()) {
-  const module = modules.get(file);
-  const key = `${file}#${name}`;
-  if (!module || seen.has(key)) return null;
-  seen.add(key);
-  const entry = module.exports.get(name);
-  if (entry && entry.namespace) return { namespace: entry.namespace };
-  if (entry && entry.from) return resolveExport(modules, entry.from, entry.name, seen);
-  if (entry) return resolveLocal(modules, file, entry.local, seen);
-  for (const star of module.stars) {
-    const found = resolveExport(modules, star, name, seen);
-    if (found) return found;
-  }
-  return null;
-}
-
-/**
- * The declaration a name used at the top level of a file stands for.
- * @param {Map<string, object>} modules
- * @param {string} file
- * @param {string} name
- * @param {Set<string>} [seen]
- * @returns {{file: string, name: string}|{namespace: string}|null}
- */
-function resolveLocal(modules, file, name, seen = new Set()) {
-  const module = modules.get(file);
-  if (module.decls.has(name)) return { file, name };
-  const imported = module.imports.get(name);
-  if (!imported) return null;
-  if (imported.name === '*') return { namespace: imported.from };
-  return resolveExport(modules, imported.from, imported.name, seen);
 }
 
 /**

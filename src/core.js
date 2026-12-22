@@ -44,6 +44,21 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   with the module they come from
  * @property {(file: string) => string|null} moduleOf the module other files import a file's top-level names from,
  *   written as a binding writes it, or null when a language binds no names by module
+ * @property {(root: object, file: string) => ModuleFacts|null} imports what a file's top level says about the names
+ *   other files reach it by, past its bindings, or null when a language says nothing more
+ * @property {(fromFile: string, module: string, files: Set<string>) => string|null} resolveModule the file of the
+ *   codebase a module names, as an import or a path written in a file names it, or null for a package or a module no
+ *   file is
+ * @property {{kind: 'exports'|'modules'|'namespaces', separator: string, globals?: boolean}} scope how a name written in
+ *   a file reaches code of another file: through what each file exports, through module paths, or through the
+ *   namespaces types are declared in; the separator a qualified name of a function is written with; and whether a
+ *   file can call a function another file declares at its top level without importing it, as a plain script can
+ * @property {(file: string, facts: ModuleFacts, files: Set<string>) => object} [moduleTable] with scope 'exports', a
+ *   file's module facts with each module read as a file, for resolveLocal and resolveExport
+ * @property {(tables: Map<string, object>, file: string, name: string) => object|null} [resolveLocal] with scope
+ *   'exports', the declaration a name used at the top level of a file stands for, or the module it names
+ * @property {(tables: Map<string, object>, file: string, name: string) => object|null} [resolveExport] with scope
+ *   'exports', the declaration a name a file exports stands for, or the module it names
  * @property {(node: object) => LiteralShape|null} literalShape the fields a literal object, dictionary, initializer or
  *   struct expression sets, given the value or the node that declares it
  * @property {(node: object) => StringPart[]|null} stringParts the parts of a string, template or interpolated string,
@@ -171,6 +186,35 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   `module.exports = pool` or `export default pool`
  * @property {StringPart[]} [parts] for a name the file defines with a string value, like FIND_ORDER in
  *   `const FIND_ORDER = 'SELECT ...'`, the parts of that string
+ * @property {string} [type] for a variable the file defines with no string value, in JavaScript, TypeScript and
+ *   Python, the type it evidently has, like OrderService for `const service = new OrderService(repo)`
+ * @property {string} [from] for a variable the file defines with no string value and no evident type, in
+ *   JavaScript, TypeScript and Python, the name the call it is set from starts with, like superagentPromise for
+ *   `const superagent = superagentPromise(agent)` or psycopg for `conn = psycopg.connect()`
+ */
+
+/**
+ * What a file's top level says about the names other files reach it by, past its bindings. Each language fills in the
+ * parts it has:
+ * - JavaScript and TypeScript: imports, ES and CommonJS alike, with the module as written and the name imported
+ *   ('default' for a default import, '*' for the module itself); exports, each the local name it exports or the module
+ *   and name it re-exports ('*' for a module re-exported as a namespace); stars, the modules re-exported whole;
+ *   decls, the top-level declarations, with where the function each one holds starts, or the type of an exported value
+ *   whose type is written, like OrderRepo for `module.exports = new OrderRepo()`; members, the functions a
+ *   top-level object holds, by where each starts, or the local name it holds. CommonJS imports and exports are marked.
+ * - C#: namespaces, the namespaces the file declares, nested ones written in full; usings, the namespaces a plain
+ *   using directive brings in; statics, the types a using static directive brings in.
+ * - Rust: mods, the modules the file declares at its top level with mod.
+ * @typedef {object} ModuleFacts
+ * @property {{name: string, module: string, member: string, commonjs?: boolean}[]} [imports]
+ * @property {{name: string, local?: string, module?: string, member?: string, commonjs?: boolean}[]} [exports]
+ * @property {string[]} [stars]
+ * @property {{name: string, start?: number, type?: string}[]} [decls]
+ * @property {{owner: string, name: string, start?: number, local?: string}[]} [members]
+ * @property {string[]} [namespaces]
+ * @property {string[]} [usings]
+ * @property {string[]} [statics]
+ * @property {string[]} [mods]
  */
 
 /**
@@ -194,6 +238,9 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {Map<string, string>} opNames standard-library and well-known API names, by called name or by dotted or
  *   scoped path, with the canonical operation a call of them does to the data it is given, like MAP for map or Select,
  *   PARSE for JSON.parse or serde_json::from_str, or CRASH for unwrap
+ * @property {Set<string>} builtinMethods method names of the language's built-in values, like strings, lists, maps,
+ *   promises and options, so a call of one on a value whose type cannot be told is not linked to code of the codebase
+ *   by its name
  * @property {boolean} bareFields whether a method reads and writes the fields of its class by their bare names, like
  *   _orders in C#, so a name it does not declare can be a field
  */
@@ -225,8 +272,11 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * @property {FlowSite[]} sites the places in the function's code, those inside nested functions included, where the
  *   syntax alone shows what is done to a value
  * @property {CallFact[]} calls every call in the function, those inside nested functions included
- * @property {{name: string, type: string|null, attrs: string[], default: string|null}[]} params the parameters a
- *   caller passes as arguments, so params[i] lines up with a call descriptor's argIndex i in a method call
+ * @property {{name: string, type: string|null, attrs: string[], default: string|null, optional: boolean,
+ *   variadic: boolean}[]} params the parameters a caller passes as arguments, so params[i] lines up with a call
+ *   descriptor's argIndex i in a method call; optional when a caller may leave it out (one with a default, a
+ *   TypeScript optional parameter, any JavaScript parameter), variadic when it takes any number of arguments (a rest
+ *   parameter, Python *args or **kwargs, a C# params array)
  * @property {{name: string, type: string|null}|null} receiver the parameter that is the object a method is called on
  *   (Python self or cls, Rust self, a C# extension method's this parameter, a TypeScript this parameter), kept out of
  *   params
@@ -243,14 +293,17 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  * - slice: a value sliced, like rows in rows[a:b], rows[a..b] or &rows[a..b]
  * - comprehension: a list, set, dictionary or generator comprehension, the whole of it; filter tells whether it has an
  *   if clause, map whether what it yields is more than the loop variable
- * - ui: an expression put into markup, like {order.id} in JSX
+ * - ui: an expression put into markup, like {order.id} in JSX; tag and prop name the component and prop it is handed
+ *   to when it is an attribute of a component, like OrderList and orders in <OrderList orders={orders} />, with prop
+ *   null for a spread of all props
  * - throw: the value thrown or raised
  * - write: the value assigned to a field, member or element; target is the left side as written, like this.orders
  * - member: a read of a member through this or self, like this.orders or self.pending; target is the read as written
  * - crash: a value asserted to be present, like order! in TypeScript or C#
  * - propagate: a value whose error is handed to the caller, like the call before ? in Rust
  * - swallow: a value whose result is dropped on purpose, like the value of `let _ = ...` in Rust
- * @typedef {{kind: string, start: number, end: number, target?: string, filter?: boolean, map?: boolean}} FlowSite
+ * @typedef {{kind: string, start: number, end: number, target?: string, filter?: boolean, map?: boolean, tag?: string,
+ *   prop?: string|null}} FlowSite
  */
 
 /**
@@ -700,9 +753,10 @@ function detachedValue(lang, item) {
  * @param {string} name qualified name
  * @param {number} count how many functions of this file so far have this name, this one included
  * @param {(pos: number) => number} lineOf
- * @returns {{key: string, name: string, file: string, startLine: number, endLine: number, ignored: boolean,
- *   attachments: string[], params: FlowFacts['params'], returnType: string|null, events: Map<string, FlowEvent[]>,
- *   calls: CallFact[], facts: FlowFacts}}
+ * @returns {{key: string, name: string, file: string, start: number, startLine: number, endLine: number,
+ *   ignored: boolean, attachments: string[], params: FlowFacts['params'], returnType: string|null,
+ *   events: Map<string, FlowEvent[]>, calls: CallFact[], facts: FlowFacts}} start is where the function starts, in the
+ *   language's own offsets, as ModuleFacts give it
  */
 function flowFunction(lang, node, file, name, count, lineOf) {
   const facts = lang.flowFacts(node);
@@ -711,6 +765,7 @@ function flowFunction(lang, node, file, name, count, lineOf) {
     key: `${file}::${name}${count > 1 ? `#${count}` : ''}`,
     name,
     file,
+    start: lang.start(node),
     startLine: lineOf(lang.start(node)),
     endLine: lineOf(lang.end(node)),
     ignored: Boolean(node.dryCheckIgnored),
@@ -746,17 +801,17 @@ function fileDeclarations(lang, root, file, lineOf) {
  * @param {Map<string, number>} intern shared subtree ids
  * @param {{consistency?: boolean}} [options] consistency: also read the consistency input
  * @returns {{units: object[], sequences: object[], lines: number, counted: Uint8Array, ignored: boolean,
- *   flow: {file: string, declarations: object[], bindings: Binding[], calls: CallFact[], functions: object[],
- *   lineAt?: (pos: number) => number}|null}} counted holds 1 for each code line that is read, by line number; flow is
- *   null unless options.consistency is set, its calls are those outside any function, like route registrations at the
- *   top level of a file, and lineAt turns a position of its events and facts into a line number
+ *   flow: {file: string, declarations: object[], bindings: Binding[], module: ModuleFacts|null, calls: CallFact[],
+ *   functions: object[], lineAt?: (pos: number) => number}|null}} counted holds 1 for each code line that is read, by
+ *   line number; flow is null unless options.consistency is set, its calls are those outside any function, like route
+ *   registrations at the top level of a file, and lineAt turns a position of its events and facts into a line number
  */
 function fingerprint(lang, file, text, intern, options = {}) {
   const consistency = Boolean(options.consistency);
   const root = lang.parse(file, text);
   const lineOf = lineIndex(text);
   const skip = ignored(lang, root, text, lineOf);
-  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: consistency ? { file, declarations: [], bindings: [], calls: [], functions: [] } : null };
+  if (skip.file) return { units: [], sequences: [], lines: 0, counted: new Uint8Array(0), ignored: true, flow: consistency ? { file, declarations: [], bindings: [], module: null, calls: [], functions: [] } : null };
   const flags = lang.codeLineFlags(root, text);
   const read = (node) => !node.dryCheckIgnored;
   const view = { ...lang, all: (node) => lang.all(node).filter(read), children: (node) => lang.children(node).filter(read) };
@@ -841,7 +896,7 @@ function fingerprint(lang, file, text, intern, options = {}) {
   };
   visit(root, '(top level)', true);
   const counted = readLines(view, root, lineOf, skip.ranges, flags);
-  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf), bindings: lang.bindings(root, file), calls: topCalls, functions, lineAt: lineFinder(text, flags) } : null;
+  const flow = consistency ? { file, declarations: fileDeclarations(lang, root, file, lineOf), bindings: lang.bindings(root, file), module: lang.imports(root, file), calls: topCalls, functions, lineAt: lineFinder(text, flags) } : null;
   return { units, sequences, lines: counted.reduce((sum, value) => sum + value, 0), counted, ignored: false, flow };
 }
 
