@@ -61,6 +61,7 @@ const VOCAB = {
   searchMethods: new Set(['startswith', 'endswith', 'replace', 'split', 'rsplit', 'find', 'rfind', 'removeprefix', 'removesuffix', 'strip', 'lstrip', 'rstrip', 'match', 'fullmatch', 'search', 'sub']),
   memoryTypes: new Set(['dict', 'list', 'set', 'frozenset', 'tuple', 'Dict', 'List', 'Set', 'Tuple', 'defaultdict', 'OrderedDict', 'Counter', 'deque']),
   continuations: new Set(),
+  cancelTypes: new Set(),
 };
 const TESTS = { type: /\bisinstance\s*\(|\bissubclass\s*\(|\btype\s*\(/, null: /\bis\s+(not\s+)?None\b|[!=]=\s*None\b/, joins: ['or', 'and'] };
 const RECEIVERS = new Set(['self', 'cls']);

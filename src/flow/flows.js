@@ -3,7 +3,7 @@ const { TRANSACTION_CALL } = require('../core');
 const { findPorts, awaitedInside, dataHolder, bindersOf, isRecord, ownerDeclarations, innermostOwners, placeKey } = require('./ports');
 const { routeOf, registrations, attachmentCalls, endpointPath } = require('./boundaries');
 const { routeMounts } = require('./mounts');
-const { typeName, readType, simpleName } = require('./identity');
+const { typeName, readType, simpleName, callChecksCaller } = require('./identity');
 const { callOp, globMatch, isErrorOp, buildsError, guardOp, siteOps, tryOp, portKind, readKind, requestPart } = require('./taxonomy');
 const { buildLinks, madeType } = require('./link');
 const { traceFlows, paramIndex } = require('./trace');
@@ -428,6 +428,40 @@ function sinkOps(scope, fact, port = false) {
   facts.sites.filter(around).sort((a, b) => (a.end - a.start) - (b.end - b.start)).forEach((site) => ops.push(...siteOps(site).filter((op) => isErrorOp(op.op))));
   if (port && scope.vocab.errorValues && returnedWhole(scope, end) && !ops.some((op) => isErrorOp(op.op))) ops.push({ op: 'PROPAGATE', confidence: 'certain', pos: end.call.pos });
   return ops.map((op) => (isErrorOp(op.op) ? { ...op, edge: 'sink' } : op));
+}
+
+/**
+ * The error handling of the call that completes a port write: the first later call of the same function on the same
+ * port, run on the way on from the write, whose chain is handed nothing but a value that only cancels the work, like
+ * session.commit(), flush() or SaveChangesAsync(cancellationToken), sends what the write staged, so a failure of the
+ * write shows there, and what is done around it is done to the written data; a later one, like a second commit or a
+ * close(), sends what was staged after the first. A call handed anything else, like merge(other), a logger, a
+ * connection or a SQL text, does work of its own. A call is not on the way on when the write sits in a branch that
+ * leaves the function or loop and the call does not. An argument only cancels when it is a parameter of a type the
+ * language has for that (vocab cancelTypes). Each error operation once, marked as done at the sink, as sinkOps reads it.
+ * @param {object} scope
+ * @param {import('../core').CallFact} fact the port call the data goes into
+ * @param {object} port that call's port
+ * @returns {import('./taxonomy').Op[]}
+ */
+function commitOps(scope, fact, port) {
+  const cancels = (arg) => {
+    const param = arg.ref && scope.fn.params.find((item) => item.name === arg.ref);
+    const read = param ? typeName(param.type, scope.vocab) : null;
+    return Boolean(read && read.name) && scope.vocab.cancelTypes.has(read.name);
+  };
+  const leaves = scope.fn.facts.guards.filter((guard) => guard.exits && inside(fact.call.pos, [guard.pos, guard.end]) && !(guard.test && inside(fact.call.pos, guard.test)));
+  const sends = (later) => {
+    if (later.call.pos <= fact.call.end || chainEnd(scope, later) !== later) return false;
+    if (!chainTo(scope, later).every((item) => item.args.every(cancels)) || leaves.some((guard) => !inside(later.call.pos, [guard.pos, guard.end]))) return false;
+    const done = portCallOf(scope, later);
+    return Boolean(done) && done.port === port.port && done.direction !== 'read';
+  };
+  const first = scope.fn.calls.filter(sends).sort((a, b) => a.call.pos - b.call.pos)[0];
+  if (!first) return [];
+  const ops = [];
+  for (const op of sinkOps(scope, first, true)) if (isErrorOp(op.op) && !ops.some((item) => item.op === op.op)) ops.push(op);
+  return ops;
 }
 
 /**
@@ -1209,7 +1243,7 @@ function stepCall(scope, run, container, ops, fieldRead) {
   const port = run.chain && run.chain.has(fact) ? null : portCallOf(scope, fact);
   const callback = Boolean(arg) && arg.kind === 'function';
   if (port) {
-    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact, true)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, identity: portIdentity(port), ...shownFields(scope, container.start, container.end) });
+    if (index >= 0 && !callback && port.direction === 'write') emit(run, [...ops, ...sinkOps(scope, fact, true), ...commitOps(scope, fact, port)], { kind: portKind(port), pos, port: port.port, ...sqlMark(port), certain: port.certain, identity: portIdentity(port), ...shownFields(scope, container.start, container.end) });
     return;
   }
   const op = callOp(fact.call, vocab, env.context.ops);
@@ -2143,18 +2177,113 @@ function keyFrom(flow, handing, known, byKey, returned) {
 }
 
 /**
+ * The check of the caller a call makes, as text, or null: the call, written with the object it is called on, when
+ * callChecksCaller reads it as one, like `AuthCheck::default().check`; or, for a call linked to functions of the
+ * codebase, the check every one of them makes in a call of its own, after the call's text, like
+ * `authorizeDocumentCreate > authorize`, since a helper that checks the caller checks it for whoever calls the helper,
+ * whatever the helper is named. In a method of a class the codebase declares that is neither the entry's class nor a
+ * class it extends, a call on that method's own object (this or self, or a call with no object written that runs a
+ * method of that class) that is handed nothing reads only the state that object holds, like an API client's
+ * `this.ensureAuthenticated()` before its own outgoing call, so it checks the object's own session, not the entry's
+ * caller, and gives none. A call handed the caller or a policy, like `this.checkPermission(user, 'admin')`, and any
+ * call in a method the entry's class has or inherits, like a base controller's `CheckPermission("admin")`, still give
+ * one. Each function is looked into once for each entry class; one being looked into gives none.
+ * @param {string} file the file the call is written in
+ * @param {import('../core').CallDescriptor} call
+ * @param {import('./ports').PortContext} context
+ * @param {Map<string, object>} raw the functions of the codebase by key
+ * @param {Map<string, string|null>} memo the check each function looked into makes, by key and entry class
+ * @param {Set<string>} home the class of the entry and the classes it extends, empty when it belongs to none
+ * @returns {string|null}
+ */
+function callerCheck(file, call, context, raw, memo, home) {
+  const text = call.path.length > 1 ? call.path.join('.') : [call.receiver, call.name].filter(Boolean).join('.');
+  if (callChecksCaller(call)) return text;
+  const link = context.links.at(file, placeKey(call));
+  if (!link || link.kind === 'unresolved' || !link.targets.length) return null;
+  const inner = link.targets.map((target) => {
+    const callee = raw.get(target.key);
+    if (!callee) return null;
+    const key = `${callee.key}|${[...home].join(',')}`;
+    if (!memo.has(key)) {
+      memo.set(key, null);
+      const own = classOf(callee.name);
+      const foreign = Boolean(own) && !home.has(own) && ownerDeclarations(callee, context).length > 0;
+      const calls = foreign ? callee.calls.filter((fact) => fact.args.length || !onOwnObject(callee, fact.call, own, context, raw)) : callee.calls;
+      memo.set(key, calls.map((fact) => callerCheck(callee.file, fact.call, context, raw, memo, home)).find(Boolean) || null);
+    }
+    return memo.get(key);
+  });
+  return inner.every(Boolean) ? `${text} > ${inner[0]}` : null;
+}
+
+/**
+ * A class and the classes of the codebase it extends, by name, as the bases its declarations write.
+ * @param {string|null} name
+ * @param {import('./ports').PortContext} context
+ * @returns {Set<string>}
+ */
+function lineage(name, context) {
+  const found = new Set();
+  for (const queue = name ? [name] : []; queue.length;) {
+    const next = queue.shift();
+    if (found.has(next)) continue;
+    found.add(next);
+    for (const base of (context.declarations.get(next) || []).flatMap((declaration) => declaration.bases)) {
+      const type = readType(base.replace(/\(.*$/s, ''));
+      if (type) queue.push(type.name.split(/::|\./).pop());
+    }
+  }
+  return found;
+}
+
+/**
+ * The class a function belongs to, as the segment before its own name, or null for a function of no class, like
+ * Client for `Client.fetch` and Repo for `<Repo as Store>::load`.
+ * @param {string} name
+ * @returns {string|null}
+ */
+function classOf(name) {
+  const segments = name.split(' > ')[0].replace(/^<(\S+) as [^>]+>/, '$1').split(/::|\./);
+  return segments.length > 1 ? segments[segments.length - 2] : null;
+}
+
+/**
+ * Whether a call in a method runs on that method's own object: it is made on this or self, or written with no object
+ * and linked only to methods of the same class (a C# call with no object).
+ * @param {object} fn the method
+ * @param {import('../core').CallDescriptor} call
+ * @param {string} own the method's class
+ * @param {import('./ports').PortContext} context
+ * @param {Map<string, object>} raw the functions of the codebase by key
+ * @returns {boolean}
+ */
+function onOwnObject(fn, call, own, context, raw) {
+  if (RECEIVERS.has(call.receiver) || (call.path.length > 1 && RECEIVERS.has(call.path[0]))) return true;
+  if (call.receiver || call.path.length > 1) return false;
+  const link = context.links.at(fn.file, placeKey(call));
+  return Boolean(link && link.kind !== 'unresolved' && link.targets.length && link.targets.every((target) => raw.has(target.key) && classOf(raw.get(target.key).name) === own));
+}
+
+/**
  * What is written around a function that can say who may call it, as text: its decorators or attributes, those of its
- * class, the other plain names the call that registers it as an entry is given, and the types and defaults of its
- * parameters.
+ * class, the other plain names the call that registers it as an entry is given, the types and defaults of its
+ * parameters, and, for an entry, the checks of the caller its own calls make, as callerCheck reads them, like
+ * `AuthCheck::default().check` or `authorizeDocumentCreate > authorize`, since who may call is checked anywhere in the
+ * entry, not only on the data's way.
  * @param {object} fn
  * @param {{marks?: string[]}|undefined} entry
  * @param {import('./ports').PortContext} context
+ * @param {Map<string, object>} raw the functions of the codebase by key
+ * @param {Map<string, string|null>} memo the check each function looked into makes, by key, shared across entries
  * @returns {string[]}
  */
-function marksOf(fn, entry, context) {
+function marksOf(fn, entry, context, raw, memo) {
   const owner = ownerDeclarations(fn, context).slice(0, 1).flatMap((declaration) => declaration.marks);
   const params = fn.params.flatMap((param) => [param.type, param.default]).filter(Boolean);
-  return [...fn.attachments, ...owner, ...((entry && entry.marks) || []), ...params];
+  const home = entry ? lineage(classOf(fn.name), context) : null;
+  const checks = entry ? fn.calls.map((fact) => callerCheck(fn.file, fact.call, context, raw, memo, home)).filter(Boolean) : [];
+  return [...fn.attachments, ...owner, ...((entry && entry.marks) || []), ...params, ...new Set(checks)];
 }
 
 /**
@@ -2249,13 +2378,14 @@ function buildFlows(parts, options = {}) {
   const named = new Map();
   for (const fn of functions) named.set(`${fn.file}\n${fn.name}`, (named.get(`${fn.file}\n${fn.name}`) || 0) + 1);
   const handing = new Map();
+  const checks = new Map();
   const records = functions.map((fn) => {
     const { flows, request, types, gives, sites, handed, found } = localFlows(fn, env);
     handing.set(fn.key, { request, types, gives, sites, handed, found });
     const entry = entries.get(fn.key);
     const left = fn.ignored ? { reason: fn.ignoreReason } : entry && entry.ignored;
     const label = context.recognized.label(fn);
-    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, marks: marksOf(fn, entry, context), ...(label ? { label } : {}), flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
+    return { key: fn.key, id: stableId(fn, entry, named.get(`${fn.file}\n${fn.name}`) > 1), name: fn.name, file: fn.file, line: fn.startLine, ignored: Boolean(left), ignoreReason: left ? left.reason : null, entry: entry ? { verb: entry.verb, path: entry.path } : null, marks: marksOf(fn, entry, context, raw, checks), ...(label ? { label } : {}), flows, summary: summaryOf(fn, flows, accessing.has(fn.key)) };
   });
   const declared = live.flatMap((part) => part.declarations);
   const ignoredData = new Map(declared.filter((declaration) => declaration.ignored).map((declaration) => [`type:${declaration.name}`, declaration.ignoreReason]));

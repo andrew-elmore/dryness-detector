@@ -159,7 +159,14 @@ guards the uses written inside it. A test of several parts guards each name one 
 the value (`box.order = order` then `if box.order:`), and a call named like a null guard, such as
 `Guard.Against.Null(order)`, is one, as a guess. A transaction call handed a function, written in place or declared by
 the name it is handed (`sequelize.transaction(run)`, `conn.transaction(run)`), runs that function in the
-transaction. A Rust `match` on a name a `let` binds from a call handles what that call gives back. A field read put into an object, dict,
+transaction. A Rust `match` on a name a `let` binds from a call handles what that call gives back. The error policy
+around the call that sends what a write staged, the first later call on the same port, run on the way on from the
+write, that reads nothing and is handed nothing but a value that only cancels the work (`session.commit()`,
+`SaveChangesAsync(cancellationToken)`), is done to the written data, so `try: session.commit() except: pass` after
+`session.delete(team)` swallows the failure of that delete; a second commit or a `close()` after the first commit
+sends nothing that delete staged, a call handed anything else (`session.merge(other)`, `MigrateAsync(logger)`,
+`sql_query("VACUUM").execute(conn)`) does work of its own, and a commit after a branch that writes and returns is
+not run after that write. A field read put into an object, dict,
 struct or initializer of another shape is a `MAP`, and so is a value a call makes from a field read, like `url` in
 `const url = new URL(body.url).href` put into `{ url }`: it holds only that part of the data. `filter`/`Where`/comprehension `if`/`.filter()`, `sort`/`OrderBy`,
 `slice`/`Skip`/`Take`/`LIMIT` and the like come from tables each language already has. A step only a name suggests,
@@ -294,8 +301,8 @@ code, `review` findings are listed but never count, `off` turns the rule off. Th
 | `same-data-different-route` | review | one table, type or endpoint is read or written by more than one route: through a function of the codebase, or by its own port call on a port, with or without SQL text (which access function, or which key it reads by, is no route of its own) | `orders` is read through `OrderRepository` in 7 places and with raw SQL in one |
 | `data-owner` | review | read results of one data identity kept by the function that reads them in a different owner than usual | 6 screens keep `GET /orders` in the Redux store, one in component state |
 | `shape-drift` | review | the same data leaves with fields no other flow of it sends, or without fields all others send | a user response that adds `passwordHash` |
-| `field-vocabulary` | review | records of one role name the same idea differently | 12 entities use `CreatedAt`, one uses `DateCreated` |
-| `missing-authorization` | review | an entry that writes, or reads one record by id, shows no authorization where its group does | a `DELETE` action with no `[Authorize]` where 23 of 24 write endpoints have it |
+| `field-vocabulary` | review | records of one role name the same idea differently: a timestamp, a loading flag, an error, the record's own id, a total count, or the word that ends a time field (`At`, `On`); records with no role suffix are grouped by the last word of their name when at least minGroup share it (`...Meta`, `...Event`); a reference to another record is compared among all records of the language that name it (`BrandId` where the others say `CatalogBrandId`); and among records whose fields are the same, in the same order, but one, that one field when its names share their first word and type (`BuyerUserId` where the sibling events say `BuyerIdentityGuid`) | 12 entities use `CreatedAt`, one uses `DateCreated` |
+| `missing-authorization` | review | an entry that writes, or reads one record by id, shows no authorization where its group does: none of its attributes, decorators, registration arguments or parameter types names a check of the caller, and it makes no call that checks the caller: one whose name starts with a word of checking (require, verify, check, ensure, assert, is, authorize, authenticate) and names what it checks: the last word of the rest of its name, up to a preposition, is an auth word (`requireAuth(req)`, `check_permission_for_project(user)`), or, when nothing is left of the name but that word (and `Async`), its object says it (`AuthCheck::default().check(...)`, `jwt.verify(token, key)`, `_authorizationService.AuthorizeAsync(...)`), or, with no object, the name alone (`authorize(user, "update", doc)`); a call to a function of the codebase that makes such a call checks the caller too, whatever it is named (`loadOwner(req)` that calls `requireAuth(req)`), except a call handed nothing that a method of another class makes on its own object, which logs that object in for its own outgoing calls (`this.ensureAuthenticated()` inside an API client's `listRepos`); a helper object's call handed the caller or a policy (`this.checkPermission(user, 'admin')`) and a helper the entry's class inherits (a base controller's `CheckPermission("admin")`) still check the caller; `paymentGateway.authorize(amount)`, `mailer.authenticate(key)`, `GitHub.authenticateAsUser(...)`, `authorizeUrl()`, `isAuthEnabled()`, `authService.hashPassword(pw)`, `jwt.sign(...)`, `OAuthClient.findAll()` and `Guard.Against.Null(x)` check nothing | a `DELETE` action with no `[Authorize]` where 23 of 24 write endpoints have it |
 | `split-convention` | review | a group with no usual way, reported once with the tally | 9 bodies validated by a validator class, 7 by inline guards |
 
 With the default level, a finding counts only when its flow starts at outside input, a store, an outgoing call, a
@@ -308,7 +315,9 @@ re-exports and path aliases several files end with, then the same 13 repos judge
 again against the code), no rule other than those the plan gates was right on 90% or more of 10 or more findings, so
 every other rule stays review: `edge-handling:NULL_GUARD` (2 of 3 right in the last round; it gated after round 2 and
 has been review since round 3), `missing-step:NULL_GUARD` (4 of 4), `missing-step:HANDLE` (2 of 2) and
-`extra-step:SQL` (0 of 3). Each step left out of
+`extra-step:SQL` (0 of 3). Recall was measured too, on 107 deviations planted by hand in copies of 8 of the repos:
+the check finds 14 of them (3 by a finding that counts); most of the rest sit in groups too small to judge, in code a
+call whose function cannot be told cuts off, or in forms no rule covers yet. Each step left out of
 a read is reported once: a missing null check by `edge-handling` at the function that uses the read, not again by
 `missing-step`; a missing projection by `missing-step` where the data leaves, not again by `edge-handling`.
 

@@ -290,6 +290,8 @@ const TRANSACTION_CALL = /^(\$?transaction|atomic|begin|begin_?nested|(begin|sta
  *   they give back does not hold that argument
  * @property {Set<string>} continuations method names of the language's built-in async values that hand what the work
  *   gave back to the function they are given, like then on a JavaScript promise
+ * @property {Set<string>} cancelTypes the language's own types of a value handed to a call only so the work can be
+ *   called off, like a C# CancellationToken or a JavaScript AbortSignal, so a call handed one is handed no data
  */
 
 /**

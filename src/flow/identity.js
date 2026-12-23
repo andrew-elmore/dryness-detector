@@ -3,6 +3,11 @@ const QUALIFIERS = new Set(['create', 'update']);
 const STRONG = /^(type|store|endpoint):/;
 const MIN_SHAPE_FIELDS = 3;
 const MIN_SHAPE_SHARE = 0.8;
+const DATA_WORDS = new Set(['guard', 'guards', 'role', 'roles', 'claims', 'principal']);
+const CHECK_WORDS = new Set(['require', 'requires', 'verify', 'check', 'ensure', 'assert', 'is', 'authorize', 'authorise', 'authenticate']);
+const PREPOSITIONS = new Set(['as', 'at', 'by', 'for', 'from', 'in', 'of', 'on', 'to', 'with']);
+const FORM_WORDS = new Set(['async']);
+const SELF_WORDS = new Set(['this', 'self', 'super', 'base']);
 const AUTH_WORDS = new Set(['authorize', 'authorized', 'authorization', 'auth', 'authenticate', 'authenticated', 'login', 'permission', 'permissions', 'guard', 'guards', 'role', 'roles', 'jwt', 'claims', 'principal']);
 
 /**
@@ -31,13 +36,56 @@ function simpleName(name) {
 
 /**
  * Whether a name says it checks who may call, by naming authorization, a login, a permission, a guard, a role, a
- * token, claims or the current user, like requireAuth, passport.authenticate, get_current_user or JwtAuthGuard.
+ * token, claims or the current user, like requireAuth, passport.authenticate, get_current_user, JwtAuthGuard or
+ * get_current_active_superuser.
  * @param {string|null|undefined} text
  * @returns {boolean}
  */
 function saysAuth(text) {
   const list = words(text || '');
-  return list.some((word) => AUTH_WORDS.has(word)) || (list.includes('current') && list.includes('user'));
+  return list.some((word) => AUTH_WORDS.has(word)) || namesCurrentUser(list);
+}
+
+/**
+ * Whether words name the current user: a word that ends in user comes after current, like current user, current
+ * active superuser or CurrentUser.
+ * @param {string[]} list
+ * @returns {boolean}
+ */
+function namesCurrentUser(list) {
+  const at = list.indexOf('current');
+  return at !== -1 && list.slice(at + 1).some((word) => word.endsWith('user'));
+}
+
+/**
+ * Whether a call checks who may call: the name of the function it calls starts with words of checking (require,
+ * verify, check, ensure, assert, is, authorize, authenticate), and what it names as checked says authorization. What is
+ * checked is the rest of the name up to a preposition, less a word of the call's form (Async), and its last word, the
+ * thing the words before it describe, must be an auth word, or the rest must name the current user. When that leaves
+ * nothing (the name is only words of checking, with no more than Async or a phrase after a preposition), the object it
+ * is called on names what is checked, as saysAuth reads names; with no object, or only the caller's own (this, self),
+ * the name stands alone. A word that names data as often as a check (a guard of
+ * values, a role, claims, a principal) names nothing checked, OAuth is one word and no auth word, and a constructor
+ * call checks nothing. So requireAuth(req), AuthCheck::default().check(&req, &mut conn), jwt.verify(token, key),
+ * check_permission(user), _authorizationService.AuthorizeAsync(user) and authorize(user, 'update', doc) check the
+ * caller, and paymentGateway.authorize(amount), mailer.authenticate(key), github.authenticateAsUser(token),
+ * authorizeUrl(), isAuthEnabled(), isLoginPage(path), authService.hashPassword(pw), jwt.sign(data, key),
+ * get_current_user(), OAuthClient.findAll() and Guard.Against.Null(order) do not.
+ * @param {import('../core').CallDescriptor} call
+ * @returns {boolean}
+ */
+function callChecksCaller(call) {
+  if (call.construct) return false;
+  const named = (text) => words(String(text || '').replace(/OAuth/g, 'Oauth')).filter((word) => !DATA_WORDS.has(word));
+  const name = named(simpleName(call.name));
+  if (!name.length || !CHECK_WORDS.has(name[0])) return false;
+  const lead = name.findIndex((word) => !CHECK_WORDS.has(word));
+  const rest = lead === -1 ? [] : name.slice(lead);
+  const cut = rest.findIndex((word) => PREPOSITIONS.has(word));
+  const checked = (cut === -1 ? rest : rest.slice(0, cut)).filter((word) => !FORM_WORDS.has(word));
+  if (checked.length) return AUTH_WORDS.has(checked[checked.length - 1]) || namesCurrentUser(checked);
+  const object = named(`${call.receiver || ''} ${call.path.slice(0, -1).join(' ')}`).filter((word) => !SELF_WORDS.has(word));
+  return saysAuth((object.length ? object : name).join(' '));
 }
 
 /**
@@ -298,4 +346,4 @@ function buildIdentities({ declarations, portCalls, routes }) {
   return identities;
 }
 
-module.exports = { words, simpleName, saysAuth, stemOf, readType, typeName, jaccard, shapeMatch, Identities, buildIdentities };
+module.exports = { words, simpleName, saysAuth, callChecksCaller, stemOf, readType, typeName, jaccard, shapeMatch, Identities, buildIdentities };

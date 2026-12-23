@@ -74,6 +74,7 @@ const VOCAB = {
   searchMethods: new Set(['StartsWith', 'EndsWith', 'Contains', 'IndexOf', 'LastIndexOf', 'Replace', 'Split', 'Trim', 'TrimStart', 'TrimEnd', 'Equals', 'IsMatch', 'Match']),
   memoryTypes: new Set(['List', 'Dictionary', 'HashSet', 'SortedDictionary', 'SortedList', 'SortedSet', 'ConcurrentDictionary', 'ConcurrentBag', 'ConcurrentQueue', 'Queue', 'Stack', 'StringBuilder', 'IDictionary', 'IReadOnlyDictionary']),
   continuations: new Set(),
+  cancelTypes: new Set(['CancellationToken']),
 };
 const TESTS = {
   type: /\bis\s+(?!(not\s+)?null\b)(not\s+)?[A-Za-z_]\w*|\btypeof\s*\(|\.GetType\s*\(/,

@@ -11,17 +11,24 @@ const EDGE_OPS = ['NULL_GUARD', 'MAP', 'PARSE'];
 const EDGE_STEPS = { awaited: 'await', 'result unwrapped': 'unwrap' };
 const STRONG_KEY = /^(type|store|endpoint):/;
 const OPEN_WORDS = new Set(['anonymous']);
-const SYNONYMS = [['error', 'message', 'detail', 'error_message'], ['items', 'data', 'results', 'records'], ['total', 'count', 'total_count']];
+const SYNONYMS = { error: ['error', 'message', 'detail', 'error_message'], items: ['items', 'data', 'results', 'records'], total: ['total', 'count', 'total_count'] };
 const MIN_SYNONYM_OBJECTS = 8;
 const TIME_WORDS = ['at', 'on', 'date', 'time', 'timestamp', 'utc', 'dt', 'when'];
+const TIME_ENDS = ['at', 'on'];
+const ID_WORDS = ['id', 'uuid', 'guid'];
+const MIN_SIBLING_FIELDS = 3;
 const IDEAS = [
   ['created timestamp', (list, stem) => timestamp(list, ['created', 'creation'], stem)],
   ['updated timestamp', (list, stem) => timestamp(list, ['updated', 'modified', 'modification'], stem)],
   ['deleted timestamp', (list, stem) => timestamp(list, ['deleted', 'deletion'], stem)],
   ['loading flag', (list) => list.some((word) => ['loading', 'fetching', 'pending', 'busy', 'saving', 'submitting'].includes(word))],
   ['error', (list) => list.some((word) => ['error', 'errors', 'failure', 'err'].includes(word))],
-  ['id', (list, stem) => (list.length === 1 && ['id', 'uuid', 'guid'].includes(list[0])) || (list.length === 2 && list[0] === stem && list[1] === 'id')],
+  ['id', (list, stem) => (list.length === 1 && ID_WORDS.includes(list[0])) || (list.length === 2 && list[0] === stem && list[1] === 'id')],
+  ['total count', (list) => SYNONYMS.total.includes(list.join('_'))],
+  ['word that ends a time', (list) => list.length > 1 && TIME_ENDS.includes(list[list.length - 1]), (field) => words(field).pop()],
 ];
+const TIME_IDEAS = new Set(['created timestamp', 'updated timestamp', 'deleted timestamp', 'word that ends a time']);
+const SYNONYM_IDEAS = new Set(['total count']);
 const WRAPPING = new Set(['HANDLE', 'PROPAGATE', 'CONVERT', 'SWALLOW', 'CRASH', 'TRANSACTION']);
 const UNORDERED = new Set(['MAP|SORT', 'FILTER|MAP']);
 const STEPS = new Set(['VALIDATE', 'MAP', 'NULL_GUARD', 'PAGINATE', 'FILTER', 'TRANSACTION', 'HANDLE', 'PROPAGATE', 'CONVERT']);
@@ -1614,7 +1621,7 @@ function synonymDrift(items, left, options) {
   const keyOf = (item) => (item.flow.sink.literal && item.flow.sink.fields ? item.flow.sink.kind : null);
   const found = [];
   for (const group of withLeft(groupBy(items, keyOf, options), left, keyOf, options)) {
-    for (const family of SYNONYMS) {
+    for (const family of Object.values(SYNONYMS)) {
       const named = (member) => {
         const used = family.filter((name) => member.items[0].flow.sink.fields.some((field) => fieldWords(field) === name));
         return used.length === 1 ? { ...member, value: used[0] } : null;
@@ -1636,28 +1643,75 @@ function synonymDrift(items, left, options) {
 /**
  * The role of a record, for comparing the names of its fields with records of the same role: the role a recognizer
  * gave it, like slice for the initial state of a Redux slice, or else its name's role suffix, like dto, entity or
- * response, state for a name that ends in State, or record for any other.
+ * response, state for a name that ends in State, the last word of its name when that word ends the names of at least
+ * minGroup records of its language with no role, like event for OrderShippedIntegrationEvent or meta for
+ * KeywordListMeta, or record for any other.
  * @param {{name: string, role?: string}} record
+ * @param {Set<string>} [shared] the last words that end the names of enough records with no role
  * @returns {string}
  */
-function recordRole(record) {
+function recordRole(record, shared = new Set()) {
   if (record.role) return record.role;
   const { role } = stemOf(record.name);
   if (role) return role;
-  return words(record.name).pop() === 'state' ? 'state' : 'record';
+  const last = words(record.name).pop();
+  if (last === 'state') return 'state';
+  return shared.has(last) ? last : 'record';
 }
 
 /**
- * The field-vocabulary findings: data records of the same role and language that name the same idea differently,
- * like CreatedAt where the others use DateCreated, isLoading where the others use loading, or OrderId where the others
- * use Id. Ideas are timestamps of creation, update and deletion, loading flags, errors and a record's own id; a field
- * whose written type cannot hold a time, as timeType tells, names no timestamp. A name
- * is compared once its case is set aside, among at least minGroup records that name the idea. The usual name is the
- * one most of those records use; a record that uses it names the idea the usual way, even when it also has related
- * fields, like CreatedBy beside CreatedAt or saving beside loading, and one that does not is listed with the names it
- * uses instead, unless every one of them is a field some record that uses the usual name has beside it, like uuid beside
- * id, which is then a field of its own rather than another name for the idea. A recognizer that is on can give more names for an idea in records of one role, like status as a
- * loading flag of a Redux slice. Names only, so these are never certain.
+ * The record a field ending in an id names, like CatalogBrand for CatalogBrandId or for BrandId: the data record of the
+ * language whose name is the words before the id, or else the only one whose name ends in those words; null when no
+ * record or more than one does, or when the field is the record's own id.
+ * @param {string[]} list the field's words
+ * @param {string} stem the record's own name, as stemOf gives it
+ * @param {Map<string, string[]>} named the words of each data record name of the language, by name
+ * @returns {string|null}
+ */
+function referencedRecord(list, stem, named) {
+  if (list.length < 2 || !ID_WORDS.includes(list[list.length - 1])) return null;
+  const before = list.slice(0, -1);
+  if (before.join('') === stem) return null;
+  const ends = [...named].filter(([, name]) => name.length >= before.length && before.every((word, index) => name[name.length - before.length + index] === word));
+  const exact = ends.find(([, name]) => name.length === before.length);
+  if (exact) return exact[0];
+  return ends.length === 1 ? ends[0][0] : null;
+}
+
+/**
+ * The records of a group that name one idea differently from the name at least usualShare of the records that name it
+ * use, among at least minGroup of them and within the minority cap; a record that uses the usual name names the idea
+ * the usual way, even when it also has related fields, and one that does not is left out when every name it uses is a
+ * field some record that uses the usual name has beside it, which is then a field of its own rather than another name
+ * for the idea. Nothing when no name is usual.
+ * @param {{record: object, names: string[]}[]} named each record that names the idea, with the names it uses
+ * @param {object} options
+ * @returns {{usual: string, doing: object[], others: object[]}|null}
+ */
+function namedDifferently(named, options) {
+  if (named.length < options.minGroup) return null;
+  const usual = mostCommon(named.flatMap((member) => member.names));
+  const doing = named.filter((member) => member.names.includes(usual));
+  const beside = new Set(doing.flatMap((member) => member.names).filter((name) => name !== usual));
+  const others = named.filter((member) => !member.names.includes(usual) && !member.names.every((name) => beside.has(name)));
+  if (!others.length || doing.length / named.length < options.usualShare || others.length > minorityCap(named.length)) return null;
+  return { usual, doing, others };
+}
+
+/**
+ * The field-vocabulary findings: data records that name the same idea differently, like CreatedAt where the others use
+ * DateCreated, isLoading where the others use loading, OrderId where the others use Id, count where the others use
+ * total, or lastUsedOn where the others end a time in At. Compared among records of the same role and language: the
+ * fixed ideas are timestamps of creation, update and deletion, loading flags, errors, a record's own id, a total count
+ * (the total family of the synonym table, only among records of one role, since across records of no role the words
+ * count different things) and the word that ends the name of a time field (At or On); a field whose
+ * written type cannot hold a time, as timeType tells, names no time. Two ideas are read from the data instead. A
+ * reference to another record is compared among all records of the language that name that record, as
+ * referencedRecord tells, like BrandId where the others say CatalogBrandId. And among records of one role whose fields
+ * are the same, in the same order, but one, the one field is an idea of its own when its names share their first word
+ * and their written type, like BuyerUserId where the sibling events say BuyerIdentityGuid. A name is compared once its
+ * case is set aside, as namedDifferently decides; a recognizer that is on can give more names for an idea in records
+ * of one role, like status as a loading flag of a Redux slice. Names only, so these are never certain.
  * @param {{name: string, file: string, line: number, fields: string[], types?: Object<string, string>, role?: string}[]}
  *   dataRecords
  * @param {object} options
@@ -1667,54 +1721,93 @@ function recordRole(record) {
 function fieldVocabulary(dataRecords, options, ideas = {}) {
   const level = levelOf('field-vocabulary', null, options);
   if (level === 'off') return [];
+  const languageOf = (record) => (options.crossLanguage ? '' : languageName(record.file));
+  const lasts = new Map();
+  for (const record of dataRecords.filter((item) => !item.role && !stemOf(item.name).role)) {
+    const key = `${languageOf(record)}\n${words(record.name).pop()}`;
+    lasts.set(key, (lasts.get(key) || 0) + 1);
+  }
   const groups = new Map();
+  const languages = new Map();
   for (const record of dataRecords) {
-    const id = `${options.crossLanguage ? '' : languageName(record.file)}\n${recordRole(record)}`;
+    const language = languageOf(record);
+    const shared = new Set([...lasts].filter(([key, count]) => count >= options.minGroup && key.startsWith(`${language}\n`)).map(([key]) => key.split('\n')[1]));
+    const id = `${language}\n${recordRole(record, shared)}`;
     groups.set(id, [...(groups.get(id) || []), record]);
+    languages.set(language, [...(languages.get(language) || []), record]);
   }
   const found = [];
+  const report = (language, group, idea, named) => {
+    const split = namedDifferently(named, options);
+    if (!split) return;
+    const examples = split.doing.slice(0, EXAMPLES).map(({ record }) => ({ ...recordPlace(record), by: null }));
+    for (const { record, names } of split.others) {
+      const value = names.join(', ');
+      found.push({
+        key: ['field-vocabulary', language, group, record.name, idea].join(' | '),
+        rule: 'field-vocabulary',
+        level: 'review',
+        confidence: 'heuristic',
+        group: `${group} records`,
+        language,
+        ...recordPlace(record),
+        data: { identity: `type:${record.name}`, boundary: null },
+        missing: [],
+        extra: [value],
+        order: [],
+        usual: { share: `${split.doing.length}/${named.length}`, examples },
+        weak: false,
+        suppressed: null,
+        text: [
+          `${group} records${language ? ` (${language})` : ''}: ${named.length} name the ${idea}.`,
+          `${split.doing.length} of ${named.length} call it ${split.usual}; ${record.name} calls it ${value}.`,
+          examplesText(examples),
+        ],
+      });
+    }
+  };
   for (const [id, records] of groups) {
     const [language, role] = id.split('\n');
-    for (const [idea, test] of IDEAS) {
+    for (const [idea, test, nameOf = fieldWords] of IDEAS) {
+      if (SYNONYM_IDEAS.has(idea) && role === 'record') continue;
       const more = (ideas[role] && ideas[role][idea]) || [];
       const named = records.map((record) => {
         const { stem } = stemOf(record.name);
-        const typed = (field) => !idea.endsWith('timestamp') || timeType((record.types || {})[field]);
+        const typed = (field) => !TIME_IDEAS.has(idea) || timeType((record.types || {})[field]);
         const hits = record.fields.filter((field) => typed(field) && (test(words(field), stem) || more.includes(fieldWords(field))));
-        return hits.length ? { record, names: [...new Set(hits.map((field) => fieldWords(field, stem)))].sort() } : null;
+        return hits.length ? { record, names: [...new Set(hits.map((field) => nameOf(field, stem)))].sort() } : null;
       }).filter(Boolean);
-      if (named.length < options.minGroup) continue;
-      const usual = mostCommon(named.flatMap((member) => member.names));
-      const doing = named.filter((member) => member.names.includes(usual));
-      const beside = new Set(doing.flatMap((member) => member.names).filter((name) => name !== usual));
-      const others = named.filter((member) => !member.names.includes(usual) && !member.names.every((name) => beside.has(name)));
-      if (!others.length || doing.length / named.length < options.usualShare || others.length > minorityCap(named.length)) continue;
-      const examples = doing.slice(0, EXAMPLES).map(({ record }) => ({ ...recordPlace(record), by: null }));
-      for (const { record, names } of others) {
-        const value = names.join(', ');
-        found.push({
-          key: ['field-vocabulary', language, role, record.name, idea].join(' | '),
-          rule: 'field-vocabulary',
-          level: 'review',
-          confidence: 'heuristic',
-          group: `${role} records`,
-          language,
-          ...recordPlace(record),
-          data: { identity: `type:${record.name}`, boundary: null },
-          missing: [],
-          extra: [value],
-          order: [],
-          usual: { share: `${doing.length}/${named.length}`, examples },
-          weak: false,
-          suppressed: null,
-          text: [
-            `${role} records${language ? ` (${language})` : ''}: ${named.length} name the ${idea}.`,
-            `${doing.length} of ${named.length} call it ${usual}; ${record.name} calls it ${value}.`,
-            examplesText(examples),
-          ],
-        });
-      }
+      report(language, role, idea, named);
     }
+    const slots = new Map();
+    for (const record of records.filter((item) => item.fields.length >= MIN_SIBLING_FIELDS)) {
+      record.fields.forEach((field, index) => {
+        const slot = record.fields.map((each, at) => (at === index ? '*' : each)).join('\n');
+        slots.set(slot, [...(slots.get(slot) || []), { record, field }]);
+      });
+    }
+    for (const members of slots.values()) {
+      const usual = mostCommon(members.map((member) => member.field));
+      const typeOf = (member) => (member.record.types || {})[member.field] || null;
+      const usualType = typeOf(members.find((member) => member.field === usual));
+      if (members.some((member) => member.field !== usual && (words(member.field)[0] !== words(usual)[0] || typeOf(member) !== usualType))) continue;
+      const beside = members[0].record.fields.filter((field) => field !== members[0].field).join(', ');
+      report(language, role, `field beside ${beside}`, members.map(({ record, field }) => ({ record, names: [fieldWords(field)] })));
+    }
+  }
+  for (const [language, records] of languages) {
+    const named = new Map(records.map((record) => [record.name, words(record.name)]));
+    const byTarget = new Map();
+    for (const record of records) {
+      const { stem } = stemOf(record.name);
+      const hits = new Map();
+      for (const field of record.fields) {
+        const target = referencedRecord(words(field), stem, named);
+        if (target) hits.set(target, [...new Set([...(hits.get(target) || []), fieldWords(field)])].sort());
+      }
+      for (const [target, names] of hits) byTarget.set(target, [...(byTarget.get(target) || []), { record, names }]);
+    }
+    for (const [target, members] of byTarget) report(language, 'all', `id of ${target}`, members);
   }
   return found;
 }

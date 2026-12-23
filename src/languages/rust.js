@@ -70,6 +70,7 @@ const VOCAB = {
   searchMethods: new Set(['starts_with', 'ends_with', 'contains', 'replace', 'replacen', 'split', 'strip_prefix', 'strip_suffix', 'trim_start_matches', 'trim_end_matches', 'find', 'rfind', 'matches']),
   memoryTypes: new Set(['Vec', 'VecDeque', 'HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'LinkedList', 'BinaryHeap', 'String']),
   continuations: new Set(),
+  cancelTypes: new Set(),
 };
 const TESTS = { type: /(?!)/, null: /\.is_none\s*\(\s*\)|\.is_some\s*\(\s*\)|\bNone\b|\bSome\s*\(/, joins: ['||', '&&'] };
 
